@@ -473,10 +473,15 @@ pub fn portable() -> Option<PathBuf> {
 }
 
 /// Where a portable copy's screenshots (or recordings) go until a folder is chosen for them:
-/// a folder of their own in "Skyshot data", made when first asked for.
-pub fn portable_out(videos: bool) -> Option<PathBuf> {
+/// a folder of their own in "Skyshot data", made when first asked for. None: this copy is
+/// not portable. Err (that folder): it is, and the folder cannot be made (a file of that
+/// name, no right to write there); then nothing goes to Pictures or Videos instead.
+pub fn portable_out(videos: bool) -> Option<Result<PathBuf, PathBuf>> {
     let d = portable()?.join(if videos { "Recordings" } else { "Screenshots" });
-    std::fs::create_dir_all(&d).ok().map(|_| d)
+    Some(match std::fs::create_dir_all(&d) {
+        Ok(()) => Ok(d),
+        Err(_) => Err(d),
+    })
 }
 
 #[cfg(all(windows, not(test)))]
@@ -803,8 +808,8 @@ mod tests {
         let data = d.join(PORTABLE_FOLDER);
         std::fs::create_dir(&data).unwrap();
         PORTABLE_MADE_UP.with(|p| *p.borrow_mut() = Some(data.clone()));
-        assert_eq!(portable_out(false), Some(data.join("Screenshots")));
-        assert_eq!(portable_out(true), Some(data.join("Recordings")));
+        assert_eq!(portable_out(false), Some(Ok(data.join("Screenshots"))));
+        assert_eq!(portable_out(true), Some(Ok(data.join("Recordings"))));
         assert!(data.join("Screenshots").is_dir() && data.join("Recordings").is_dir());
         // (where screenshots go: there, until a folder is chosen)
         assert_eq!(crate::output::pictures_dir(), data.join("Screenshots"));

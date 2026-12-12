@@ -133,6 +133,12 @@ pub fn start_from(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
         crate::notify("Skyshot", "That area is too small to record.");
         return;
     }
+    // (a portable copy records into its own folder or not at all: one that cannot be made is
+    // said before anything is recorded)
+    if let Err(dir) = output::videos_place() {
+        output::unavailable(&dir);
+        return;
+    }
     unsafe {
         let s = if crate::oneshot() { GetDpiForSystem() as f32 / 96.0 } else { crate::scale_at((l + r) / 2, (t + b) / 2) };
         let hinst = GetModuleHandleW(null_mut());
