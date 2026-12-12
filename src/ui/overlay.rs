@@ -5080,9 +5080,10 @@ impl Overlay {
                     }
                 }
             }
-            Btn::Gif if !whole => fill_circle(pm, cx, cy, 5.0 * sc * g, VIDEO, 255),
             Btn::Slider if !whole => fill_circle(pm, cx, cy, 6.0 * sc * g, 0xffffff, 255),
-            // (the word in its frame, in lines as the other icons, in the recording colour)
+            // (the word in its frame, in lines as the other icons, in the recording colour;
+            // at every size, also while it grows or shrinks: it used to stand in as a red dot
+            // then, and flicked between the two as the pointer went along the toolbar)
             Btn::Gif => draw_icon(pm, Icon::Gif, cx, cy, isz, if lit { lit_ink(true) } else { VIDEO }),
             Btn::Palette => {
                 // A dot of every hue, the size of the colour dots beside it. With a colour in
