@@ -1347,8 +1347,6 @@ pub enum Icon {
     Stopwatch,
     /// A camera: takes the picture now (the first of Delay capture's choices).
     Camera,
-    /// A ring cut into commands, with its middle: the menu (the Menu tab of Settings).
-    Ring,
     /// A mouse with its wheel: a whole page scrolled by hand.
     Wheel,
 }
@@ -1944,16 +1942,6 @@ pub fn draw_icon_turned(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: 
             for dy in [-3.6f32, 0.0, 3.6] {
                 pb.move_to(10.0, 10.0 + dy);
                 pb.line_to(10.0 + (7.5f32 * 7.5 - dy * dy).sqrt(), 10.0 + dy);
-            }
-        }
-        Icon::Ring => {
-            pb.push_circle(10.0, 10.0, 7.5);
-            pb.push_circle(10.0, 10.0, 3.2);
-            // (three cuts through the band, a third of the way round from each other)
-            for deg in [-90.0f32, 30.0, 150.0] {
-                let (sn, cs) = deg.to_radians().sin_cos();
-                pb.move_to(10.0 + 3.2 * cs, 10.0 + 3.2 * sn);
-                pb.line_to(10.0 + 7.5 * cs, 10.0 + 7.5 * sn);
             }
         }
         Icon::Tiles => {

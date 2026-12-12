@@ -202,9 +202,14 @@ impl Host {
                     windows_sys::Win32::Graphics::Dwm::DwmFlush();
                 }
                 let shot = capture::capture(config::get().capture_cursor);
-                if !shot.map(|s| self.ov.count_shot(s)).unwrap_or(false) {
-                    self.count = None;
-                    return Action::Close;
+                if !self.ov.count_shot(shot) {
+                    // (no picture, or one of other screens: the old picture, the area and the
+                    // marks are kept, the menu grows back over them, and a note says so)
+                    self.count_restore();
+                    self.count_show();
+                    let (t, l) = crate::ui::overlay::count::RETAKE_FAILED;
+                    crate::notify(t, l);
+                    return Action::None;
                 }
                 {
                     let (ov, frame) = self.parts();
@@ -225,19 +230,19 @@ impl Host {
 }
 
 /// The message that asks for the next frame while something glides (`Pacer`).
-const WM_FRAME: u32 = WM_APP + 0x11D;
+pub(super) const WM_FRAME: u32 = WM_APP + 0x11D;
 
 /// Asks for a frame each time the screen is put together, as long as it lives: as many frames
 /// a second as the screen shows (60, 120, 144...). A timer ran at 15 ms at best, which is 64
 /// frames a second, too few for a fast screen. A frame is asked for only once the one before
 /// it was taken, so a slow frame never piles up more.
-struct Pacer {
+pub(super) struct Pacer {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(super) pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Pacer {
-    fn start(hwnd: HWND) -> Pacer {
+    pub(super) fn start(hwnd: HWND) -> Pacer {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
         let (stop, pending) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
@@ -420,7 +425,7 @@ fn spec_step(ov: &mut Overlay, w: &[&str]) {
         Some(k @ ("shot" | "cancel")) => {
             if k == "shot" {
                 let again = Shot { x: ov.shot.x, y: ov.shot.y, w: ov.shot.w, h: ov.shot.h, px: ov.shot.px.clone() };
-                ov.count_shot(again);
+                ov.count_shot(Some(again));
             } else {
                 ov.count_cancel();
             }
@@ -1224,6 +1229,10 @@ fn perform(hwnd: HWND, act: Action) {
                         let (ov, frame) = h.parts();
                         ov.compose(frame, ov.bounds());
                         ov.prev_ext = ov.extent();
+                    } else {
+                        // (the old picture, the area and the marks stay; a note says so)
+                        let (t, l) = crate::ui::overlay::count::RETAKE_FAILED;
+                        crate::notify(t, l);
                     }
                 }
             });
@@ -1406,7 +1415,9 @@ fn perform(hwnd: HWND, act: Action) {
         _ => {}
     }
     let clear = clear_cut();
-    let Some((img, _, _)) = cut(true) else { return };
+    let Some((img, ax, ay)) = cut(true) else { return };
+    // (where the picture lies on the screen: its card flies in from there, thumb.rs)
+    let from = (ax, ay, img.w as i32, img.h as i32);
     match act {
         Action::Copy => {
             // (the picture stays open until it is on the clipboard: a copy that fails loses
@@ -1423,6 +1434,7 @@ fn perform(hwnd: HWND, act: Action) {
                 completed();
                 close(hwnd);
                 config::count(config::Counted::Shot);
+                super::thumb::fly_from(from.0, from.1, from.2, from.3);
                 match (shown, clear.is_some()) {
                     (Some(img), true) => super::thumb::show_clear("Copied", img),
                     (Some(img), false) => crate::shot_done("Copied", img),
@@ -1455,6 +1467,7 @@ fn perform(hwnd: HWND, act: Action) {
             completed();
             close(hwnd);
             config::count(config::Counted::Shot);
+            super::thumb::fly_from(from.0, from.1, from.2, from.3);
             if notify && ext == "png" && clear.is_some() {
                 super::thumb::show_clear("Saved", clear.unwrap_or(img));
             } else if notify && ext == "png" {

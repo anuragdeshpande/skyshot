@@ -70,11 +70,17 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
+    /// The pictures of the three presets in Settings > Presets (ui/settings.rs): the same
+    /// pictures, each drawn with its preset's own look, kept apart from the welcome's (the
+    /// two windows can be open together).
+    static PRESETS: RefCell<State> = RefCell::new(State::default());
 }
+
+type Kept = &'static std::thread::LocalKey<RefCell<State>>;
 
 /// A made-up screen of w x h pixels: a wallpaper and one window of an app with a list at its
 /// side, a heading, a few lines and two pictures. Nothing of a real screen is ever in it.
-fn desktop(w: i32, h: i32) -> Vec<u8> {
+pub(crate) fn desktop(w: i32, h: i32) -> Vec<u8> {
     let mut px = vec![255u8; (w * h * 4) as usize];
     // (the wallpaper: from a deep blue at the top left to a violet at the bottom right)
     let (a, b) = ([0x1d, 0x3f, 0x8f], [0x8a, 0x5c, 0xc8]);
@@ -220,13 +226,49 @@ fn step(l: &mut Live, s: f32) -> (Option<Pixmap>, bool) {
 /// Draws picture `which` (0 the toolbar, 1 one ring, 2 two rings) into the rectangle (whole
 /// pixels) with rounded corners; `s` is the display scaling.
 pub fn show(pm: &mut PixmapMut, which: u8, x: i32, y: i32, w: i32, h: i32, r: f32, s: f32) {
+    // (the pictures show the menu at its own size, whatever size is chosen for it: they are
+    // small pictures of a fixed size, and the welcome does not offer the size)
+    show_in(&STATE, pm, which, radial::Look { size: 1.0, ..radial::look() }, x, y, w, h, r, s)
+}
+
+/// The picture of the preset whose menu is `which` (each preset has its own kind of menu),
+/// drawn with the preset's own `look`, its size too.
+pub fn show_preset(pm: &mut PixmapMut, which: u8, look: radial::Look, x: i32, y: i32, w: i32, h: i32, r: f32, s: f32) {
+    show_in(&PRESETS, pm, which, look, x, y, w, h, r, s)
+}
+
+/// Settings tells which preset's tile the pointer is on, each time it draws them: the one it
+/// came onto plays (its menu opens, the pointer goes to a command).
+pub fn point_preset(hover: Option<u8>) {
+    let before = PRESETS.with(|st| st.borrow_mut().seen.replace(Seen { hover, chosen: 0, time: 0.0, look: radial::Look::default() }));
+    if let Some(h) = hover.filter(|h| before.map(|b| b.hover != Some(*h)).unwrap_or(true)) {
+        if !reduced() {
+            PRESETS.with(|st| st.borrow_mut().want = Some(h.min(2)));
+        }
+    }
+}
+
+/// True while a preset's picture moves or is about to.
+pub fn presets_moving() -> bool {
+    PRESETS.with(|st| st.try_borrow().map(|st| st.live.is_some() || st.want.is_some()).unwrap_or(false))
+}
+
+/// Settings shows another tab, or is gone: nothing of the presets' pictures is kept.
+pub fn presets_leave() {
+    PRESETS.with(|st| {
+        if let Ok(mut st) = st.try_borrow_mut() {
+            *st = State::default();
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_in(kept: Kept, pm: &mut PixmapMut, which: u8, look: radial::Look, x: i32, y: i32, w: i32, h: i32, r: f32, s: f32) {
     if w < 8 || h < 8 || which > 2 {
         return;
     }
-    // (the pictures show the menu at its own size, whatever size is chosen for it: they are
-    // small pictures of a fixed size, and the welcome does not offer the size)
-    let key = Key { w, h, theme: theme(), look: radial::Look { size: 1.0, ..radial::look() } };
-    STATE.with(|st| {
+    let key = Key { w, h, theme: theme(), look };
+    kept.with(|st| {
         let mut st = st.borrow_mut();
         let i = which as usize;
         // (asked to move: it starts here, where its size is known; and one that moves starts

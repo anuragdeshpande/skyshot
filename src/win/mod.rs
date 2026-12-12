@@ -576,6 +576,7 @@ pub fn full_save() {
     // Always shown, whatever the notification setting: nothing else shows that it happened.
     if ok {
         config::count(config::Counted::Shot);
+        thumb::fly_from(shot.x, shot.y, shot.w, shot.h);
         thumb::show("Saved", img);
     } else {
         notify("Skyshot", "The screenshot could not be saved.");
@@ -925,6 +926,10 @@ pub fn run() {
         }
         if args.len() == 3 && args[1] == "--selftest-swipe" {
             thumb::selftest_swipe(&args[2]);
+            return;
+        }
+        if args.len() == 3 && args[1] == "--selftest-flight" {
+            thumb::selftest_flight(&args[2]);
             return;
         }
         if args.len() == 4 && args[1] == "--selftest-drag" {

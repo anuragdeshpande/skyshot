@@ -208,8 +208,31 @@ impl Did {
 /// How wide the part of a row is that belongs to its pin (the whole height of the row: a
 /// target that is easy to hit).
 pub const PIN_W: f32 = 38.0;
-/// How wide the part of a picture's row is that belongs to "Mark up", left of its pin.
-pub const EDIT_W: f32 = 34.0;
+/// How wide the part of a picture's row is that belongs to "Mark up", left of its pin: a
+/// small pill with a pen and the words (`EDIT_WORD`), on every picture's row, so that it is
+/// seen without pointing at the row. (It was a pen alone, and only on the row pointed at.)
+pub const EDIT_W: f32 = 78.0;
+pub const EDIT_WORD: &str = "Mark up";
+/// The pill itself, inside that part: how far in it begins, and how high it is.
+const EDIT_IN: f32 = 2.0;
+const EDIT_H: f32 = 24.0;
+
+/// How much room a row has for where its entry came from and how long ago, at the right: less
+/// on a picture's row, which has "Mark up" there too, so that its size still fits at the left.
+fn meta_room(e: &Entry) -> f32 {
+    let pin_side = if PINS { 26.0 } else { 0.0 };
+    if marks_up(e) { 150.0 - pin_side - 48.0 } else { 150.0 - pin_side }
+}
+
+/// How much of a row's right end is its pin's and its "Mark up": the words of the row end
+/// before it, a little clear of the pill.
+fn row_side(e: &Entry) -> f32 {
+    match (PINS, marks_up(e)) {
+        (_, true) => (if PINS { PIN_W } else { 4.0 }) + EDIT_W + 4.0,
+        (true, false) => 26.0,
+        _ => 0.0,
+    }
+}
 
 /// Whether the entry's row has "Mark up": a picture, where this system can open it.
 pub fn marks_up(e: &Entry) -> bool {
@@ -429,15 +452,25 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             // faint on the others, clearer under the pointer.
             // (a picture keeps room for "Mark up" beside it, so that nothing moves when the
             // row is pointed at and the pen shows)
-            let pin_side = if PINS { 26.0 } else { 0.0 };
-            let side = pin_side + if marks_up(e) { EDIT_W } else { 0.0 };
-            if marks_up(e) && on_row {
-                let ex = x + w - if PINS { PIN_W } else { 4.0 } - EDIT_W;
+            let side = row_side(e);
+            if marks_up(e) {
+                // "Mark up": a pill with the pen and the words, on every picture's row; clearer
+                // on the row pointed at, and lit as any button under the pointer itself.
+                let ex = x + w - if PINS { PIN_W } else { 4.0 } - EDIT_W + EDIT_IN;
+                let (pw_, py) = (EDIT_W - 2.0 * EDIT_IN, y + (h - EDIT_H) / 2.0);
                 let hot = v.hover == Some(Item::RowEdit(i));
                 if hot {
-                    hover_tile(&mut pm, u(ex + 3.0), u(y + 6.0), 28.0 * s, (h - 12.0) * s, 6.0 * s, 1.0, false, true, s);
+                    hover_tile(&mut pm, u(ex), u(py), pw_ * s, EDIT_H * s, 7.0 * s, 1.0, false, true, s);
+                } else {
+                    fill_rrect(&mut pm, u(ex), u(py), pw_ * s, EDIT_H * s, 7.0 * s, layer(), la(if on_row { 26 } else { 14 }));
+                    stroke_rrect(&mut pm, u(ex), u(py), pw_ * s, EDIT_H * s, 7.0 * s, 1.0, layer(), la(if on_row { 40 } else { 24 }));
                 }
-                draw_icon(&mut pm, Icon::Pen, u(ex + 17.0), u(y + h / 2.0), 14.0 * s, if hot { lit_ink(false) } else { soft() });
+                let rgb = if hot { lit_ink(false) } else if on_row { ink() } else { muted() };
+                // (the pen and the words together stand in the pill's middle, on one line)
+                let ww = tw(EDIT_WORD, Font::Small);
+                let x0 = ex + (pw_ - (13.0 + 4.0 + ww)) / 2.0;
+                draw_icon(&mut pm, Icon::Pen, u(x0 + 6.5), u(y + h / 2.0), 13.0 * s, rgb);
+                labels.push((EDIT_WORD.into(), x0 + 17.0, y + (h - th(Font::Small)) / 2.0, Font::Small, rgb));
             }
             if PINS {
                 let hot = v.hover == Some(Item::RowPin(i));
@@ -451,9 +484,9 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             // left: the text, up to them.
             let (meta, meta_rgb) = match flash {
                 Some((a, did)) if a > 0.25 => (did.word().to_string(), ACCENT),
-                _ => (came(if e.from.is_empty() { v.this } else { e.from.as_str() }, &age(e.at), 150.0 - pin_side, s), muted()),
+                _ => (came(if e.from.is_empty() { v.this } else { e.from.as_str() }, &age(e.at), meta_room(e), s), muted()),
             };
-            let meta = crate::ui::panel::fit_end(&meta, 150.0 - pin_side, Font::Small, s);
+            let meta = crate::ui::panel::fit_end(&meta, meta_room(e), Font::Small, s);
             let mw = tw(&meta, Font::Small);
             if let Some((a, _)) = flash.filter(|(a, _)| *a > 0.25) {
                 draw_icon(&mut pm, Icon::Check, u(x + w - 10.0 - side - mw - 12.0), u(y + h / 2.0), 13.0 * s * (0.7 + 0.3 * a.min(1.0)), ACCENT);
@@ -477,7 +510,14 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 left += bw + 10.0;
             }
             let room = x + w - 10.0 - mw - 14.0 - left;
-            let what = if e.is_image() { format!("Screenshot {} × {}", e.size.0, e.size.1) } else { first_line(&e.text) };
+            // (a picture's size is said in full where there is room beside "Mark up", else
+            // as the two numbers alone: they are never cut short)
+            let what = if e.is_image() {
+                let long = format!("Screenshot {} × {}", e.size.0, e.size.1);
+                if tw(&long, Font::Body) <= room { long } else { format!("{} × {}", e.size.0, e.size.1) }
+            } else {
+                first_line(&e.text)
+            };
             let line = crate::ui::panel::fit_end(&what, room, Font::Body, s);
             labels.push((line, left, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
         }
@@ -632,8 +672,33 @@ mod tests {
         out
     }
 
+    /// "Mark up" is one line in its pill at every scaling, beside the pin, and leaves the
+    /// row's own words whole: the picture's size at the left, where from and when at the right.
     #[test]
-    fn mark_up_shows_only_on_the_row_pointed_at_and_lights_under_the_pointer() {
+    fn mark_up_is_a_pill_with_its_words_on_one_line_at_every_scale() {
+        if !MARK_UP {
+            return;
+        }
+        let v = mixed();
+        let (e, pin, row) = (rect_of(&v, Item::RowEdit(1)).unwrap(), rect_of(&v, Item::RowPin(1)).unwrap(), rect_of(&v, Item::Row(1)).unwrap());
+        assert_eq!(e[0] + e[2], pin[0], "beside the pin");
+        assert!(!EDIT_WORD.contains('\n') && EDIT_WORD == "Mark up");
+        for s in [1.0f32, 1.25, 1.5, 1.75, 2.0, 3.0] {
+            let m = |t: &str, f: Font| text::measure(t, f, s).0 as f32 / s;
+            // (the pen, a gap, the words, and three units free at each end of the pill)
+            let need = 13.0 + 4.0 + m(EDIT_WORD, Font::Small) + 6.0;
+            assert!(need <= EDIT_W - 2.0 * EDIT_IN, "at {s}: the pill needs {need} of {}", EDIT_W - 2.0 * EDIT_IN);
+            assert!(text::measure(EDIT_WORD, Font::Small, s).1 as f32 / s <= EDIT_H - 4.0);
+            // (with the longest it can say at the right, the size's two numbers fit at the left)
+            let side = row_side(&v.entries[1]);
+            let left = row[0] + 10.0 + 46.0 + 10.0;
+            let room = row[0] + row[2] - side - 10.0 - meta_room(&v.entries[1]) - 14.0 - left;
+            assert!(m("3840 × 2160", Font::Body) <= room, "at {s}: {} for the size in {room}", m("3840 × 2160", Font::Body));
+        }
+    }
+
+    #[test]
+    fn mark_up_shows_on_every_picture_row_and_lights_under_the_pointer() {
         if !MARK_UP {
             return;
         }
@@ -662,6 +727,11 @@ mod tests {
             v.hover = None;
             if away != other {
                 return Err("another row pointed at changed this one");
+            }
+            // (the pill is there without the row being pointed at: a text row has none there)
+            let text_row = drawn(v, s, [part[0], t[1] + 8.0, part[2], part[3]]);
+            if away == text_row {
+                return Err("no Mark up on a picture's row that is not pointed at");
             }
             if on_row == away {
                 return Err("nothing shows on the row pointed at");

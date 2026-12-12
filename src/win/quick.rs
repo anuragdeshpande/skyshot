@@ -87,6 +87,7 @@ fn take(l: i32, t: i32, r: i32, b: i32) {
         return;
     }
     config::count(config::Counted::Shot);
+    thumb::fly_from(l, t, r - l, b - t);
     crate::shot_done("Copied", img);
 }
 

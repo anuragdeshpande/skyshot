@@ -49,11 +49,33 @@ impl Layer {
     /// Shows the surface as the window's content, with the window at (x, y) on the screen.
     /// `alpha` fades the whole surface (255 = as drawn).
     pub fn present(&self, hwnd: HWND, x: i32, y: i32, alpha: u8) {
+        self.present_part(hwnd, x, y, self.w, self.h, alpha)
+    }
+
+    /// The same with the window only as large as the surface's top left w x h pixels (a
+    /// window that changes its size every frame keeps one surface, as large as it ever gets).
+    pub fn present_part(&self, hwnd: HWND, x: i32, y: i32, w: i32, h: i32, alpha: u8) {
         unsafe {
             GdiFlush();
             let dst = POINT { x, y };
-            let size = SIZE { cx: self.w, cy: self.h };
+            let size = SIZE { cx: w.clamp(1, self.w), cy: h.clamp(1, self.h) };
             let src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: 1 };
+            UpdateLayeredWindow(hwnd, null_mut(), &dst, &size, self.dc, &src, 0, &blend, ULW_ALPHA);
+        }
+    }
+}
+
+impl Layer {
+    /// Shows `w` columns of the surface, from column `from`, as the whole of the window, with
+    /// the window at (x, y): a picture that slides out from under an edge is shown so, a little
+    /// more of it each frame, without being drawn again.
+    pub fn present_slice(&self, hwnd: HWND, x: i32, y: i32, from: i32, w: i32, alpha: u8) {
+        unsafe {
+            GdiFlush();
+            let dst = POINT { x, y };
+            let size = SIZE { cx: w.clamp(1, self.w), cy: self.h };
+            let src = POINT { x: from.clamp(0, self.w - 1), y: 0 };
             let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: 1 };
             UpdateLayeredWindow(hwnd, null_mut(), &dst, &size, self.dc, &src, 0, &blend, ULW_ALPHA);
         }

@@ -85,6 +85,144 @@ pub fn shift_bands(a: &[[u64; BANDS]], b: &[[u64; BANDS]], bottom: usize, near: 
     try_range(near.saturating_sub(8), near + 9).or_else(|| try_range(1, top))
 }
 
+/// How the page moved between two pictures taken while the user scrolls it by hand.
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(test, derive(Debug))]
+pub enum Moved {
+    /// Down the page by so many rows (what it shows moved up).
+    On(usize),
+    /// Back up the page by so many rows.
+    Back(usize),
+    /// More than one distance fits, and none of them clearly better than the rest (a page that
+    /// repeats: a table, a list of rows that look alike).
+    Unsure,
+    /// No distance fits.
+    Nowhere,
+}
+
+/// One distance at which two pictures line up, as `shift_sure` found it.
+struct Fit {
+    /// Row y of the new picture is row y + s of the old one.
+    s: isize,
+    /// Of the rows that say something (unlike the row above them): how many are the same in
+    /// every strip that moves, and how many are not.
+    full: usize,
+    miss: usize,
+}
+
+impl Fit {
+    /// How much of what says something does not fit, 0 to 1.
+    fn rate(&self) -> f32 {
+        self.miss as f32 / (self.full + self.miss).max(1) as f32
+    }
+}
+
+/// How far the page moved between two pictures when nobody knows how far it was asked to
+/// (scrolled by hand), up or down, by their `row_bands`.
+///
+/// A distance fits as in `shift_bands`. But a page that repeats (rows of a table, a pattern)
+/// fits at several distances, and the nearest is not the right one: so every distance that
+/// fits is found, both ways, and they are held against each other across all the rows the
+/// pictures share, in every strip that moves. What tells the rows of such a page apart (a
+/// narrow strip at the side with their numbers) then decides. The one that fits has to beat
+/// every other clearly; when none does, the answer is `Unsure`, never the shortest.
+pub fn shift_sure(prev: &[[u64; BANDS]], cur: &[[u64; BANDS]], bottom: usize) -> Moved {
+    let h = prev.len().min(cur.len()).saturating_sub(bottom);
+    let y0 = h / 8;
+    let top = h.saturating_sub(y0 + 16);
+    // The strips in which at least a fifth of the rows changed: the page itself.
+    let mut moving = [false; BANDS];
+    let mut n_moving = 0;
+    for (i, m) in moving.iter_mut().enumerate() {
+        let changed = (y0..h).filter(|y| prev[*y][i] != cur[*y][i]).count();
+        *m = changed * 5 >= h - y0;
+        n_moving += *m as usize;
+    }
+    if n_moving == 0 {
+        return Moved::Nowhere;
+    }
+    // One number per row for all the strips that move: two rows that are the same there are
+    // known at one look.
+    let key = |rows: &[[u64; BANDS]]| -> Vec<u64> {
+        rows[..h].iter().map(|r| (0..BANDS).filter(|i| moving[*i]).fold(0xcbf2_9ce4_8422_2325u64, |k, i| (k ^ r[i]).wrapping_mul(0x100_0000_01b3))).collect()
+    };
+    let (kp, kc) = (key(prev), key(cur));
+    let cells = |x: &[u64; BANDS], y: &[u64; BANDS]| (0..BANDS).filter(|i| moving[*i] && x[*i] == y[*i]).count();
+    let mut fits: Vec<Fit> = Vec::new();
+    // (on down the page: the new picture's rows are found further down the old one; back up:
+    // the other way round)
+    for back in [false, true] {
+        let (a, b, ka, kb) = if back { (cur, prev, &kc, &kp) } else { (prev, cur, &kp, &kc) };
+        let same = |y: usize, d: usize| kb[y] == ka[y + d] || cells(&b[y], &a[y + d]) * 5 >= n_moving * 3;
+        // (the rows that say something: unlike the row above them)
+        let saying: Vec<usize> = (y0.max(1)..h).filter(|y| b[*y] != b[*y - 1]).collect();
+        for d in 1..top {
+            let total = h - d - y0;
+            // A look at a few rows first, since most distances fit nowhere: some spread over
+            // all of it, of which half must fit, and some of those that say something, of
+            // which a quarter must (on a page that is mostly empty the empty rows fit
+            // anywhere).
+            let n = total.min(32);
+            let near = (0..n).filter(|i| same(y0 + i * total / n + (i * 7) % (total / n).max(1), d)).count();
+            if near * 2 < n {
+                continue;
+            }
+            let said = saying.partition_point(|y| *y < h - d);
+            let n = said.min(32);
+            if said < 6 || (0..n).filter(|i| same(saying[i * said / n], d)).count() * 4 < n {
+                continue;
+            }
+            let (mut ok, mut evidence, mut full, mut miss) = (0usize, 0usize, 0usize, 0usize);
+            for y in y0..h - d {
+                let whole = kb[y] == ka[y + d];
+                let says = y > 0 && b[y] != b[y - 1];
+                if whole || cells(&b[y], &a[y + d]) * 5 >= n_moving * 3 {
+                    ok += 1;
+                    evidence += says as usize;
+                }
+                if says {
+                    full += whole as usize;
+                    miss += !whole as usize;
+                }
+            }
+            if total >= 16 && ok * 1000 / total >= 750 && evidence >= 6 {
+                fits.push(Fit { s: if back { -(d as isize) } else { d as isize }, full, miss });
+            }
+        }
+    }
+    // The one of which the least does not fit, and of those the one with the most that does.
+    let Some(best) = fits.iter().min_by(|x, y| x.rate().total_cmp(&y.rate()).then(y.full.cmp(&x.full))) else { return Moved::Nowhere };
+    // Whether `best` is clearly better than another: far less of it does not fit; or, in the
+    // rows of the new picture that both account for, it is the better one in at least six,
+    // and the other in hardly any.
+    let beats = |o: &Fit| -> bool {
+        if o.miss >= 6 && o.rate() >= best.rate() + 0.3 {
+            return true;
+        }
+        let from = 0.max(-best.s).max(-o.s);
+        let to = (h as isize).min(h as isize - best.s).min(h as isize - o.s);
+        let (mut mine, mut theirs) = (0usize, 0usize);
+        for y in from..to.max(from) {
+            let (y, p, q) = (y as usize, (y + best.s) as usize, (y + o.s) as usize);
+            if kp[p] == kp[q] {
+                continue;
+            }
+            let (c, d) = (cells(&cur[y], &prev[p]), cells(&cur[y], &prev[q]));
+            mine += (c > d) as usize;
+            theirs += (d > c) as usize;
+        }
+        mine >= 6 && mine >= theirs * 4
+    };
+    if !fits.iter().all(|o| o.s == best.s || beats(o)) {
+        return Moved::Unsure;
+    }
+    if best.s < 0 {
+        Moved::Back(-best.s as usize)
+    } else {
+        Moved::On(best.s as usize)
+    }
+}
+
 /// Paints over what stood still at the sides of the area while the page moved (a sidebar, the
 /// window's own edges) in the rows just added from `cur`, so that it shows once, at the top,
 /// instead of over and over down the picture. `rows` is the height of the part that moves;

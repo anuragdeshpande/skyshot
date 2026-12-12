@@ -110,6 +110,64 @@ pub fn panel(pm: &mut PixmapMut, bd: Option<&Pixmap>, x: f32, y: f32, w: f32, h:
     stroke_rrect(pm, x, y, w, h, r, 1.0, layer(), la(30));
 }
 
+/// The glass of a panel alone (what `panel` fills between its shadow and its hairline), in a
+/// picture of pw by ph pixels of its own: the costly part of a large panel, which a window
+/// that is drawn again and again keeps (`panel_kept`).
+pub fn panel_glass(pw: i32, ph: i32, bd: Option<&Pixmap>, x: f32, y: f32, w: f32, h: f32, r: f32, sc: f32, tint: u8) -> Vec<u8> {
+    let mut px = vec![0u8; (pw.max(1) * ph.max(1) * 4) as usize];
+    if let (Some(mut pm), Some(path)) = (PixmapMut::from_bytes(&mut px, pw.max(1) as u32, ph.max(1) as u32), rrect(x, y, w, h, r)) {
+        fill(&mut pm, bd, &path, x, y, w, h, sc, tint);
+    }
+    px
+}
+
+/// `panel` for a panel `h` high, with its glass taken from `kept`: the glass of a panel at the
+/// same place, as wide, with the same corners and at least as high, from `panel_glass` for a
+/// picture as wide as this one. A window whose height glides, or that is drawn again for
+/// every frame of something moving in it, fills its glass once and not every time (the glass
+/// of the Settings window at 200 % was half of each of its frames). The glass of a point does
+/// not depend on how high the panel is, as long as both are large surfaces (`fill_lit` calms
+/// those alike), so only the lower corners are cut anew here.
+pub fn panel_kept(pm: &mut PixmapMut, kept: &[u8], x: f32, y: f32, w: f32, h: f32, r: f32, sc: f32) {
+    shadow(pm, x, y, w, h, r, sc);
+    stroke_rrect(pm, x - 1.0, y - 1.0, w + 2.0, h + 2.0, r + 1.0, 1.0, 0x000000, 70);
+    let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+    let (x0, x1) = ((x.floor() as i32).clamp(0, pw), ((x + w).ceil() as i32).clamp(0, pw));
+    let (y0, y1) = ((y.floor() as i32).clamp(0, ph), ((y + h).ceil() as i32).clamp(0, ph));
+    let rows = (kept.len() / (pw.max(1) as usize * 4)) as i32;
+    let data = pm.data_mut();
+    // (how far into a row the edge's soft pixels reach: laid over what is there; between
+    // them the glass is solid and simply copied)
+    let soft = 3.min((x1 - x0) / 2);
+    for yy in y0..y1.min(rows) {
+        let row = (yy * pw) as usize * 4;
+        // (the lower corners: how much of each pixel of this row the panel covers)
+        let dy = (yy as f32 + 0.5) - (y + h - r);
+        let cut = if dy > 0.0 { (r - (r * r - dy * dy).max(0.0).sqrt()).ceil() as i32 + 2 } else { 0 }.min((x1 - x0) / 2);
+        let edge = soft.max(cut);
+        let (a, b) = (row + (x0 + edge) as usize * 4, row + (x1 - edge) as usize * 4);
+        if b > a {
+            data[a..b].copy_from_slice(&kept[a..b]);
+        }
+        for xx in (x0..x0 + edge).chain(x1 - edge..x1) {
+            let i = row + xx as usize * 4;
+            let cover = if dy > 0.0 {
+                let dx = ((x + r) - (xx as f32 + 0.5)).max((xx as f32 + 0.5) - (x + w - r)).max(0.0);
+                (r + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let k = (cover * 256.0) as u32;
+            let sa = (kept[i + 3] as u32 * k) >> 8;
+            for c in 0..4 {
+                data[i + c] = (((kept[i + c] as u32 * k) >> 8) + (data[i + c] as u32 * (255 - sa) + 127) / 255).min(255) as u8;
+            }
+        }
+    }
+    // One hairline of one physical pixel, which also follows the rounded corners.
+    stroke_rrect(pm, x, y, w, h, r, 1.0, layer(), la(30));
+}
+
 /// The panel's shadow: fourteen soft layers, each drawn round the panel only (the glass covers
 /// all of the inside; a hole 2 pixels in from its edge keeps that soft edge on its shadow).
 ///

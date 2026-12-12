@@ -349,7 +349,8 @@ fn perform(item: Item) {
                 super::trim::open(&f);
             }
         }
-        Item::Trim => {}
+        // (no Mark up on the card here yet: `ui::thumb::MARKS_UP`)
+        Item::Trim | Item::MarkUp => {}
         Item::Print => {
             // (the card goes; Skyshot's print window opens on the picture)
             let Some(img) = THUMB.with(|c| c.borrow().as_ref().map(|t| if t.clear { output::on_white(&t.img) } else { t.img.clone() })) else { return };

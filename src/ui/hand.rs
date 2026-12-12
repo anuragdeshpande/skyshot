@@ -10,7 +10,7 @@
 
 use crate::draw::*;
 use crate::text::{self, Font};
-use crate::ui::stitch::{clear_leaving_side, paint_sides, row_bands, settled, shift_bands, still_bottom, still_sides, BANDS};
+use crate::ui::stitch::{clear_leaving_side, paint_sides, row_bands, settled, shift_bands, shift_sure, still_bottom, still_sides, Moved, BANDS};
 use std::collections::HashMap;
 use tiny_skia::PixmapMut;
 
@@ -27,6 +27,10 @@ pub enum Step {
     /// The picture could not be lined up with the last one joined (scrolled too far at once,
     /// or the page changed): nothing was added, and the place is kept for when it comes back.
     Lost,
+    /// The picture lines up with the last one joined at more than one distance, and nothing
+    /// tells which is the right one (a page that repeats): nothing was added, as when lost,
+    /// rather than rows be left out or shown twice without a word.
+    Unsure,
     /// The picture is as tall as it may be: nothing more is added.
     Full,
 }
@@ -52,9 +56,6 @@ pub struct Joiner {
     out: Vec<u8>,
     prev: Vec<u8>,
     prev_bands: Vec<[u64; BANDS]>,
-    /// How far the page moved last time: tried first.
-    near: usize,
-    back: bool,
     full: bool,
     lost: bool,
     // What stands still at the sides (a sidebar) is shown once, at the top, as in the
@@ -92,8 +93,6 @@ impl Joiner {
             last_at: out.len(),
             out,
             prev: first,
-            near: 0,
-            back: false,
             full: false,
             lost: false,
             gap: (18.0 * scale) as usize,
@@ -134,8 +133,9 @@ impl Joiner {
         self.lost
     }
 
-    /// One more picture of the area. `near`: how far the page was asked to move (by hand
-    /// nobody asked: about as far as last time is tried first).
+    /// One more picture of the area. `near`: how far the page was asked to move. By hand
+    /// nobody asked: every distance is looked at, up and down, and one that is not clearly
+    /// the right one (a page that repeats) is not taken (`Step::Unsure`).
     pub fn push(&mut self, cur: Vec<u8>, near: Option<usize>) -> Step {
         if self.full {
             return Step::Full;
@@ -150,20 +150,21 @@ impl Joiner {
         let bands = row_bands(&cur, self.w, self.h);
         // (the first time the page moves shows how much of the bottom stands still)
         let bottom = if self.started { self.bottom } else { self.bottom.max(still_bottom(&self.prev_bands, &bands).min(self.h / 3)) };
-        // (the way it went last time is tried first, about as far as it went then; scrolled
-        // back up, the picture kept is the one that lies further down the page)
-        // (the automatic capture only ever moves on)
-        let tries = [(self.back, near.unwrap_or(self.near)), (!self.back, 0)];
-        let moved = tries[..1 + self.by_hand as usize].iter().find_map(|&(back, near)| {
-            let (a, b) = if back { (&bands, &self.prev_bands) } else { (&self.prev_bands, &bands) };
-            shift_bands(a, b, bottom, near).map(|d| (d, back))
-        });
-        let Some((d, back)) = moved else {
-            self.lost = true;
-            return Step::Lost;
+        // (the automatic capture only ever moves on, by about as far as it asked the page to)
+        let moved = if self.by_hand {
+            shift_sure(&self.prev_bands, &bands, bottom)
+        } else {
+            shift_bands(&self.prev_bands, &bands, bottom, near.unwrap_or(0)).map(Moved::On).unwrap_or(Moved::Nowhere)
+        };
+        let (d, back) = match moved {
+            Moved::On(d) => (d, false),
+            Moved::Back(d) => (d, true),
+            Moved::Unsure | Moved::Nowhere => {
+                self.lost = true;
+                return if moved == Moved::Unsure { Step::Unsure } else { Step::Lost };
+            }
         };
         self.lost = false;
-        (self.near, self.back) = (d, back);
         if back {
             // (rows that are there already: the place kept stays where the picture ends)
             return Step::Back;
@@ -198,7 +199,18 @@ impl Joiner {
         let (w, content, at) = (self.w, self.h - self.bottom, self.side_at);
         let d = (self.out.len() - at) / self.row;
         let cur = &self.prev;
-        let (left, right) = still_sides(&self.side_from, cur, w, content, self.gap);
+        let (mut left, mut right) = still_sides(&self.side_from, cur, w, content, self.gap);
+        // Scrolled by hand the page may have moved by just as far as it repeats (rows of a
+        // table that look alike): then most of it seems to have stood still, and is the page
+        // all the same. A column that is found again that many rows up moved with the page,
+        // or cannot be told from it: a side reaches no further in than the last column that
+        // is not. (The automatic capture joins as it always did.)
+        if self.by_hand && d + 16 <= content && left + right > 0 {
+            let row = self.row;
+            let stood = |x: usize| (0..content - d).filter(|y| cur[y * row + x * 4..][..3] != self.side_from[(y + d) * row + x * 4..][..3]).count() >= 4;
+            left = (0..left).rev().find(|x| stood(*x)).map(|x| x + 1).unwrap_or(0);
+            right = (w - right..w).find(|x| stood(*x)).map(|x| w - x).unwrap_or(0);
+        }
         paint_sides(cur, &mut self.out[at..], w, content, left, right);
         // A sidebar that only comes to rest after a while was caught on its way by the stretch
         // before, and would show a second time there.
@@ -305,6 +317,21 @@ impl Clicks {
         }
     }
 
+    /// The wheel. Until the first picture of the page is taken (`ready`) it is kept from the
+    /// page: no row is scrolled away before it was seen.
+    pub fn wheel(&self, ready: bool) -> Pass {
+        if ready {
+            Pass::Through
+        } else {
+            Pass::Swallow
+        }
+    }
+
+    /// Whether the page is being dragged (its scroll bar's thumb).
+    pub fn dragging(&self) -> bool {
+        self.dragging
+    }
+
     pub fn up(&mut self) -> Pass {
         if self.held.take().is_some() {
             Pass::Finish
@@ -352,6 +379,158 @@ impl Keys {
     }
 }
 
+/// What scrolling by hand needs before it may begin, in the order it is got: the control's
+/// window, the picture it is drawn into, the clock that draws it, and the watch on the mouse
+/// and on the keys. Without any one of them there would be no way to end it.
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(test, derive(Debug))]
+pub enum Need {
+    Window,
+    Surface,
+    Timer,
+    Mouse,
+    Keys,
+}
+
+pub const NEEDS: [Need; 5] = [Need::Window, Need::Surface, Need::Timer, Need::Mouse, Need::Keys];
+
+/// Gets and gives back what scrolling by hand needs (the platform's; a made-up one in tests).
+pub trait Setup {
+    /// Gets it; whether it is there.
+    fn get(&mut self, need: Need) -> bool;
+    /// Gives back what was got.
+    fn free(&mut self, need: Need);
+}
+
+/// Gets everything scrolling by hand needs, before anything is photographed. Should one of
+/// them not be had, what was got before it is given back (the last first), and it is told
+/// which: nothing is left behind, and nothing may begin.
+pub fn set_up(s: &mut impl Setup) -> Result<(), Need> {
+    for (i, need) in NEEDS.iter().enumerate() {
+        if !s.get(*need) {
+            for got in NEEDS[..i].iter().rev() {
+                s.free(*got);
+            }
+            return Err(*need);
+        }
+    }
+    Ok(())
+}
+
+/// What the capture needs of the system while it runs (the platform's; a made-up one, with a
+/// clock of its own, in tests).
+pub trait Rig {
+    /// The time, in ms.
+    fn now(&mut self) -> u64;
+    fn wait(&mut self, ms: u64);
+    /// Whether what was on the screen before (the overlay the area was chosen on) has left it.
+    fn clear(&mut self) -> bool;
+    /// A picture of the area, if the screen can be photographed just now.
+    fn grab(&mut self) -> Option<Vec<u8>>;
+    /// Whether the user ended it, and how.
+    fn end(&mut self) -> Option<End>;
+    /// Whether what lets the user end it (the control, the watch on the mouse and the keys)
+    /// is still there.
+    fn owned(&mut self) -> bool;
+    /// What the control is to say.
+    fn tell(&mut self, says: Says);
+    /// A picture was joined; `still`: the page had not moved. (A control that has to leave
+    /// the screen for every look comes back here, while the page rests.)
+    fn rest(&mut self, _still: bool) {}
+}
+
+/// How scrolling by hand came out.
+pub enum Outcome {
+    /// Esc: nothing is kept.
+    Cancelled,
+    /// Not even a first picture of the page could be taken.
+    Failed,
+    /// The joined picture and its height. `part`: it ends before the user's last look at the
+    /// page (not lined up there, the screen could no longer be photographed, or whatever
+    /// could end it was gone); `cut`: it stopped at the height limit.
+    Page { px: Vec<u8>, rows: usize, part: bool, cut: bool },
+}
+
+/// For how long what was on the screen before is waited for to leave it (ms).
+const FENCE_MS: u64 = 600;
+/// From one look at the page to the next (ms): about thirty a second, since the page may be
+/// flung and two looks in a row must overlap.
+const LOOK_MS: u64 = 30;
+/// After so many looks in a row that gave no picture it ends with what there is.
+const BLIND: u32 = 10;
+
+/// Scrolling by hand from beginning to end: the first picture of the page is taken as soon
+/// as the screen is clear (and only then does the control say how tall it is: until then it
+/// says "Preparing…", and the wheel is kept from the page), then the area is looked at again
+/// and again while the user scrolls, until it is ended.
+///
+/// Esc before the first picture: nothing is read at all. A look that gives no picture later
+/// on (the screen locked, a display changing) loses nothing: what was joined until then is
+/// kept, and is said to be a part. And should whatever lets the user end it be gone, it ends
+/// by itself, with what there is.
+pub fn session(rig: &mut impl Rig, w: usize, h: usize, scale: f32, max_rows: usize) -> Outcome {
+    rig.tell(Says::Preparing);
+    let began = rig.now();
+    loop {
+        if rig.end() == Some(End::Cancel) {
+            return Outcome::Cancelled;
+        }
+        if !rig.owned() {
+            return Outcome::Failed;
+        }
+        if rig.clear() || rig.now().saturating_sub(began) >= FENCE_MS {
+            break;
+        }
+        rig.wait(10);
+    }
+    let Some(first) = rig.grab().filter(|px| px.len() == w * h * 4) else { return Outcome::Failed };
+    let mut join = Joiner::new(first, w, h, scale, max_rows, true);
+    rig.tell(Says::Height(join.height()));
+    let (mut blind, mut fault) = (0, false);
+    loop {
+        let end = rig.end();
+        if end == Some(End::Cancel) {
+            return Outcome::Cancelled;
+        }
+        // (ended: the page as it stands now is looked at once more)
+        let gone = end.is_none() && !rig.owned();
+        let over = end.is_some() || gone;
+        fault |= gone;
+        let t0 = rig.now();
+        match rig.grab() {
+            Some(px) => {
+                blind = 0;
+                let step = join.push(px, None);
+                rig.tell(if join.full() {
+                    Says::Full
+                } else if join.lost() {
+                    Says::Lost
+                } else {
+                    Says::Height(join.height())
+                });
+                if !over {
+                    rig.rest(step == Step::Same);
+                }
+            }
+            None => {
+                blind += 1;
+                if over || blind >= BLIND {
+                    fault = true;
+                    break;
+                }
+            }
+        }
+        if over {
+            break;
+        }
+        let took = rig.now().saturating_sub(t0);
+        rig.wait(LOOK_MS.saturating_sub(took).max(4));
+    }
+    let (part, cut) = (join.lost() || fault, join.full());
+    let (px, rows) = join.finish();
+    Outcome::Page { px, rows, part, cut }
+}
+
 // The control, in design units: as high as the recording's, with the same shadow round it.
 pub const PW: f32 = 214.0;
 pub use crate::ui::recpill::{PH, PM};
@@ -366,7 +545,14 @@ pub const ARRIVE: f32 = 0.18;
 pub enum Spot {
     Below,
     Above,
+    /// Inside the area, at its bottom edge: only where the control's window is known to be
+    /// left out of what is captured.
     Inside,
+    /// To the right or the left of the area.
+    Beside,
+    /// Over the area for want of room anywhere else, and not left out of what is captured: it
+    /// is taken off the screen whenever the area is looked at (`shows`).
+    Aside,
 }
 
 /// The size of the control's window at this scaling (the capsule and its shadow).
@@ -376,16 +562,37 @@ pub fn size(s: f32) -> (i32, i32) {
 
 /// Where the control's window (`ww` by `wh`) goes: just under the area (l, t, r, b), else
 /// just above it, else inside it at its bottom edge; kept on the screen `m` sideways.
-pub fn place(area: (i32, i32, i32, i32), m: (i32, i32, i32, i32), ww: i32, wh: i32) -> (i32, i32, Spot) {
+///
+/// `left_out`: whether the window is known to be left out of what is captured (the system
+/// said so; before Windows 10 2004 it cannot be). Where it is not, the control never stands
+/// in the area while it is looked at: beside the area then, and with no room there either,
+/// over it but taken away for every look (`Spot::Aside`).
+pub fn place(area: (i32, i32, i32, i32), m: (i32, i32, i32, i32), ww: i32, wh: i32, left_out: bool) -> (i32, i32, Spot) {
     let (l, t, r, b) = area;
     let x = ((l + r) / 2 - ww / 2).min(m.2 - ww).max(m.0);
     if b + wh <= m.3 {
-        (x, b, Spot::Below)
-    } else if t - wh >= m.1 {
-        (x, t - wh, Spot::Above)
-    } else {
-        (x, b - wh, Spot::Inside)
+        return (x, b, Spot::Below);
     }
+    if t - wh >= m.1 {
+        return (x, t - wh, Spot::Above);
+    }
+    if left_out {
+        return (x, b - wh, Spot::Inside);
+    }
+    let y = ((t + b) / 2 - wh / 2).min(m.3 - wh).max(m.1);
+    if r + ww <= m.2 {
+        (r, y, Spot::Beside)
+    } else if l - ww >= m.0 {
+        (l - ww, y, Spot::Beside)
+    } else {
+        (x, b - wh, Spot::Aside)
+    }
+}
+
+/// Whether the control is on the screen: always, but for the one that stands over the area
+/// without being left out of what is captured, while the area is looked at (`looking`).
+pub fn shows(spot: Spot, looking: bool) -> bool {
+    spot != Spot::Aside || !looking
 }
 
 /// Whether a point of the control's window (pixels) is on Done.
@@ -407,6 +614,8 @@ pub enum Says {
     Full,
     /// It is over: the picture is being put together.
     Saving,
+    /// It has only begun: the first picture of the page is not taken yet.
+    Preparing,
 }
 
 /// The words of the control: "3 240 px".
@@ -418,6 +627,7 @@ pub fn words(says: Says) -> String {
         Says::Lost => "Scroll back a bit".into(),
         Says::Full => "Height limit".into(),
         Says::Saving => "Saving…".into(),
+        Says::Preparing => "Preparing…".into(),
     }
 }
 
@@ -598,6 +808,249 @@ mod tests {
         assert!(h == 240 + H && px == pg[..h * W * 4]);
     }
 
+    /// A page that repeats every 40 rows (a rule, a band of blocks, plain in between), all
+    /// but a strip 32 wide at the left whose shade tells the groups of rows apart: what is
+    /// seen `h` high from row `base` on. (The page an outside review lost rows on.)
+    fn rows_alike(w: usize, h: usize, base: usize) -> Vec<u8> {
+        let mut v = Vec::with_capacity(w * h * 4);
+        for y in base..base + h {
+            for x in 0..w {
+                let n = y % 40;
+                let c = if x < 32 {
+                    ((y / 40) * 43 + 52) as u8
+                } else if n < 2 {
+                    50
+                } else if n > 10 && n < 26 && x % 37 > 9 {
+                    ((n * 7 + x / 37 * 11) % 100 + 70) as u8
+                } else {
+                    225
+                };
+                v.extend([c, c, c, 255]);
+            }
+        }
+        v
+    }
+
+    const SHIFTS: [usize; 20] = [60, 75, 120, 121, 39, 41, 80, 165, 180, 240, 35, 8, 32, 88, 125, 235, 25, 20, 144, 85];
+
+    /// One picture, then the page that far on: the rows that were joined (`None`: said to be
+    /// only a part, and nothing added).
+    fn joined(mut j: Joiner, next: Vec<u8>, near: Option<usize>) -> (Option<Vec<u8>>, usize) {
+        let before = j.height();
+        let step = j.push(next, near);
+        if j.lost() {
+            assert!(matches!(step, Step::Lost | Step::Unsure) && j.height() == before, "not lined up adds nothing");
+            return (None, before);
+        }
+        let (px, rows) = j.finish();
+        (Some(px), rows)
+    }
+
+    #[test]
+    fn a_page_that_repeats_is_joined_whole_or_said_to_be_a_part() {
+        let (w, h) = (480, 320);
+        let mut whole = 0;
+        for shift in SHIFTS {
+            let j = Joiner::new(rows_alike(w, h, 0), w, h, 1.0, 60_000, true);
+            let (px, rows) = joined(j, rows_alike(w, h, shift), None);
+            // (never a shorter page without a word: all of it, or nothing and "scroll back")
+            if let Some(px) = px {
+                assert_eq!(rows, h + shift, "moved {shift}");
+                assert!(px == rows_alike(w, h + shift, 0), "moved {shift}: the page itself");
+                whole += 1;
+            }
+        }
+        assert_eq!(whole, SHIFTS.len(), "the strip at the side tells every one of them");
+        // The same back up the page: nothing is added, and it is known to be back.
+        for shift in SHIFTS {
+            let mut j = Joiner::new(rows_alike(w, h, 400), w, h, 1.0, 60_000, true);
+            assert_eq!(j.push(rows_alike(w, h, 400 - shift), None), Step::Back, "back {shift}");
+            assert_eq!(j.height(), h);
+            // (and on from there, past where it was)
+            assert_eq!(j.push(rows_alike(w, h, 400 + shift), None), Step::Added(shift), "on {shift}");
+        }
+    }
+
+    #[test]
+    fn a_page_that_repeats_with_nothing_to_tell_its_rows_apart_is_not_guessed() {
+        let (w, h) = (480, 320);
+        // (the same page without its strip: every 40 rows are the same all the way across)
+        let plain = |base: usize| {
+            let mut v = rows_alike(w, h, base);
+            for px in v.chunks_exact_mut(w * 4) {
+                for x in 0..32 {
+                    px[x * 4..x * 4 + 3].copy_from_slice(&[225; 3]);
+                }
+            }
+            v
+        };
+        for shift in [1usize, 21, 61, 121, 139] {
+            let mut j = Joiner::new(plain(0), w, h, 1.0, 60_000, true);
+            assert_eq!(j.push(plain(shift), None), Step::Unsure, "moved {shift}");
+            assert!(j.lost() && j.height() == h, "the last good picture is kept, and it says so");
+            // back where it was it is lined up again
+            assert_eq!(j.push(plain(0), None), Step::Same);
+            assert!(!j.lost());
+        }
+    }
+
+    #[test]
+    fn a_page_that_repeats_scrolled_with_pauses_a_bar_below_and_a_sidebar() {
+        let (w, h) = (480, 320);
+        // In steps, with pauses and a way back up in between.
+        let mut j = Joiner::new(rows_alike(w, h, 0), w, h, 1.0, 60_000, true);
+        let mut top = 0;
+        for at in [121, 121, 121, 160, 40, 40, 100, 160, 285, 285, 300, 179, 421] {
+            let before = j.height();
+            let step = j.push(rows_alike(w, h, at), None);
+            if at > top {
+                assert_eq!(step, Step::Added(at - top), "to {at}");
+                top = at;
+            } else {
+                assert!(matches!(step, Step::Same | Step::Back), "to {at}: {step:?}");
+                assert_eq!(j.height(), before);
+            }
+        }
+        let (px, rows) = j.finish();
+        assert!(rows == 421 + h && px == rows_alike(w, 421 + h, 0));
+
+        // A bar 30 rows high that stays at the bottom, and a sidebar 96 wide that stays at
+        // the right (plain at its edge, lines of its own further in).
+        let framed = |base: usize| {
+            let mut v = rows_alike(w, h, base);
+            for y in 0..h {
+                for x in 0..w {
+                    let c = if y >= h - 30 {
+                        if y == h - 15 { 40 } else { 200 }
+                    } else if x >= w - 96 {
+                        if x >= w - 80 && y % 23 < 9 { (60 + y / 23 * 9) as u8 } else { 240 }
+                    } else {
+                        continue;
+                    };
+                    v[(y * w + x) * 4..(y * w + x) * 4 + 3].copy_from_slice(&[c; 3]);
+                }
+            }
+            v
+        };
+        for shift in SHIFTS {
+            let j = Joiner::new(framed(0), w, h, 1.0, 60_000, true);
+            let (px, rows) = joined(j, framed(shift), None);
+            let Some(px) = px else { continue };
+            assert_eq!(rows, h + shift, "moved {shift} with a bar and a sidebar");
+            // (the page beside the sidebar, above the bar: every row once)
+            let truth = rows_alike(w, h + shift, 0);
+            for y in 0..h + shift - 30 {
+                let at = |x: usize| (y * w + x) * 4;
+                assert!(px[at(0)..at(w - 96)] == truth[at(0)..at(w - 96)], "moved {shift}: row {y}");
+            }
+            assert!(px[(shift + h - 30) * w * 4..] == framed(shift)[(h - 30) * w * 4..], "then the bar, once");
+        }
+    }
+
+    /// A page that is mostly empty: lines of writing (each its own, 11 rows high, a line
+    /// every `pitch` rows, each of its own length) on plain white.
+    fn writing(w: usize, rows: usize, pitch: usize) -> Vec<u8> {
+        let mut px = vec![255u8; w * rows * 4];
+        for y in 0..rows {
+            let (line, n) = (y / pitch, y % pitch);
+            if n >= 11 {
+                continue;
+            }
+            let len = 40 + (line * 97) % (w - 60);
+            for x in 20..len {
+                let v = ((line as u32 * 31 + n as u32 * 7 + x as u32 / 5 * 13).wrapping_mul(2654435761) >> 13) as u8;
+                if v > 90 {
+                    px[(y * w + x) * 4..(y * w + x) * 4 + 3].copy_from_slice(&[v / 3; 3]);
+                }
+            }
+        }
+        px
+    }
+
+    /// Most rows of such a page are alike (empty), so that it lines up after a fashion at
+    /// nearly every distance: the right one is still the one found, every time.
+    #[test]
+    fn a_page_that_is_mostly_empty_is_lined_up_where_its_writing_fits() {
+        for pitch in [30usize, 34, 44] {
+            let pg = writing(W, 3000, pitch);
+            let mut j = Joiner::new(view(&pg, W, H, 0), W, H, 1.0, 60_000, true);
+            let mut top = 0;
+            for at in [3, 30, 31, 90, 60, 61, 180, 300, 299, 150, 420, 421, 480, 600, 690, 720, 870] {
+                let step = j.push(view(&pg, W, H, at), None);
+                if at > top {
+                    assert_eq!(step, Step::Added(at - top), "every {pitch}: to {at}");
+                    top = at;
+                } else {
+                    assert_eq!(step, Step::Back, "every {pitch}: back to {at}");
+                }
+            }
+            let (px, rows) = j.finish();
+            assert!(rows == 870 + H && px == pg[..rows * W * 4], "every {pitch}: the page itself");
+        }
+    }
+
+    /// The automatic capture is told how far the page was asked to move: it joins the page
+    /// that repeats as it always did (the outside review: all twenty), with the code it
+    /// always had.
+    #[test]
+    fn the_automatic_capture_joins_a_page_that_repeats_as_before() {
+        let (w, h) = (480, 320);
+        for shift in SHIFTS {
+            let j = Joiner::new(rows_alike(w, h, 0), w, h, 1.0, 60_000, false);
+            let (px, rows) = joined(j, rows_alike(w, h, shift), Some(shift));
+            // (moved by whole groups of rows, all but the strip stood still to it: painted plain
+            // as a side would be. As it always did: scrolled by hand that is seen through.)
+            assert!(rows == h + shift && (shift % 40 == 0 || px.unwrap() == rows_alike(w, h + shift, 0)), "moved {shift}");
+            // (a picture from further up the page is never lined up by it)
+            let mut j = Joiner::new(rows_alike(w, h, 400), w, h, 1.0, 60_000, false);
+            assert_eq!(j.push(page(w, 2000)[..w * h * 4].to_vec(), Some(shift)), Step::Lost);
+        }
+    }
+
+    /// One number for everything the automatic capture joins out of made-up pages (the page
+    /// that repeats at every distance, told right and told wrong; a page with a bar and a
+    /// sidebar; steps of every size): the number the code had before scrolling by hand
+    /// learnt to tell a page that repeats, so that the automatic capture is known unchanged.
+    #[test]
+    fn the_automatic_capture_joins_exactly_what_it_did() {
+        let mut sum = 0xcbf2_9ce4_8422_2325u64;
+        let mut add = |bytes: &[u8]| {
+            for b in bytes {
+                sum = (sum ^ *b as u64).wrapping_mul(0x100_0000_01b3);
+            }
+        };
+        let (w, h) = (480, 320);
+        for shift in SHIFTS {
+            for near in [shift, shift + 30, 100] {
+                let mut j = Joiner::new(rows_alike(w, h, 0), w, h, 1.0, 60_000, false);
+                let step = j.push(rows_alike(w, h, shift), Some(near));
+                let step2 = j.push(rows_alike(w, h, shift + 77), Some(77));
+                add(&[matches!(step, Step::Added(_)) as u8, matches!(step2, Step::Added(_)) as u8, j.lost() as u8]);
+                add(&(j.rows().0 as u32).to_le_bytes());
+                add(&(j.sides().0 .0 as u32 + j.sides().0 .1 as u32).to_le_bytes());
+                add(&j.finish().0);
+            }
+        }
+        let pg = page(W, 3000);
+        for scale in [1.0f32, 2.0] {
+            let mut j = Joiner::new(view(&pg, W, H, 0), W, H, scale, 1500, false);
+            for (at, near) in [(100, 100), (240, 150), (330, 90), (331, 90), (500, 160), (500, 160), (460, 100), (900, 150), (640, 150), (800, 150), (1000, 200), (1200, 200), (1400, 200)] {
+                let step = j.push(view(&pg, W, H, at), Some(near));
+                add(&[match step {
+                    Step::Same => 0,
+                    Step::Added(_) => 1,
+                    Step::Back => 2,
+                    Step::Full => 4,
+                    _ => 3,
+                }]);
+                add(&(j.height() as u32).to_le_bytes());
+            }
+            add(&j.finish().0);
+        }
+        assert_eq!(sum, AUTO_SUM, "{sum:#x}");
+    }
+    const AUTO_SUM: u64 = 0xa138_1040_04fa_d668;
+
     #[test]
     fn a_click_ends_it_and_a_drag_is_the_pages() {
         // a click: the press and the release are both kept from the page
@@ -615,6 +1068,8 @@ mod tests {
         // and the next click ends it
         assert_eq!(c.down(50, 50), Pass::Swallow);
         assert_eq!(c.up(), Pass::Finish);
+        // the wheel is the page's, once the first picture of the page is taken
+        assert_eq!((c.wheel(false), c.wheel(true)), (Pass::Swallow, Pass::Through));
         // (the release of the click that chose "By hand", should it come late)
         assert_eq!(Clicks::default().up(), Pass::Through);
     }
@@ -646,16 +1101,250 @@ mod tests {
         let (ww, wh) = size(1.0);
         assert_eq!((ww, wh), (242, 68));
         // room below: just under the area, centred on it
-        assert_eq!(place((400, 200, 1000, 700), m, ww, wh), (700 - ww / 2, 700, Spot::Below));
+        assert_eq!(place((400, 200, 1000, 700), m, ww, wh, true), (700 - ww / 2, 700, Spot::Below));
         // the area reaches the bottom of the screen: above it
-        assert_eq!(place((400, 200, 1000, 1060), m, ww, wh), (700 - ww / 2, 200 - wh, Spot::Above));
+        assert_eq!(place((400, 200, 1000, 1060), m, ww, wh, true), (700 - ww / 2, 200 - wh, Spot::Above));
         // no room above either: inside, at its bottom edge
-        assert_eq!(place((400, 20, 1000, 1070), m, ww, wh), (700 - ww / 2, 1070 - wh, Spot::Inside));
+        assert_eq!(place((400, 20, 1000, 1070), m, ww, wh, true), (700 - ww / 2, 1070 - wh, Spot::Inside));
         // (never off the screen sideways)
-        assert_eq!(place((0, 200, 100, 700), m, ww, wh).0, 0);
-        assert_eq!(place((1850, 200, 1920, 700), m, ww, wh).0, 1920 - ww);
+        assert_eq!(place((0, 200, 100, 700), m, ww, wh, true).0, 0);
+        assert_eq!(place((1850, 200, 1920, 700), m, ww, wh, true).0, 1920 - ww);
         // a second screen to the left, with its own edges
-        assert_eq!(place((-1800, 100, -1000, 600), (-1920, 0, 0, 1080), ww, wh), (-1400 - ww / 2, 600, Spot::Below));
+        assert_eq!(place((-1800, 100, -1000, 600), (-1920, 0, 0, 1080), ww, wh, true), (-1400 - ww / 2, 600, Spot::Below));
+    }
+
+    /// The system would not leave the control's window out of what is captured (or is too
+    /// old to): the control never stands in the area while it is looked at.
+    #[test]
+    fn a_control_that_would_be_in_the_picture_never_stands_in_the_area() {
+        let (ww, wh) = size(1.0);
+        for m in [(0, 0, 1920, 1080), (-1920, 0, 0, 1080), (0, 0, 1280, 720)] {
+            let (mw, mh) = (m.2 - m.0, m.3 - m.1);
+            // areas of every kind: small, full height at either side and in the middle, all of it
+            for (l, t, r, b) in [
+                (m.0 + 400, 200, m.0 + 1000, 700),
+                (m.0 + 400, 200, m.0 + 1000, mh - 20),
+                (m.0 + 400, 20, m.0 + 1000, mh - 10),
+                (m.0, 0, m.0 + 600, mh),
+                (m.2 - 600, 0, m.2, mh),
+                (m.0 + 100, 10, m.2 - 100, mh - 10),
+                (m.0, 0, m.2, mh),
+                (m.0 + 120, 0, m.0 + 180, mh),
+            ] {
+                let (x, y, spot) = place((l, t, r, b), m, ww, wh, false);
+                assert!(spot != Spot::Inside, "{:?} on {mw}: never inside", (l, t, r, b));
+                let apart = x + ww <= l || x >= r || y + wh <= t || y >= b;
+                assert_eq!(apart, spot != Spot::Aside, "{:?} on {mw}: {spot:?} at {x},{y}", (l, t, r, b));
+                // (and all of it on the screen)
+                assert!(x >= m.0 && x + ww <= m.2 && y >= m.1 && y + wh <= m.3);
+                // with room below or above it stands where it would have stood anyway
+                if let (_, _, s @ (Spot::Below | Spot::Above)) = place((l, t, r, b), m, ww, wh, true) {
+                    assert_eq!(spot, s);
+                }
+            }
+        }
+        let m = (0, 0, 1920, 1080);
+        // no room below or above: beside the area, to the right first
+        assert_eq!(place((400, 20, 1000, 1070), m, ww, wh, false), (1000, 545 - wh / 2, Spot::Beside));
+        assert_eq!(place((1300, 20, 1900, 1070), m, ww, wh, false), (1300 - ww, 545 - wh / 2, Spot::Beside));
+        // nowhere at all (the whole screen): over the area, and away for every look at it
+        let (_, _, spot) = place((0, 0, 1920, 1080), m, ww, wh, false);
+        assert_eq!(spot, Spot::Aside);
+        assert!(shows(spot, false) && !shows(spot, true));
+        for spot in [Spot::Below, Spot::Above, Spot::Inside, Spot::Beside] {
+            assert!(shows(spot, true) && shows(spot, false), "{spot:?} stays");
+        }
+    }
+
+    /// What scrolling by hand needs, made up: `fails` is not to be had.
+    struct Shop {
+        fails: Option<Need>,
+        held: Vec<Need>,
+        asked: Vec<Need>,
+    }
+
+    impl Setup for Shop {
+        fn get(&mut self, need: Need) -> bool {
+            self.asked.push(need);
+            let ok = self.fails != Some(need);
+            if ok {
+                self.held.push(need);
+            }
+            ok
+        }
+        fn free(&mut self, need: Need) {
+            // (given back the last first, and only what was got)
+            assert_eq!(self.held.pop(), Some(need));
+        }
+    }
+
+    #[test]
+    fn it_begins_only_with_everything_that_can_end_it() {
+        let mut shop = Shop { fails: None, held: vec![], asked: vec![] };
+        assert_eq!(set_up(&mut shop), Ok(()));
+        assert_eq!(shop.held, NEEDS);
+        for (i, need) in NEEDS.into_iter().enumerate() {
+            let mut shop = Shop { fails: Some(need), held: vec![], asked: vec![] };
+            assert_eq!(set_up(&mut shop), Err(need));
+            assert!(shop.held.is_empty(), "without {need:?} nothing is kept: no window, no clock, no watch");
+            assert_eq!(shop.asked, NEEDS[..=i], "and nothing more is asked for");
+        }
+    }
+
+    /// The system, made up, with a clock of its own: a page that the wheel moves at set
+    /// times, a screen that is clear from `clear_at` and cannot be photographed from `blind`
+    /// to `sees`, the user who ends it, and an owner who is there until `owner_until`.
+    struct Fake {
+        pg: Vec<u8>,
+        t: u64,
+        clear_at: u64,
+        wheel: Vec<(u64, usize)>,
+        at: usize,
+        ends: Vec<(u64, End)>,
+        blind: u64,
+        sees: u64,
+        owner_until: u64,
+        ready_at: Option<u64>,
+        said: Vec<Says>,
+        looks: Vec<u64>,
+    }
+
+    impl Fake {
+        fn new(wheel: &[(u64, usize)], ends: &[(u64, End)]) -> Fake {
+            Fake { pg: page(W, 3000), t: 0, clear_at: 30, wheel: wheel.to_vec(), at: 0, ends: ends.to_vec(), blind: u64::MAX, sees: u64::MAX, owner_until: u64::MAX, ready_at: None, said: vec![], looks: vec![] }
+        }
+        fn run(&mut self) -> Outcome {
+            session(self, W, H, 1.0, 60_000)
+        }
+    }
+
+    impl Rig for Fake {
+        fn now(&mut self) -> u64 {
+            self.t
+        }
+        fn wait(&mut self, ms: u64) {
+            self.t += ms;
+        }
+        fn clear(&mut self) -> bool {
+            self.t >= self.clear_at
+        }
+        fn grab(&mut self) -> Option<Vec<u8>> {
+            self.looks.push(self.t);
+            // (a look takes its time)
+            self.t += 6;
+            if self.t >= self.blind && self.t < self.sees {
+                return None;
+            }
+            // (the wheel moves the page only once it is let through to it)
+            for (when, to) in self.wheel.clone() {
+                let ready = self.ready_at.map(|r| when >= r).unwrap_or(false);
+                if when <= self.t && Clicks::default().wheel(ready) == Pass::Through {
+                    self.at = self.at.max(to);
+                }
+            }
+            Some(view(&self.pg, W, H, self.at))
+        }
+        fn end(&mut self) -> Option<End> {
+            self.ends.iter().find(|(when, _)| *when <= self.t).map(|(_, end)| *end)
+        }
+        fn owned(&mut self) -> bool {
+            self.t < self.owner_until
+        }
+        fn tell(&mut self, says: Says) {
+            if matches!(says, Says::Height(_)) && self.ready_at.is_none() {
+                self.ready_at = Some(self.t);
+            }
+            self.said.push(says);
+        }
+    }
+
+    fn whole(out: Outcome, pg: &[u8], to: usize) -> bool {
+        match out {
+            Outcome::Page { px, rows, part, cut } => rows == to + H && !part && !cut && px == pg[..rows * W * 4],
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn the_first_rows_are_taken_before_the_page_can_be_scrolled() {
+        // The wheel 100 ms after it began, while the overlay is still leaving the screen:
+        // the page stays where it is until its first rows were seen.
+        let mut f = Fake::new(&[(100, 90), (230, 90), (300, 200), (420, 330)], &[(600, End::Done)]);
+        f.clear_at = 150;
+        let out = f.run();
+        assert!(f.looks[0] >= 150, "no look before the screen is clear");
+        assert_eq!(f.said[..2], [Says::Preparing, Says::Height(H)], "it says how tall only once the first picture is taken");
+        assert!(f.ready_at.unwrap() < 230 && whole(out, &f.pg, 330), "the page from its very top");
+        // The screen clear at once: the first picture is taken long before that wheel.
+        let mut f = Fake::new(&[(100, 90), (300, 200)], &[(500, End::Done)]);
+        let out = f.run();
+        assert!(f.looks[0] >= 30 && f.looks[0] < 100 && f.ready_at.unwrap() < 100);
+        assert!(whole(out, &f.pg, 200));
+        // (a screen that never says it is clear is not waited for for ever)
+        let mut f = Fake::new(&[(900, 120)], &[(1200, End::Done)]);
+        f.clear_at = u64::MAX;
+        let out = f.run();
+        assert!(f.looks[0] >= FENCE_MS && f.looks[0] < FENCE_MS + 50 && whole(out, &f.pg, 120));
+        // Done before anything was scrolled: the area as it stands
+        let mut f = Fake::new(&[], &[(10, End::Done)]);
+        let out = f.run();
+        assert!(f.looks[0] >= 30 && whole(out, &f.pg, 0));
+    }
+
+    #[test]
+    fn esc_before_the_first_picture_reads_nothing() {
+        for (esc, clear_at) in [(0, 30), (5, 150), (140, 150)] {
+            let mut f = Fake::new(&[(100, 90)], &[(esc, End::Cancel)]);
+            f.clear_at = clear_at;
+            assert!(matches!(f.run(), Outcome::Cancelled));
+            assert!(f.looks.is_empty() && f.said == [Says::Preparing], "Esc at {esc}: the screen was never looked at");
+        }
+        // (and later on it is as it was: nothing is kept)
+        let mut f = Fake::new(&[(100, 90)], &[(300, End::Cancel)]);
+        assert!(matches!(f.run(), Outcome::Cancelled));
+    }
+
+    #[test]
+    fn a_look_that_fails_keeps_what_was_joined_as_a_part() {
+        // The last look (Done) gives no picture: the page until then, said to be a part.
+        let mut f = Fake::new(&[(100, 90), (200, 210)], &[(400, End::Done)]);
+        f.blind = 395;
+        let Outcome::Page { px, rows, part, cut } = f.run() else { panic!("the page is not thrown away") };
+        assert!(part && !cut && rows == 210 + H && px == f.pg[..rows * W * 4]);
+        // The screen gone for good while it runs: it ends by itself, soon, with what there is.
+        let mut f = Fake::new(&[(100, 90), (200, 210), (900, 300)], &[]);
+        f.blind = 500;
+        let Outcome::Page { px, rows, part, .. } = f.run() else { panic!() };
+        assert!(part && rows == 210 + H && px == f.pg[..rows * W * 4]);
+        assert!(f.t < 500 + 2 * BLIND as u64 * LOOK_MS, "ended at {}", f.t);
+        // Gone for a moment only (a display changing): nothing is lost, and it is no part.
+        let mut f = Fake::new(&[(100, 90), (200, 210), (420, 300)], &[(700, End::Done)]);
+        (f.blind, f.sees) = (300, 400);
+        let out = f.run();
+        assert!(whole(out, &f.pg, 300));
+        // Not even a first picture: there is nothing to keep.
+        let mut f = Fake::new(&[], &[(400, End::Done)]);
+        f.blind = 0;
+        assert!(matches!(f.run(), Outcome::Failed));
+    }
+
+    #[test]
+    fn it_ends_by_itself_when_whatever_could_end_it_is_gone() {
+        // (the control and the watch on the mouse and the keys went away while it ran)
+        let mut f = Fake::new(&[(100, 90), (200, 210)], &[]);
+        f.owner_until = 350;
+        let Outcome::Page { px, rows, part, .. } = f.run() else { panic!() };
+        assert!(part && rows == 210 + H && px == f.pg[..rows * W * 4]);
+        assert!(f.t < 350 + 2 * LOOK_MS, "ended at {}", f.t);
+        // (gone before it began: nothing is looked at)
+        let mut f = Fake::new(&[], &[]);
+        f.owner_until = 0;
+        assert!(matches!(f.run(), Outcome::Failed) && f.looks.is_empty());
+        // at the height limit it goes on waiting for Done, and Done still ends it
+        let mut f = Fake::new(&[(100, 90), (200, 210), (300, 330)], &[(800, End::Done)]);
+        let out = session(&mut f, W, H, 1.0, 400);
+        let Outcome::Page { rows, cut, .. } = out else { panic!() };
+        assert!(cut && rows == 90 + H && f.said.last() == Some(&Says::Full) && f.t < 900);
     }
 
     #[test]
@@ -668,7 +1357,7 @@ mod tests {
             let (lw, lh) = size(s);
             let o = (PM * s).round();
             // everything it can say fits between the arrow and Done
-            for says in [Says::Height(120_000), Says::Lost, Says::Full] {
+            for says in [Says::Height(120_000), Says::Lost, Says::Full, Says::Preparing] {
                 let tw = text::measure(&words(says), Font::Strong, s).0 as f32;
                 assert!(38.0 * s + tw <= (DONE.0 - 4.0) * s, "{says:?} at {s}: {tw}");
             }
@@ -735,5 +1424,18 @@ mod tests {
             times.push((t0.elapsed().as_secs_f64() * 1000.0, step));
         }
         eprintln!("joining 3840 x 1800: {times:.1?}");
+        // (a page that is mostly empty lines up after a fashion at nearly every distance, and
+        // one that repeats at many: the most there is to hold against each other)
+        for (name, pg) in [("mostly empty", writing(w, 6000, 44)), ("repeating", rows_alike(w, 6000, 0))] {
+            let mut j = Joiner::new(view(&pg, w, h, 0), w, h, 2.0, 120_000, true);
+            let mut times = Vec::new();
+            for at in [40, 80, 121, 400, 900, 880, 1500, 1500, 2300] {
+                let v = view(&pg, w, h, at);
+                let t0 = std::time::Instant::now();
+                let step = j.push(v, None);
+                times.push((t0.elapsed().as_secs_f64() * 1000.0, step));
+            }
+            eprintln!("joining 3840 x 1800, {name}: {times:.1?}");
+        }
     }
 }

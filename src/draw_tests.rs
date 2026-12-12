@@ -703,8 +703,8 @@ fn the_distance_to_a_stretch_is_to_its_nearest_point() {
 
 // ---------------------------------------------------------------- icons and small parts
 
-const ICONS: [Icon; 50] = [
-    Icon::Wheel, Icon::Ring, Icon::Stopwatch, Icon::Camera,
+const ICONS: [Icon; 49] = [
+    Icon::Wheel, Icon::Stopwatch, Icon::Camera,
     Icon::Arrow, Icon::Undo, Icon::Copy, Icon::Save, Icon::Close, Icon::Area, Icon::Monitor, Icon::Video, Icon::Folder, Icon::Power, Icon::Stop, Icon::Blur,
     Icon::Install, Icon::Rect, Icon::Text, Icon::Pause, Icon::Play, Icon::Trash, Icon::Check, Icon::Info, Icon::Step, Icon::Scroll, Icon::Move, Icon::Pdf,
     Icon::Gear, Icon::Keys, Icon::Pin, Icon::Ellipse, Icon::Line, Icon::Filled, Icon::Double, Icon::Triangle, Icon::Star, Icon::Pen, Icon::Marker, Icon::Callout,

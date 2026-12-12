@@ -22,6 +22,9 @@ use std::time::Instant;
 
 /// What Settings > Menu calls the three looks, in the order of `config.countdown`.
 pub const STYLES: [&str; 3] = ["Big bang", "Follows the menu", "Edge line"];
+/// What the system says when the screen could not be taken again (at the end of a countdown,
+/// or by "Now"): its title and its line.
+pub const RETAKE_FAILED: (&str, &str) = ("Couldn't retake", "Kept your picture and marks.");
 /// The seconds a countdown can run, as the chips offer them.
 pub const SECS: [u8; 3] = [3, 5, 10];
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -114,6 +117,9 @@ pub struct Count {
     /// (0 top left, then clockwise).
     q: (f32, f32),
     corner: usize,
+    /// What the overlay's own picture showed at the last step: the flash, the real menu.
+    flashed: bool,
+    menu_real: bool,
     /// The pointer is on the shape: the red cross shows in place of the number.
     hover: bool,
     hov: Glide,
@@ -163,6 +169,28 @@ pub struct Handoff {
 }
 
 const RS: f32 = 18.0;
+/// How long the countdown's picture of the menu and the real menu cross-fade, at the start and
+/// at the end (ms).
+const HAND: f32 = 110.0;
+/// How long one second's number takes to give way to the next (ms).
+const SWAP: f32 = 110.0;
+/// The white flash over the area as it is taken again: how strong, and how long it fades (ms).
+const FLASH: f32 = 0.28;
+const FLASH_MS: f32 = 320.0;
+/// How much room the area's outline leaves round the countdown's shape where the two meet
+/// (the screen's units): the outline goes round the shape in a rounded cut-out, and the number
+/// and the frame never touch.
+pub const NOTCH: f32 = 5.0;
+
+/// Whether the point lies in the rounded box (its middle, width, height and rounding).
+fn in_round(px: f32, py: f32, n: (f32, f32, f32, f32, f32)) -> bool {
+    let (cx, cy, w, h, r) = n;
+    let (dx, dy) = ((px - cx).abs() - (w / 2.0 - r), (py - cy).abs() - (h / 2.0 - r));
+    if dx > r || dy > r {
+        return false;
+    }
+    dx <= 0.0 || dy <= 0.0 || dx * dx + dy * dy <= r * r
+}
 /// The toolbar's own corner radius, which the capsule keeps.
 const BAR_R: f32 = 12.0;
 
@@ -379,15 +407,16 @@ fn icon_a(pm: &mut PixmapMut, icon: Icon, x: f32, y: f32, size: f32, rgb: u32, a
     ghost(pm, R { l: x as i32 - m, t: y as i32 - m, r: x as i32 + m, b: y as i32 + m }, a, |pm| draw_icon_turned(pm, icon, x, y, size, rgb, deg));
 }
 
-/// A number in the strong font, centred on (cx, cy), `a` of it showing.
-fn number(pm: &mut PixmapMut, n: u8, cx: f32, cy: f32, sc: f32, rgb: u32, a: f32) {
+/// A number in the strong weight, `px` pixels high, centred on (cx, cy), `a` of it showing.
+fn number(pm: &mut PixmapMut, n: u8, cx: f32, cy: f32, px: f32, rgb: u32, a: f32) {
     if a <= 0.02 {
         return;
     }
     let s = n.to_string();
-    let (tw, th) = text::measure(&s, Font::Strong, sc);
+    let (tw, th) = text::measure_px(&s, px);
     let (w, h) = (pm.width() as i32, pm.height() as i32);
-    text::draw(pm.data_mut(), w, h, (cx - tw as f32 / 2.0).round() as i32, (cy - th as f32 / 2.0).round() as i32, &s, Font::Strong, rgb, (a.min(1.0) * 255.0) as u8, sc);
+    let (x, y) = ((cx - tw as f32 / 2.0).round() as i32, (cy - th as f32 / 2.0).round() as i32);
+    ghost(pm, R { l: x - 1, t: y - 1, r: x + tw + 1, b: y + th + 1 }, a.min(1.0), |pm| text::draw_px(pm.data_mut(), w, h, x, y, &s, px, rgb));
 }
 
 /// A part of a box's outline in whole pixels: from `from` to `from + len` of the way round
@@ -457,14 +486,31 @@ pub fn box_near(l: f32, t: f32, w: f32, h: f32, x: f32, y: f32) -> f32 {
 pub fn pill_morph(buf: &mut [u8], lw: i32, lh: i32, s: f32, k: f32, from: &Handoff) {
     use crate::ui::recpill::{PH, PW};
     let k = c01(k);
-    // (the control as it will stand, for the end of the way)
-    let mut end = vec![0u8; buf.len()];
-    crate::ui::recpill::render(&mut end, lw, lh, s, 0, false, true, false, None);
+    // (the control as it will stand, for the end of the way: drawn once for a size, a scaling
+    // and a theme, not anew for every frame of the way)
+    thread_local! {
+        static END: std::cell::RefCell<Option<((i32, i32, u32, u8), std::rc::Rc<Vec<u8>>)>> = const { std::cell::RefCell::new(None) };
+    }
+    let key = (lw, lh, s.to_bits(), theme());
+    let end = END.with(|e| {
+        let mut e = e.borrow_mut();
+        match e.as_ref() {
+            Some((k, px)) if *k == key && px.len() == buf.len() => px.clone(),
+            _ => {
+                let mut px = vec![0u8; buf.len()];
+                crate::ui::recpill::render(&mut px, lw, lh, s, 0, false, true, false, None);
+                let px = std::rc::Rc::new(px);
+                *e = Some((key, px.clone()));
+                px
+            }
+        }
+    });
+    let end: &[u8] = &end;
     buf.fill(0);
     let (cx, cy) = (lw as f32 / 2.0, lh as f32 / 2.0);
     if from.reduced {
         // (less motion: it only fades in where it stands)
-        for (d, e) in buf.iter_mut().zip(&end) {
+        for (d, e) in buf.iter_mut().zip(end) {
             *d = (*e as f32 * k) as u8;
         }
         return;
@@ -480,13 +526,25 @@ pub fn pill_morph(buf: &mut [u8], lw: i32, lh: i32, s: f32, k: f32, from: &Hando
         fill_circle(&mut pm, cx + dx, cy + dy, rr + 1.5 * s, RED, (70.0 * (1.0 - k)) as u8);
         fill_circle(&mut pm, cx + dx, cy + dy, rr, RED, 255);
     }
-    // (the time and the buttons, over the last part of the way)
+    // (the time and the buttons, over the last part of the way. Not the control's own red dot:
+    // the one that travels is the dot, and lands where that one blinks; both showed at once
+    // before, two red dots side by side three quarters of the way)
     let a = c01((k - 0.55) / 0.45);
-    if a > 0.0 {
+    if a > 0.0 && k < 1.0 {
         let ka = (a * 256.0) as u32;
-        for (d, e) in buf.iter_mut().zip(&end) {
-            *d = ((*d as u32 * (256 - ka) + *e as u32 * ka) >> 8) as u8;
+        let (dot_x, dot_r) = (cx + (20.0 - PW / 2.0) * s, 9.0 * s);
+        for (i, (d, e)) in buf.chunks_exact_mut(4).zip(end.chunks_exact(4)).enumerate() {
+            let (x, y) = ((i as i32 % lw) as f32 + 0.5, (i as i32 / lw) as f32 + 0.5);
+            if (x - dot_x).abs() <= dot_r && (y - cy).abs() <= dot_r {
+                continue;
+            }
+            for c in 0..4 {
+                d[c] = ((d[c] as u32 * (256 - ka) + e[c] as u32 * ka) >> 8) as u8;
+            }
         }
+    } else if k >= 1.0 {
+        // (arrived: the control itself)
+        buf.copy_from_slice(end);
     }
 }
 
@@ -510,6 +568,15 @@ pub fn pill_leave(buf: &mut [u8], lw: i32, lh: i32, s: f32, k: f32, reduced: boo
 impl Count {
     fn bar(&self) -> bool {
         matches!(self.menu, Menu::Bar { .. })
+    }
+
+    /// The small shape's size and rounding in units of the menu's own scale. The edge line's
+    /// tab is never smaller than at the screen's scaling, whatever the menu's size: it carries
+    /// a number that must be read (at 60 % its two digits no longer fitted it).
+    fn tgt(&self) -> (f32, f32, f32) {
+        let (w, h, r) = target(self.style, self.bar());
+        let k = if self.style == Style::Edge { (self.scale / self.sc).max(1.0) } else { 1.0 };
+        (w * k, h * k, r * k)
     }
 
     fn hub(&self) -> f32 {
@@ -626,6 +693,39 @@ impl Count {
         }
     }
 
+    /// How much of the menu in the countdown's own picture shows, 0 to 1. The countdown draws
+    /// the menu plainly (no frosted glass over a live screen), so it takes over from the real
+    /// menu in the overlay's picture, and hands back to it, by a short cross-fade (`HAND` ms)
+    /// instead of at one frame: the real menu is still there under it for the first moment,
+    /// and there again for the last (`real_menu`).
+    fn hand(&self, t: f32) -> f32 {
+        if self.reduced {
+            return 1.0;
+        }
+        match self.phase {
+            Phase::Go => c01(t / HAND),
+            _ => 1.0 - c01((t - (self.back_len() - HAND)) / HAND),
+        }
+    }
+
+    /// Whether the overlay's own picture shows the real menu at `t` ms of the phase.
+    fn real_menu(&self, t: f32) -> bool {
+        !self.reduced
+            && match self.phase {
+                Phase::Go => t < HAND,
+                _ => t >= self.back_len() - HAND,
+            }
+    }
+
+    /// How solid the menu's glass is in the countdown's picture (of 255): the real menu's at
+    /// the moment it takes over, then nearly solid, as the small shape is.
+    fn solid(&self, t: f32) -> f32 {
+        match self.phase {
+            Phase::Go => mix(168.0, 236.0, c01(t / 140.0)),
+            _ => 236.0,
+        }
+    }
+
     /// The menu's middle (pixels of the overlay).
     fn home(&self) -> (f32, f32) {
         match &self.menu {
@@ -638,7 +738,7 @@ impl Count {
     /// and how far the menu has shrunk (eased).
     fn shape(&self, v: &Vals) -> (f32, f32, f32, f32, f32, f32) {
         let sc = self.sc;
-        let (tw, th, tr) = target(self.style, self.bar());
+        let (tw, th, tr) = self.tgt();
         let e = self.shrink(v.p);
         let (hx, hy) = self.home();
         let (cx, cy) = (mix(hx, self.q.0, v.g), mix(hy, self.q.1, v.g));
@@ -655,6 +755,18 @@ impl Count {
             }
             Menu::Bar { rect, .. } => (cx, cy, mix(rect.w() as f32, tw * sc, e), mix(rect.h() as f32, th * sc, e), mix(BAR_R, tr, e) * sc, e),
         }
+    }
+
+    /// The cut-out the area's outline makes round the shape: the shape (with all that Big bang
+    /// strains outward to) and `NOTCH` round it, as its middle, width, height and rounding in
+    /// the overlay's pixels.
+    fn notch(&self, v: &Vals) -> (f32, f32, f32, f32, f32) {
+        let (cx, cy, w, h, r, _) = self.shape(v);
+        let mut d = NOTCH * self.scale;
+        if self.style == Style::Bang {
+            d += (bang_vals(0.0, 1.0, false, self.bar(), self.hub()).max + 1.5) * self.sc * c01((v.p - 0.5) / 0.5);
+        }
+        (cx, cy, w + 2.0 * d, h + 2.0 * d, (r + d).min(w / 2.0 + d).min(h / 2.0 + d))
     }
 
     /// Whether the menu is still on its way into the shape or out of it (the larger picture).
@@ -698,7 +810,9 @@ impl Overlay {
         // Edge line: the tab stands just outside the corner furthest from the pointer, on the
         // screen; the line starts at that corner.
         let (tw, th, _) = target(Style::Edge, bar);
-        let (tw, th, gap) = (tw * sc, th * sc, 6.0 * sc);
+        // (the tab is no smaller than at the screen's own scaling: `Count::tgt`)
+        let tk = sc.max(self.scale);
+        let (tw, th, gap) = (tw * tk, th * tk, 6.0 * tk);
         let m = self.monitor_of(sel);
         let (mx, my) = (self.mouse.0 as f32, self.mouse.1 as f32);
         let mut best: Option<(f32, usize, (f32, f32))> = None;
@@ -710,7 +824,14 @@ impl Overlay {
             if y - th / 2.0 < m.t as f32 + 2.0 || y + th / 2.0 > m.b as f32 - 2.0 {
                 y = if low { sel.b as f32 - gap - th / 2.0 } else { sel.t as f32 + gap + th / 2.0 };
             }
-            let d = (px - mx).hypot(py - my);
+            // (all of the tab, and the room round it that takes the click, on its screen: a
+            // strip a few pixels wide at the screen's edge had half its tab, or all its
+            // number, beyond the edge)
+            let e = 8.0 * tk;
+            let x = x.min(m.r as f32 - tw / 2.0 - e).max(m.l as f32 + tw / 2.0 + e);
+            let y = y.min(m.b as f32 - th / 2.0 - e).max(m.t as f32 + th / 2.0 + e);
+            // (the corner furthest from the pointer; of two as far, the one whose tab moved least)
+            let d = (px - mx).hypot(py - my) - (x - px).abs().min(tw) * 0.01;
             if best.map(|b| d > b.0).unwrap_or(true) {
                 best = Some((d, k, (x, y)));
             }
@@ -727,6 +848,8 @@ impl Overlay {
             scale: self.scale,
             q,
             corner,
+            flashed: false,
+            menu_real: true,
             hover: false,
             hov: Glide::at(0.0),
             p0: 1.0,
@@ -766,8 +889,32 @@ impl Overlay {
         self.count.as_ref().map(|c| c.vals().dim).unwrap_or(1.0)
     }
 
+    /// Whether the overlay's own picture shows the menu now: always but while a countdown's
+    /// picture has it (`Count::real_menu`).
+    pub fn menu_shows(&self) -> bool {
+        self.count.as_ref().map(|c| c.real_menu(c.ms())).unwrap_or(true)
+    }
+
+    /// How much of the white flash lies over the area now (0 to 1 of white): the picture was
+    /// just taken again at the end of a countdown.
+    pub fn count_flash(&self) -> f32 {
+        match self.count.as_ref() {
+            Some(c) if c.phase == Phase::Back => FLASH * (1.0 - c01(c.ms() / if c.reduced { FLASH_MS / 2.0 } else { FLASH_MS })),
+            _ => 0.0,
+        }
+    }
+
     /// One step of the countdown; the system's window asks every frame and does what it says.
     pub fn count_tick(&mut self) -> Step {
+        // (the overlay's own picture changes while the flash fades, and when the real menu
+        // comes or goes under the countdown's)
+        let (flash, shows) = (self.count_flash() > 0.0, self.menu_shows());
+        if let Some(c) = self.count.as_mut() {
+            if flash || c.flashed || c.menu_real != shows {
+                (c.flashed, c.menu_real) = (flash, shows);
+                self.inval = Some(self.bounds());
+            }
+        }
         let Some(c) = self.count.as_mut() else { return Step::Idle };
         let t = c.ms();
         match c.phase {
@@ -797,10 +944,22 @@ impl Overlay {
     }
 
     /// The screen was taken again at zero: the same area is on the new picture, with the marks
-    /// drawn before, and the menu grows back. False when the picture is not the overlay's size
-    /// (a screen came or went meanwhile): the system then closes the capture.
-    pub fn count_shot(&mut self, shot: Shot) -> bool {
-        if !self.retake(shot) {
+    /// drawn before, and the menu grows back. False when there is no picture or it is not the
+    /// overlay's (a screen came, went or moved meanwhile): then nothing is replaced. The old
+    /// picture, the area and the marks stay, and the menu grows back over them as after a
+    /// cancel; the system says so (`RETAKE_FAILED`).
+    pub fn count_shot(&mut self, shot: Option<Shot>) -> bool {
+        if !shot.map(|s| self.retake(s)).unwrap_or(false) {
+            if let Some(c) = self.count.as_mut() {
+                // (from the small shape, with nothing of the frozen picture showing yet)
+                let v = c.vals();
+                (c.p0, c.g0, c.rem0, c.dim0) = (1.0, v.g, 0.0, v.dim);
+                c.phase = Phase::Cancel;
+                c.since = crate::ui::anim::now();
+                c.hover = false;
+                c.hov = Glide::at(0.0);
+            }
+            self.inval = Some(self.bounds());
             return false;
         }
         if let Some(c) = self.count.as_mut() {
@@ -814,8 +973,10 @@ impl Overlay {
 
     /// A new picture of the screen under the same area and the same marks ("now" under Delay
     /// capture, and the end of a countdown).
+    /// It must be a picture of the same screens: the same size, at the same place of the
+    /// desktop (the area and the marks are places on it). Else nothing changes.
     pub fn retake(&mut self, shot: Shot) -> bool {
-        if shot.w != self.shot.w || shot.h != self.shot.h || shot.px.len() != self.shot.px.len() {
+        if shot.w != self.shot.w || shot.h != self.shot.h || shot.px.len() != self.shot.px.len() || shot.x != self.shot.x || shot.y != self.shot.y {
             return false;
         }
         self.shot = shot;
@@ -895,7 +1056,7 @@ impl Overlay {
                 Menu::Bar { rect, .. } => (rect.w() as f32 / 2.0 + 44.0 * sc, rect.h() as f32 / 2.0 + 44.0 * sc),
             }
         } else {
-            let (tw, th, _) = target(c.style, c.bar());
+            let (tw, th, _) = c.tgt();
             ((tw / 2.0 + 36.0) * sc, (th / 2.0 + 36.0) * sc)
         };
         let (hw, hh) = (half_w.ceil() as i32, half_h.ceil() as i32);
@@ -918,14 +1079,41 @@ impl Overlay {
         ])
     }
 
+    /// The cut-out of the area's outline round the countdown's shape, in the overlay's pixels
+    /// (its middle, width, height, rounding): None while nothing counts on a live screen.
+    pub fn count_notch(&self) -> Option<(f32, f32, f32, f32, f32)> {
+        let c = self.count.as_ref().filter(|c| c.phase != Phase::Back)?;
+        Some(c.notch(&c.vals()))
+    }
+
     /// Draws strip `i` of `count_strips` into `buf` (premultiplied BGRA, the strip's size).
     pub fn count_paint_strip(&self, i: usize, buf: &mut [u8]) {
         buf.fill(0);
-        let (Some(c), Some(s), Some(strips)) = (self.count.as_ref(), self.sel, self.count_strips()) else { return };
+        let Some(strips) = self.count_strips() else { return };
         let r = strips[i.min(3)];
         if r.w() <= 0 || r.h() <= 0 || buf.len() < (r.w() * r.h() * 4) as usize {
             return;
         }
+        self.count_strip_lines(i, buf);
+        // Where the shape stands on the outline, the outline is not drawn through it: it goes
+        // round it (`count_paint` draws that part, in the shape's own picture).
+        let Some(n) = self.count_notch() else { return };
+        let (x0, x1) = (((n.0 - n.2 / 2.0).floor() as i32 - r.l).clamp(0, r.w()), ((n.0 + n.2 / 2.0).ceil() as i32 - r.l).clamp(0, r.w()));
+        let (y0, y1) = (((n.1 - n.3 / 2.0).floor() as i32 - r.t).clamp(0, r.h()), ((n.1 + n.3 / 2.0).ceil() as i32 - r.t).clamp(0, r.h()));
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if in_round((r.l + x) as f32 + 0.5, (r.t + y) as f32 + 0.5, n) {
+                    let k = ((y * r.w() + x) * 4) as usize;
+                    buf[k..k + 4].fill(0);
+                }
+            }
+        }
+    }
+
+    /// The lines of strip `i`, whole.
+    fn count_strip_lines(&self, i: usize, buf: &mut [u8]) {
+        let (Some(c), Some(s), Some(strips)) = (self.count.as_ref(), self.sel, self.count_strips()) else { return };
+        let r = strips[i.min(3)];
         let Some(mut pm) = PixmapMut::from_bytes(buf, r.w() as u32, r.h() as u32) else { return };
         let v = c.vals();
         let live = (1.0 - v.dim) * v.vis;
@@ -981,7 +1169,9 @@ impl Overlay {
         }
         let Some(mut pm) = PixmapMut::from_bytes(buf, pane.w() as u32, pane.h() as u32) else { return };
         let pm = &mut pm;
-        let v = c.vals();
+        let mut v = c.vals();
+        // (the real menu is under it for a moment at each end: it fades in over it, and out)
+        v.vis *= c.hand(v.t);
         if v.vis <= 0.004 {
             return;
         }
@@ -989,13 +1179,77 @@ impl Overlay {
         let (ox, oy) = (pane.l as f32, pane.t as f32);
         let (edge, bar, bang) = (c.style == Style::Edge, c.bar(), c.style == Style::Bang);
         let (sx, sy, w, h, r, e) = c.shape(&v);
+        // Big bang: the core itself swells with every kick, plate and all.
+        let kick = bang.then(|| bang_vals(v.t, v.total, c.phase == Phase::Go, bar, c.hub()));
+        let (kw, kh, kr) = match &kick {
+            Some(b) => (b.bump * if bar { 2.0 } else { 1.0 } * sc, b.bump * if bar { 0.4 } else { 1.0 } * sc, b.bump * if bar { 0.2 } else { 0.5 } * sc),
+            None => (0.0, 0.0, 0.0),
+        };
         let (cx, cy) = (sx - ox, sy - oy);
         let hov = c.hov.val();
         let counting = c.phase != Phase::Back;
         let small = true;
-        // (the plate is as solid as the frozen picture is gone: over a live screen there is
-        // no glass)
-        let tint = (168.0 + 72.0 * (1.0 - v.dim)) as u8;
+        // The area's outline where the shape stands on it: it goes round the shape, along the
+        // cut-out's edge inside the area (the strips leave the cut-out empty).
+        if let (Some(s), true) = (self.sel, counting) {
+            let live = (1.0 - v.dim) * v.vis;
+            let n = c.notch(&v);
+            let one = c.scale.round().max(1.0);
+            // (the outline lies just outside the area: its middle line, half a line out)
+            let (l, t, r_, b) = (s.l as f32 - one / 2.0, s.t as f32 - one / 2.0, s.r as f32 + one / 2.0, s.b as f32 + one / 2.0);
+            let pts = round_points(n.0 - n.2 / 2.0, n.1 - n.3 / 2.0, n.2, n.3, n.4);
+            let inside = |p: &(f32, f32)| p.0 >= l && p.0 <= r_ && p.1 >= t && p.1 <= b;
+            if live > 0.01 && pts.iter().any(inside) && !pts.iter().all(inside) {
+                let mut pb = tiny_skia::PathBuilder::new();
+                let mut pen = false;
+                // (each stretch of the cut-out's edge inside the area, cut where it leaves it)
+                let cut = |a: (f32, f32), z: (f32, f32)| {
+                    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+                    for _ in 0..12 {
+                        let m = (lo + hi) / 2.0;
+                        if inside(&(a.0 + (z.0 - a.0) * m, a.1 + (z.1 - a.1) * m)) {
+                            lo = m;
+                        } else {
+                            hi = m;
+                        }
+                    }
+                    (a.0 + (z.0 - a.0) * lo, a.1 + (z.1 - a.1) * lo)
+                };
+                for w2 in pts.windows(2) {
+                    let (a, z) = (w2[0], w2[1]);
+                    match (inside(&a), inside(&z)) {
+                        (true, true) => {
+                            if !pen {
+                                pb.move_to(a.0 - ox, a.1 - oy);
+                                pen = true;
+                            }
+                            pb.line_to(z.0 - ox, z.1 - oy);
+                        }
+                        (true, false) => {
+                            if !pen {
+                                pb.move_to(a.0 - ox, a.1 - oy);
+                            }
+                            let q = cut(a, z);
+                            pb.line_to(q.0 - ox, q.1 - oy);
+                            pen = false;
+                        }
+                        (false, true) => {
+                            let q = cut(z, a);
+                            pb.move_to(q.0 - ox, q.1 - oy);
+                            pb.line_to(z.0 - ox, z.1 - oy);
+                            pen = true;
+                        }
+                        _ => pen = false,
+                    }
+                }
+                if let Some(path) = pb.finish() {
+                    let (rgb, a) = if edge { (RED, 0.28) } else { (ACCENT, 0.55) };
+                    stroke_path(pm, &path, one, rgb, a * live);
+                }
+            }
+        }
+        // (the plate is nearly solid: over a live screen there is no glass)
+        let tint = c.solid(v.t) as u8;
         let vis = v.vis;
         // Where the command's own icon stands in the capsule, and the number beside it.
         let capsule = bar && !edge;
@@ -1056,10 +1310,10 @@ impl Overlay {
                     }
                 }
                 let _ = fade;
-                plate(pm, cx, cy, w, h, r, sc, tint.max(175), c01(e), vis);
+                plate(pm, cx, cy, w + kw, h + kh, r + kr, sc, tint.max(175), c01(e), vis);
             }
             Menu::Bar { rect, items, seps, vertical } => {
-                plate(pm, cx, cy, w, h, r, sc, tint, c01(e), vis);
+                plate(pm, cx, cy, w + kw, h + kh, r + kr, sc, tint, c01(e), vis);
                 let (hx, hy) = c.home();
                 let (gx, gy) = (sx - hx, sy - hy);
                 let others = (1.0 - c01(v.p / 0.5)) * vis;
@@ -1113,12 +1367,11 @@ impl Overlay {
         }
         // Big bang: the squeezed lines, the frame they cannot pass, the red in the core.
         let (mut w, mut h, mut r) = (w, h, r);
-        if bang {
-            let b = bang_vals(v.t, v.total, c.phase == Phase::Go, bar, c.hub());
+        if let Some(b) = kick {
             let (w0, h0) = (w, h);
-            w += b.bump * if bar { 2.0 } else { 1.0 } * sc;
-            h += b.bump * if bar { 0.4 } else { 1.0 } * sc;
-            r += b.bump * if bar { 0.2 } else { 0.5 } * sc;
+            w += kw;
+            h += kh;
+            r += kr;
             let kb = c01((v.p - 0.75) / 0.25)
                 * vis
                 * match c.phase {
@@ -1128,16 +1381,32 @@ impl Overlay {
                 };
             if kb > 0.004 {
                 let (x, y) = (cx - w / 2.0, cy - h / 2.0);
-                // (the core itself: dense and red, hotter with every kick)
+                // (the core itself: dark in its middle, red towards its rim and glowing inward
+                // from it, hotter with every kick: the mockup's glow is nothing in the inner
+                // third rising to 36 % at the rim, under an inner shadow of ten units)
                 let heat = kb * (0.5 + 0.5 * b.heat);
-                fill_rrect(pm, x, y, w, h, r, RED, (255.0 * 0.2 * heat) as u8);
-                for (inset, f) in [(0.75, 0.5), (2.25, 0.3), (4.0, 0.17), (6.0, 0.08)] {
-                    let d = inset * sc;
-                    outline(pm, x + d, y + d, w - 2.0 * d, h - 2.0 * d, r - d, 1.5 * sc, RED, f * heat);
+                if let Some(path) = rrect(x, y, w, h, r) {
+                    let stops = vec![tiny_skia::GradientStop::new(0.3, col(RED, 0)), tiny_skia::GradientStop::new(1.0, col(RED, (255.0 * 0.36 * heat) as u8))];
+                    let half = (w.min(h) / 2.0).max(1.0);
+                    // (closest side: round for the ring's core, stretched along the capsule)
+                    let ts = tiny_skia::Transform::from_scale(w / 2.0 / half, h / 2.0 / half).post_translate(cx, cy);
+                    if let Some(sh) = tiny_skia::RadialGradient::new(tiny_skia::Point::from_xy(0.0, 0.0), tiny_skia::Point::from_xy(0.0, 0.0), half, stops, tiny_skia::SpreadMode::Pad, ts) {
+                        let mut pt = tiny_skia::Paint::default();
+                        pt.anti_alias = true;
+                        pt.shader = sh;
+                        pm.fill_path(&path, &pt, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+                    }
                 }
+                for (inset, wd, f) in [(0.5, 1.0, 0.3), (1.5, 1.0, 0.24), (2.75, 1.5, 0.17), (4.5, 2.0, 0.1), (6.75, 2.5, 0.05), (9.0, 2.0, 0.02)] {
+                    let d = inset * sc;
+                    outline(pm, x + d, y + d, w - 2.0 * d, h - 2.0 * d, r - d, wd * sc, RED, f * heat);
+                }
+                // (the squeezed lines: thin, each in a soft glow of four units)
                 for (i, f) in [0.8, 0.5, 0.28].into_iter().enumerate() {
                     let o = b.off[i] * sc;
-                    outline(pm, x - o, y - o, w + 2.0 * o, h + 2.0 * o, r + o, 4.5 * sc, RED, kb * f * 0.2);
+                    for (wd, g) in [(8.0, 0.07), (5.0, 0.12), (3.0, 0.2)] {
+                        outline(pm, x - o, y - o, w + 2.0 * o, h + 2.0 * o, r + o, wd * sc, RED, kb * f * g);
+                    }
                     outline(pm, x - o, y - o, w + 2.0 * o, h + 2.0 * o, r + o, (1.25 * sc).max(1.0), RED, kb * f);
                 }
                 let o = (b.max + 1.5) * sc;
@@ -1176,10 +1445,16 @@ impl Overlay {
             let n = ((left / 1000.0).ceil() as u8).clamp(1, c.secs);
             // (how long this number has shown)
             let dt = if c.phase == Phase::Go { v.t - (v.total - n as f32 * 1000.0) } else { 1000.0 };
-            let k = if c.reduced { 1.0 } else { eo(c01(dt / 170.0)) };
-            number(pm, n, nx, cy + 7.0 * sc * (1.0 - k), sc, ink(), n_op * k);
+            // (the new one comes as the old one goes, the two together always one whole number's
+            // worth of ink, over 110 ms: over 170 with curves of their own, two numbers stood
+            // in the core at once)
+            let x = c01(dt / SWAP);
+            let k = if c.reduced { 1.0 } else { x * x * (3.0 - 2.0 * x) };
+            // (the mockup's sizes: 15 in the ring's core, 14 in the capsule, 12.5 on the tab)
+            let px = if edge { 12.5 * sc.max(c.scale) } else if capsule { 14.0 * sc } else { 15.0 * sc };
+            number(pm, n, nx, cy + 5.0 * sc * (1.0 - k), px, ink(), n_op * k);
             if k < 1.0 && n < c.secs {
-                number(pm, n + 1, nx, cy - 7.0 * sc * c01(dt / 170.0), sc, ink(), n_op * (1.0 - c01(dt / 170.0)));
+                number(pm, n + 1, nx, cy - 5.0 * sc * k, px, ink(), n_op * (1.0 - k));
             }
         }
         // The red cross under the pointer: a click cancels.

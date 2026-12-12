@@ -196,6 +196,19 @@ fn geo(k: Kind, grad: bool) -> Geo {
     }
 }
 
+/// How far from its middle a ring reaches at the most, in units: with everything that can
+/// open on it open. The ring with tools: its commands stepped out for a band inside them. The
+/// compact ring: a tool's options outside its arc of tools. And the names along the edge, the
+/// glow of what is lit and the near part of the shadow: 10 units more.
+pub fn reach_units(k: Kind, grad: bool) -> f32 {
+    let g = geo(k, grad);
+    let out = match k {
+        Kind::One => g.a1 + Ring::step(&g, grad) + if grad { 4.0 } else { 0.0 },
+        Kind::Two => g.b1 + OPT_GAP + g.ow,
+    };
+    out + 10.0
+}
+
 /// The empty middle, in units: closer than this the pointer means nothing (a little less once
 /// something is lit, so it does not flicker on the edge).
 const DEAD_IN: f32 = 24.0;
@@ -317,6 +330,16 @@ pub fn clear_spot(pts: &[(f32, f32)], start: (f32, f32), at: (f32, f32), rad: f3
         }
     }
     best.map(|b| b.0).unwrap_or_else(|| fit(start))
+}
+
+/// The arc of choices that stands open on a ring: none, the drawing tools (the compact ring's
+/// arc of them, or on either ring a tool's own options), or the chips of a command (the
+/// seconds of the three in red, the two ways to scroll a whole page). Only ever one.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Arc {
+    None,
+    Tools,
+    Chips(Btn),
 }
 
 /// Something the pointer can light: a command, a drawing tool, a part of the ring of options.
@@ -644,9 +667,73 @@ impl Ring {
         Tool::ALL.len() as f32 * self.g().tstep
     }
 
-    /// Whether the arc of tools stands open (two rings): "Mark up", a tool or an option is lit.
+    /// Which arc of choices is open: the one place that decides it. Chips that were opened
+    /// (by resting on their command, a click on Delay capture or its key) are the arc until
+    /// they are shut; otherwise the drawing tools, while "Mark up" or a tool or one of its
+    /// options is lit (the compact ring) or a tool's options are open. Everything that opens
+    /// or draws an arc asks here or goes through `open_arc` and `arcs_settle`.
+    pub fn arc(&self) -> Arc {
+        if let Some(cmd) = self.opts.as_ref().and_then(|o| o.cmd) {
+            return Arc::Chips(cmd);
+        }
+        let lit = matches!(self.hover, Some(Slot::Tool(_)) | Some(Slot::Opt(_))) || (self.hover.is_some() && self.hover == self.markup().map(Slot::Act));
+        if (self.kind == Kind::Two && lit) || self.opts.is_some() { Arc::Tools } else { Arc::None }
+    }
+
+    /// Opens the arc `new` in place of whatever is open. An arc of another kind goes first:
+    /// the new one begins to unfold only once that has folded out of its way (a tool's options
+    /// following another tool's unfold at once, as they always did).
+    fn open_arc(&mut self, mut new: Opts, anim: bool) {
+        let chips = new.cmd.is_some();
+        if self.opts.as_ref().map(|o| o.parent != new.parent || o.cmd != new.cmd).unwrap_or(false) {
+            self.shut_opts(anim);
+        }
+        self.opts = None;
+        let mut wait = 0.0f32;
+        if anim {
+            if let Some((o, at, q)) = self.gone.as_ref() {
+                if o.cmd.is_some() != chips && *q > 0.0 {
+                    wait = (FOLD - crate::ui::anim::since(at).as_secs_f32()).max(0.0);
+                }
+            }
+            // (the compact ring's arc of tools lies where the chips will)
+            if chips && self.kind == Kind::Two && self.sub.val() > 0.001 {
+                wait = wait.max(SUB / 1.7);
+            }
+        }
+        if wait > 0.0 {
+            new.since = new.since.map(|s| s + std::time::Duration::from_secs_f32(wait));
+        }
+        self.opts = Some(new);
+        self.dwell = None;
+        self.arcs_settle(anim);
+    }
+
+    /// Brings what glides up to date with `arc`: the compact ring's arc of tools is open only
+    /// while it is the arc, and not before chips that fold away are gone; the commands of the
+    /// ring with tools stand out while an arc is open inside them.
+    fn arcs_settle(&mut self, anim: bool) {
+        self.step_out(anim);
+        let folding = self.gone_q().map(|(o, q)| o.cmd.is_some() && q > 0.0).unwrap_or(false);
+        let up = self.tools_up() && !folding;
+        self.sub.go(if up { 1.0 } else { 0.0 }, if up { SUB } else { SUB / 1.7 }, anim);
+    }
+
+    /// For the tests: whether the arc of tools (with a tool's options) and an arc of chips
+    /// are drawn now.
+    #[cfg(test)]
+    pub fn arcs_drawn(&self) -> (bool, bool) {
+        let chips = |o: &Opts| o.cmd.is_some();
+        let live = self.opts.as_ref().zip(self.opt_q()).filter(|(o, q)| self.opt_arc(o, *q).is_some() && (*q > 0.0 || o.since.is_none()));
+        let gone = self.gone_q().filter(|(o, q)| *q > 0.0 && self.opt_arc(o, *q).is_some());
+        let tools = (self.kind == Kind::Two && self.sub.val() > 0.001) || live.map(|(o, _)| !chips(o)).unwrap_or(false) || gone.map(|(o, _)| !chips(o)).unwrap_or(false);
+        (tools, live.map(|(o, _)| chips(o)).unwrap_or(false) || gone.map(|(o, _)| chips(o)).unwrap_or(false))
+    }
+
+    /// Whether the arc of tools stands open (two rings): it is the arc (`arc`), and "Mark up",
+    /// a tool or an option is lit.
     fn tools_up(&self) -> bool {
-        self.kind == Kind::Two && (matches!(self.hover, Some(Slot::Tool(_)) | Some(Slot::Opt(_))) || (self.hover.is_some() && self.hover == self.markup().map(Slot::Act)))
+        self.kind == Kind::Two && self.arc() == Arc::Tools && (matches!(self.hover, Some(Slot::Tool(_)) | Some(Slot::Opt(_))) || (self.hover.is_some() && self.hover == self.markup().map(Slot::Act)))
     }
 
     /// The radii of the ring of options (units).
@@ -881,7 +968,7 @@ const HUB_CLOSE: &str = "Click to hide";
 /// (`config.ring_hint_seen`): until the next click or key.
 pub const RING_BACK: &str = "Right-click brings the menu back";
 const HUB_NO_UNDO: &str = "No marks yet";
-const HUB_FAV: &str = "Most used";
+const HUB_FAV: &str = "Click centre";
 const HUB_WARN: (&str, &str) = ("No marks", "Click again");
 
 /// A name and its helper as the hub writes them in `room` pixels at scaling `sc`: the name at
@@ -985,6 +1072,16 @@ impl Ring {
         self.closing.is_none()
     }
 
+    /// The keys reach choice `k` of the chips that stand open (opened by the command's key):
+    /// Left and Right go on from it, Enter runs it, Esc and Up go back to the command.
+    pub(super) fn focus_chip(&mut self, k: usize, mouse: (i32, i32)) {
+        if let Some(n) = self.opts.as_ref().filter(|o| o.cmd.is_some()).map(|o| o.segs.len()) {
+            self.hover = Some(Slot::Opt(k.min(n.saturating_sub(1))));
+            self.kb = true;
+            self.origin = mouse;
+        }
+    }
+
     /// A name on the ring as a picture, made once and kept.
     fn word(&self, s: &str, px: f32) -> Option<tiny_skia::Pixmap> {
         let key = (px * 10.0) as u32;
@@ -1050,7 +1147,10 @@ impl Overlay {
             return;
         }
         let look = self.look;
-        let acts = by_use(self.ring_acts(kind), look.order);
+        let acts = match &self.rank_made_up {
+            Some(rank) => by_rank(self.ring_acts(kind), rank),
+            None => by_use(self.ring_acts(kind), look.order),
+        };
         let g = geo(kind, look.grad);
         let sc = self.ui();
         let m = self.monitor_of(R { l: x, t: y, r: x + 1, b: y + 1 });
@@ -1295,12 +1395,7 @@ impl Overlay {
         let opts = Opts { tool, style, parent, cmd: None, owner: 0, sticky: false, segs, mid, from, span, since: anim.then(|| crate::ui::anim::now() + std::time::Duration::from_secs_f32(wait)) };
         if let Some(r) = self.ring.as_mut() {
             // (options of another tool still open fold away meanwhile)
-            if r.opts.as_ref().map(|o| o.parent != parent).unwrap_or(false) {
-                r.shut_opts(anim);
-            }
-            r.opts = Some(opts);
-            r.dwell = None;
-            r.step_out(anim);
+            r.open_arc(opts, anim);
         }
     }
 
@@ -1336,11 +1431,7 @@ impl Overlay {
             let wait = if r.kind == Kind::One { OPT_WAIT * (1.0 - r.push.val()).clamp(0.0, 1.0) } else { 0.0 };
             let n = chips.len() as f32;
             let opts = Opts { tool: Tool::None, style: 0, parent: None, cmd: Some(cmd), owner: i, sticky, segs, mid: base + (n - 1.0) / 2.0 * st, from: base, span: n * st + 1.0, since: anim.then(|| crate::ui::anim::now() + std::time::Duration::from_secs_f32(wait)) };
-            if r.opts.is_some() {
-                r.shut_opts(anim);
-            }
-            r.opts = Some(opts);
-            r.step_out(anim);
+            r.open_arc(opts, anim);
         }
         r.dwell = None;
         if sticky && r.hover != Some(Slot::Act(i)) && !matches!(r.hover, Some(Slot::Opt(_))) {
@@ -1349,6 +1440,7 @@ impl Overlay {
             r.kb = true;
             r.origin = mouse;
         }
+        r.arcs_settle(anim);
         self.palette = false;
     }
 
@@ -1420,6 +1512,11 @@ impl Overlay {
                     decided = true;
                 } else if coming {
                     decided = true;
+                } else if o.cmd.is_some() && r.kind == Kind::Two && within && d > g.a1 - 16.0 {
+                    // (on the way from a command to one of its choices further along the arc,
+                    // a straight line cuts the outer edge of the neighbouring command: nothing
+                    // changes there, or the choices would shut under the hand)
+                    decided = true;
                 } else if within && matches!(before, Some(Slot::Opt(_)) | Some(Slot::Tool(_))) && d > (g.b0 + g.b1) / 2.0 + 2.0 && d < c0 - 3.0 {
                     // (on the way out from the tool to its options, under them: across the
                     // neighbouring tools, or the commands of one ring, nothing changes)
@@ -1463,7 +1560,8 @@ impl Overlay {
                             let mid = mk.map(|m| r.act_angle(m)).unwrap_or(-90.0);
                             let rel = turn(mid, ang);
                             let in_span = rel.abs() <= r.tool_span() / 2.0 + 5.0;
-                            let up = matches!(before, Some(Slot::Tool(_)) | Some(Slot::Opt(_))) || (before.is_some() && before == mk.map(Slot::Act));
+                            // (the arc of tools is the arc: not while chips stand in its place)
+                            let up = r.arc() == Arc::Tools && (matches!(before, Some(Slot::Tool(_)) | Some(Slot::Opt(_))) || (before.is_some() && before == mk.map(Slot::Act)));
                             if up && d > g.b0 - 3.0 && in_span {
                                 let nt = Tool::ALL.len();
                                 let mut k = (((rel + r.tool_span() / 2.0) / g.tstep).floor().max(0.0) as usize).min(nt - 1);
@@ -1539,9 +1637,7 @@ impl Overlay {
             self.palette = false;
         }
         // What glides after it: the arc of tools, the highlights, the far side.
-        r.step_out(anim);
-        let tools_up = r.tools_up();
-        r.sub.go(if tools_up { 1.0 } else { 0.0 }, if tools_up { SUB } else { SUB / 1.7 }, anim);
+        r.arcs_settle(anim);
         let pointed = r.armed && !r.kb && r.dist > DEAD_OUT;
         match r.hover {
             Some(Slot::Act(i)) => {
@@ -1872,7 +1968,11 @@ impl Overlay {
             Key::Left | Key::Right => {
                 let d: isize = if k == Key::Right { 1 } else { -1 };
                 lead(r);
+                // (the choices of a command stand open and the keys are on that command: Left
+                // and Right go into them, not on round the ring and away from them)
+                let chips = r.opts.as_ref().filter(|o| o.cmd.is_some()).map(|o| (o.owner, o.segs.len()));
                 r.hover = Some(match r.hover {
+                    Some(Slot::Act(i)) if chips.map(|c| c.0 == i).unwrap_or(false) => Slot::Opt(if d > 0 { 0 } else { chips.map(|c| c.1).unwrap_or(1) - 1 }),
                     Some(Slot::Opt(j)) => {
                         let len = r.opts.as_ref().map(|o| o.segs.len()).unwrap_or(1) as isize;
                         Slot::Opt((j as isize + d).rem_euclid(len) as usize)
@@ -1894,6 +1994,7 @@ impl Overlay {
                 let tools_at = |r: &Ring, a: f32| (0..nt).min_by(|x, y| turn(r.tool_angle(*x), a).abs().total_cmp(&turn(r.tool_angle(*y), a).abs())).unwrap_or(0);
                 let acts_at = |r: &Ring, a: f32| (0..n).min_by(|x, y| turn(r.act_angle(*x), a).abs().total_cmp(&turn(r.act_angle(*y), a).abs())).unwrap_or(0);
                 match (out, r.hover) {
+                    (true, Some(Slot::Act(i))) if r.opts.as_ref().map(|o| o.cmd.is_some() && o.owner == i).unwrap_or(false) => r.hover = Some(Slot::Opt(0)),
                     (true, Some(Slot::Act(i))) => {
                         r.hover = Some(Slot::Tool(if r.kind == Kind::Two { if Some(i) == mk { 0 } else { usize::MAX } } else { tools_at(r, r.act_angle(i)) }));
                         if r.hover == Some(Slot::Tool(usize::MAX)) {
@@ -1919,6 +2020,8 @@ impl Overlay {
                         r.rested = owner.map(|i| 2000 + i).or(p);
                     }
                     (false, Some(Slot::Tool(t))) => r.hover = Some(Slot::Act(if r.kind == Kind::Two { mk.unwrap_or(0) } else { acts_at(r, r.tool_angle(t)) })),
+                    // (Down on a command whose choices stand open goes into them; in them it
+                    // goes nowhere: they are the outermost)
                     _ => {}
                 }
             }
@@ -1962,7 +2065,7 @@ impl Overlay {
             self.ring_pick(crate::ui::anim::now());
         }
         if let Some(r) = self.ring.as_mut() {
-            r.step_out(anim);
+            r.arcs_settle(anim);
         }
         let gone = if crate::ui::anim::reduced() { DISSOLVE } else { CLOSE };
         if self.ring.as_ref().and_then(|r| r.closing).map(|c| crate::ui::anim::since(c).as_secs_f32() >= gone).unwrap_or(false) {
@@ -2378,7 +2481,8 @@ impl Overlay {
                 opt_sets.push((o, q, arc, false));
             }
         }
-        if let (Some(o), Some(q)) = (&r.opts, opt_q) {
+        // (an arc that waits for another to fold out of its way is not there yet)
+        if let (Some(o), Some(q)) = (&r.opts, opt_q.filter(|q| *q > 0.0 || r.opts.as_ref().map(|o| o.since.is_none()).unwrap_or(true))) {
             if let Some(arc) = r.opt_arc(o, q) {
                 opt_sets.push((o, q, arc, true));
             }
@@ -2457,6 +2561,8 @@ impl Overlay {
         let secs_of = r.opts.as_ref().filter(|o| o.cmd.is_some() && matches!(r.hover, Some(Slot::Opt(_)))).map(|o| o.owner);
         // (but the two ways to scroll a whole page are not: Whole page is none of the three)
         let danger = matches!(r.hover, Some(Slot::Act(i)) if red(r.acts[i])) || secs_of.map(|i| red(r.acts[i])).unwrap_or(false);
+        // (the compact ring's tools, or one of a tool's options, are what is pointed at)
+        let tools_lit = r.kind == Kind::Two && r.arc() == Arc::Tools && matches!(r.hover, Some(Slot::Tool(_)) | Some(Slot::Opt(_)));
         if look.halo {
             // every command's outline, drawing itself as the sweep passes
             for i in 0..n {
@@ -2465,7 +2571,9 @@ impl Overlay {
                 if k <= 0.02 {
                     continue;
                 }
-                let lit = r.hover == Some(Slot::Act(i)) || (r.kind == Kind::Two && Some(i) == r.markup() && matches!(r.hover, Some(Slot::Tool(_)) | Some(Slot::Opt(_))));
+                // ("Mark up" while its tools are picked from, a command while its chips are:
+                // by the one arc that is open, `Ring::arc`)
+                let lit = r.hover == Some(Slot::Act(i)) || secs_of == Some(i) || (Some(i) == r.markup() && tools_lit);
                 if let Some(path) = tile_path(cx, cy, (g.a0 + 3.0) * sc, (g.a1 - 3.0) * sc, a - sec / 2.0, a + sec / 2.0, 3.0 * sc, 7.0 * sc) {
                     stroke(pm, &path, layer(), (la(46) as f32 * k) as u8, 1.0);
                 }
@@ -2563,7 +2671,7 @@ impl Overlay {
             if l < 0.05 {
                 continue;
             }
-            let lit = r.hover == Some(Slot::Act(i)) || secs_of == Some(i) || (*b == MARKUP && r.kind == Kind::Two && secs_of.is_none() && matches!(r.hover, Some(Slot::Tool(_)) | Some(Slot::Opt(_))));
+            let lit = r.hover == Some(Slot::Act(i)) || secs_of == Some(i) || (*b == MARKUP && tools_lit);
             let (x, y) = place(a, icon_r(g.a0, g.a1), l, lit);
             let s = (0.35 + 0.65 * pop(l)) * if lit { 1.2 } else { 1.0 } * lens(a) * g.sa;
             let alpha = (l * 3.2).min(1.0) * quiet(a, lit);
@@ -2628,28 +2736,24 @@ impl Overlay {
                         // capture), or the stopwatch over its seconds, in red as the three
                         // are. Under Whole page: each way's icon over its word, in the
                         // ring's own ink.
-                        let (icon, word, size) = match b {
-                            Btn::Secs(n) => (Icon::Stopwatch, format!("{n} s"), 13.0),
-                            Btn::Now => (
-                                match o.cmd {
-                                    Some(Btn::Record) => Icon::Video,
-                                    Some(Btn::Gif) => Icon::Gif,
-                                    _ => Icon::Camera,
-                                },
-                                "now".to_string(),
-                                15.0,
-                            ),
-                            _ => (scroll_chip(*b).0, scroll_chip(*b).1.to_string(), 15.0),
-                        };
+                        // ("Now" and Auto: the command's own icon alone; the middle names it)
+                        let (icon, word, size) = chip_face(*b, o.cmd);
                         let red = matches!(b, Btn::Now | Btn::Secs(_));
                         let al = (l * 3.2).min(1.0);
-                        let ts = sc * os;
+                        let rgb = if lit { lit_ink(red) } else if red { VIDEO } else { ink() };
+                        if word.is_empty() {
+                            icon_alpha(pm, icon, x, y, size * sc * s * if lit { 1.12 } else { 1.0 }, rgb, al, -90.0);
+                            continue;
+                        }
+                        // (the words and the icon keep a least size of their own: `CHIP_LEAST`)
+                        let ts = (sc * os).max(CHIP_LEAST * self.scale);
                         let (tw, th) = text::measure(&word, Font::Small, ts);
-                        let isz = size * sc * s * if lit { 1.12 } else { 1.0 };
-                        let top = y - (size * sc * os + 1.0 * sc + th as f32) / 2.0;
-                        icon_alpha(pm, icon, x, top + size * sc * os / 2.0, isz, if lit { lit_ink(red) } else if red { VIDEO } else { ink() }, al, -90.0);
+                        let isz = size * ts * (s / os) * if lit { 1.12 } else { 1.0 };
+                        let top = y - (size * ts + 1.0 * sc + th as f32) / 2.0;
+                        icon_alpha(pm, icon, x, top + size * ts / 2.0, isz, rgb, al, -90.0);
                         if al > 0.3 {
-                            text::draw(pm.data_mut(), w, h, (x - tw as f32 / 2.0).round() as i32, (top + size * sc * os + 1.0 * sc).round() as i32, &word, Font::Small, if lit { hot } else { ink() }, (al * 255.0) as u8, ts);
+                            // (lit, the word is in the ink of its tile, red under the three in red)
+                            text::draw(pm.data_mut(), w, h, (x - tw as f32 / 2.0).round() as i32, (top + size * ts + 1.0 * sc).round() as i32, &word, Font::Small, if lit { lit_ink(red) } else { ink() }, (al * 255.0) as u8, ts);
                         }
                     }
                     Btn::Var(v) => {

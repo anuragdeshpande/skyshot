@@ -99,7 +99,7 @@ Rest on Arrow to open its row, then draw straight onto the chart. Find every too
   <img src="site/assets/ring.webp" width="720" alt="The compact ring over a coastal chart. The command ring, Mark up tools and Arrow options are open beside the selection.">
 </p>
 
-On first launch, **How should the menu look?** previews Toolbar, Ring with tools and Compact ring together. In **Settings > Appearance**, set **Menu size** from 50% to 150% to scale the menu, its tool rows and its colour panel together.
+On first launch, **How should the menu look?** previews Toolbar, Ring with tools and Compact ring together. In **Settings > Appearance**, choose the menu and set **Menu size** from 50% to 150% to scale the menu, its tool rows and its colour panel together; on Windows a live preview beside the window shows the real menu as you set it, and **Settings > Presets** sets all of it with one click.
 
 <p align="center">
   <img src="site/assets/welcome.webp" width="355" alt="How should the menu look? The welcome page previews Toolbar, Ring with tools and Compact ring.">
@@ -121,7 +121,7 @@ Draw an arrow and the icon ring returns beside the mark. Copy the selection, pin
 
 | | |
 |---|---|
-| **Round menu** | Settings > Menu: the toolbar, or a ring around the pointer with every command (Ring with tools, the drawing tools in an inner band; or Compact ring, where Mark up opens them). Move towards a command and it lights up; click, or let go of a button you pressed on the ring. A tool opens one more ring with its variants, the colours and the size. Right-click brings the ring back with the tool you use ready. Glass or Halo look; the far side of the ring (and of the toolbar) goes see-through as you choose; names on the ring, shortcuts in the middle, your favourite under the pointer, or the most used first. |
+| **Round menu** | Settings > Appearance: the toolbar, or a ring around the pointer with every command (Ring with tools, the drawing tools in an inner band; or Compact ring, where Mark up opens them). Move towards a command and it lights up; click, or let go of a button you pressed on the ring. A tool opens one more ring with its variants, the colours and the size. Right-click brings the ring back with the tool you use ready. Glass or Halo look; the far side of the ring (and of the toolbar) goes see-through as you choose; names on the ring, shortcuts in the middle, your favourite under the pointer, or the most used first. |
 | **Capture an area** | Print Screen, then drag. A click without dragging takes the window under the mouse. Drag with the middle mouse button, or with Ctrl held (Cmd on a Mac), and the area is copied the moment you let go. A magnifier beside the pointer shows the pixels around it, where it is and its colour (C copies the colour). Clicked the tray icon by mistake? Click the same spot again and the capture closes. |
 | **Mark it up** | Arrow, rectangle, text, numbered steps (1, 2, 3...) and blur. A slider (or the mouse wheel) sets the size, a palette the colour. Anything already placed can be selected, moved, reshaped, recoloured or deleted, and it all travels with the frame when you move it. |
 | **Copy or save** | Ctrl+C copies, Ctrl+S saves a lossless PNG as `Screenshot 1.png`, `Screenshot 2.png`, ... in your folder. |

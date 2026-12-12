@@ -1,13 +1,17 @@
 //! The Settings window on Windows. What it shows is the shared ui/settings.rs; what its rows
 //! do is what the tray panel's rows did (flyout.rs). Here: the window, the mouse and keys, and
 //! its motion: it fades in, switches slide, the highlight under the pointer fades, and a
-//! tab's content slides in over the old one.
+//! tab's content slides in over the old one. And the live preview of the Appearance tab
+//! (ui/setlive.rs): a second window, owned by this one, that slides out from its edge on the
+//! side of the screen that has room, follows it when it is moved, and is drawn for every
+//! frame of the screen while something in it moves.
 
 use super::flyout;
 use crate::glass::{self, Layer};
 use crate::ui::anim;
 use crate::ui::panel::{capturing, Item as PItem};
-use crate::ui::settings::{draw, items, switches, Item, View, DEVICES_TAB, H, HEAD, LINKS, M, TABS, W};
+use crate::ui::setlive;
+use crate::ui::settings::{draw, items, switches, Item, View, DEVICES_TAB, H, HEAD, LINKS, LOOK_TAB, M, TABS, W};
 use crate::{capture, config, wide};
 use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
@@ -46,6 +50,90 @@ struct Win {
     ticking: bool,
     /// The slider for the number of history entries is being dragged.
     sliding: bool,
+    /// Something of the window itself moved at the last drawing (not only the preview).
+    own_moving: bool,
+    /// The live preview's window, once the Appearance tab was shown where there is room.
+    side: Option<Side>,
+    /// Frames at the screen's own rate, while the preview moves.
+    pacer: Option<super::overlay::Pacer>,
+}
+
+/// The window of the live preview beside the Settings window.
+struct Side {
+    hwnd: HWND,
+    layer: Layer,
+    bd: Option<Pixmap>,
+    /// On the right of the Settings window (else on its left), and how wide the panel is
+    /// (design units).
+    right: bool,
+    w: f32,
+    /// Where the Settings window stood when this was made (it is made anew when that moves
+    /// to where another side or width is called for).
+    made_at: (i32, i32),
+    shown: bool,
+    tracking: bool,
+}
+
+impl Drop for Side {
+    fn drop(&mut self) {
+        unsafe {
+            DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+/// The side of the Settings window at (x, y) the preview stands on, and how wide it is there:
+/// the right when it has room for all of it, else the side with more room; None when neither
+/// has room for the least of it.
+fn side_place(hwnd: HWND, x: i32, s: f32) -> Option<(bool, f32)> {
+    unsafe {
+        let mut mi: MONITORINFO = zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi);
+        let wa = mi.rcWork;
+        let (l, r) = (x as f32 + M * s, x as f32 + (M + W) * s);
+        let (room_l, room_r) = ((l - wa.left as f32) / s, (wa.right as f32 - r) / s);
+        let (wl, wr) = (setlive::width(room_l), setlive::width(room_r));
+        match (wl, wr) {
+            (_, Some(w)) if w >= setlive::WIDE || room_r >= room_l => Some((true, w)),
+            (Some(w), _) => Some((false, w)),
+            (None, Some(w)) => Some((true, w)),
+            _ => None,
+        }
+    }
+}
+
+unsafe extern "system" fn side_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let (mx, my) = ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
+    match msg {
+        WM_MOUSEACTIVATE => return 3, // MA_NOACTIVATE
+        // The pointer tries the menu in the picture; a click there is nobody's.
+        WM_MOUSEMOVE | WM_MOUSELEAVE => {
+            WIN.with(|c| {
+                let Ok(mut g) = c.try_borrow_mut() else { return };
+                let Some(w) = g.as_mut() else { return };
+                let Some(side) = w.side.as_mut().filter(|sd| sd.hwnd == hwnd) else { return };
+                if msg == WM_MOUSELEAVE {
+                    side.tracking = false;
+                    setlive::pointer(None);
+                } else {
+                    if !side.tracking {
+                        let mut t: TRACKMOUSEEVENT = zeroed();
+                        t.cbSize = size_of::<TRACKMOUSEEVENT>() as u32;
+                        t.dwFlags = TME_LEAVE;
+                        t.hwndTrack = hwnd;
+                        TrackMouseEvent(&mut t);
+                        side.tracking = true;
+                    }
+                    setlive::pointer(Some((mx, my)));
+                }
+                w.frame();
+            });
+            return 0;
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
 }
 
 thread_local! {
@@ -85,7 +173,7 @@ impl Win {
         moving |= crate::update::checking();
         let (lw, lh) = (self.layer.w, self.layer.h);
         draw(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref());
-        // (a small picture of the Appearance or Menu tab is playing)
+        // (options of the Appearance tab are opening or shutting, or a preset's picture plays)
         moving |= crate::ui::settings::animating();
         if self.cross < 1.0 {
             if let Some(old) = &self.old {
@@ -98,6 +186,7 @@ impl Win {
         let a = anim::ease_out(self.shown);
         let rise = ((1.0 - a) * 10.0 * self.s) as i32;
         self.layer.present(self.hwnd, self.x, self.y + rise, (a * 255.0) as u8);
+        self.own_moving = moving;
         unsafe {
             if moving && !self.ticking {
                 SetTimer(self.hwnd, T_FRAME, 15, None);
@@ -106,6 +195,104 @@ impl Win {
                 KillTimer(self.hwnd, T_FRAME);
                 self.ticking = false;
             }
+        }
+        self.render_side();
+    }
+
+    /// One frame of whatever moves: all of the window while something of its own does, else
+    /// the preview alone.
+    fn frame(&mut self) {
+        if self.own_moving {
+            self.render();
+        } else {
+            self.render_side();
+        }
+    }
+
+    /// The live preview: made when the Appearance tab is first shown where the screen has
+    /// room beside the window, slid out from the window's edge (and back on another tab),
+    /// drawn, and given frames at the screen's rate while something in it moves.
+    fn render_side(&mut self) {
+        let want = setlive::LIVE_HERE && self.view.tab == LOOK_TAB;
+        let out = setlive::shown(want);
+        if out <= 0.0 && !want {
+            if let Some(side) = self.side.as_mut().filter(|sd| sd.shown) {
+                side.shown = false;
+                unsafe {
+                    ShowWindow(side.hwnd, SW_HIDE);
+                }
+                setlive::pointer(None);
+            }
+            self.pacer = None;
+            return;
+        }
+        // (made anew where the window was moved to another side's room)
+        let place = side_place(self.hwnd, self.x, self.s);
+        if self.side.as_ref().map(|sd| sd.made_at != (self.x, self.y) && place != Some((sd.right, sd.w))).unwrap_or(false) {
+            self.side = None;
+        }
+        if self.side.is_none() {
+            let Some((right, w)) = place else { return };
+            self.side = self.make_side(right, w);
+        }
+        let (s, hh, x, y, lw_main) = (self.s, crate::ui::settings::shown_height(&self.view, self.s), self.x, self.y, self.layer.w);
+        // (what the pointer is on in the window plays in the picture)
+        setlive::point(if want { self.view.hover.and_then(crate::ui::settings::opt_of) } else { None }, s);
+        let Some(side) = self.side.as_mut() else { return };
+        side.made_at = (x, y);
+        let (lw, lh) = (side.layer.w, side.layer.h);
+        setlive::draw(side.layer.bytes(), lw, lh, s, side.right, side.w, hh, side.bd.as_ref());
+        // It slides out from under the window's edge: so much of it shows as has come out.
+        let vis = ((anim::ease_out(out) * lw as f32).round() as i32).clamp(1, lw);
+        let alpha = ((out * 3.0).min(1.0) * anim::ease_out(self.shown) * 255.0) as u8;
+        let m = (M * s).round() as i32;
+        if side.right {
+            side.layer.present_slice(side.hwnd, x + lw_main - m, y, lw - vis, vis, alpha);
+        } else {
+            side.layer.present_slice(side.hwnd, x + m - vis, y, 0, vis, alpha);
+        }
+        if !side.shown {
+            side.shown = true;
+            unsafe {
+                ShowWindow(side.hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+        if setlive::animating() {
+            if self.pacer.is_none() {
+                self.pacer = Some(super::overlay::Pacer::start(self.hwnd));
+            }
+        } else {
+            self.pacer = None;
+        }
+    }
+
+    /// The preview's window: owned by this one (above it, moved and hidden with it), never
+    /// taking the keyboard, with the blurred screen behind it for its glass.
+    fn make_side(&self, right: bool, w: f32) -> Option<Side> {
+        unsafe {
+            let s = self.s;
+            let (lw, lh) = setlive::window(w, H, s);
+            let m = (M * s).round() as i32;
+            let x = if right { self.x + self.layer.w - m } else { self.x + m - lw };
+            let hinst = GetModuleHandleW(null_mut());
+            let class = wide("SkyshotSettingsLive");
+            static REG: Once = Once::new();
+            REG.call_once(|| {
+                let mut wc: WNDCLASSW = zeroed();
+                wc.lpfnWndProc = Some(side_proc);
+                wc.hInstance = hinst;
+                wc.lpszClassName = class.as_ptr();
+                wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
+                RegisterClassW(&wc);
+            });
+            let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class.as_ptr(), wide("Skyshot live preview").as_ptr(), WS_POPUP, x, self.y, lw, lh, self.hwnd, null_mut(), hinst, null_mut());
+            let layer = if hwnd.is_null() { None } else { Layer::new(lw, lh) }?;
+            // (the panel's own place in its window: after the gap on the right, after the
+            // shadow's room on the left)
+            let px = x + ((if right { setlive::GAP } else { M }) * s).round() as i32;
+            let (pw, ph) = ((w * s) as i32, (H * s) as i32);
+            let bd = capture::capture_rect(px, self.y + m, pw, ph, false).and_then(|shot| glass::backdrop(&shot.px, shot.w as usize, shot.h as usize, 0, 0, pw, ph));
+            Some(Side { hwnd, layer, bd, right, w, made_at: (self.x, self.y), shown: false, tracking: false })
         }
     }
 
@@ -188,7 +375,7 @@ pub fn open(tab: Option<usize>) {
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
         let tab = tab.unwrap_or_else(|| LAST_TAB.with(|t| t.get())).min(TABS.len() - 1);
         let view = View { tab, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0, focus: None };
-        let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, last: Instant::now(), shown: 0.0, old: None, cross: 1.0, ticking: false, sliding: false };
+        let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, last: Instant::now(), shown: 0.0, old: None, cross: 1.0, ticking: false, sliding: false, own_moving: false, side: None, pacer: None };
         w.render();
         WIN.with(|c| *c.borrow_mut() = Some(w));
         SetTimer(hwnd, T_WATCH, 500, None);
@@ -201,7 +388,7 @@ pub fn close() {
     if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
         LAST_TAB.with(|t| t.set(w.view.tab));
         crate::ui::settings::end_slide();
-        crate::ui::settings::pv_reset();
+        crate::ui::settings::closed();
         if capturing().is_some() {
             flyout::end_capture();
         }
@@ -430,6 +617,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     w.render();
                     Some(Act::None)
                 }
+                // (a slider that Tab has reached: Left and Right move it, Home and End to its ends)
+                VK_LEFT | VK_RIGHT | VK_HOME | VK_END if w.view.focus.map(crate::ui::settings::is_slider).unwrap_or(false) => {
+                    let step = match wp as u16 {
+                        VK_LEFT => -1,
+                        VK_RIGHT => 1,
+                        VK_HOME => -2,
+                        _ => 2,
+                    };
+                    if let Some(f) = w.view.focus {
+                        crate::ui::settings::slider_key(f, step);
+                    }
+                    w.render();
+                    Some(Act::None)
+                }
                 VK_SPACE | VK_RETURN => match w.view.focus {
                     Some(f) => Some(Act::Do(f)),
                     None => Some(Act::None),
@@ -438,12 +639,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             },
             WM_MOVE => {
                 (w.x, w.y) = (mx, my);
+                // (the preview goes with the window)
+                w.render_side();
+                Some(Act::None)
+            }
+            // A frame of the screen, while the preview moves.
+            super::overlay::WM_FRAME => {
+                if let Some(p) = &w.pacer {
+                    p.pending.store(false, std::sync::atomic::Ordering::Release);
+                }
+                w.frame();
                 Some(Act::None)
             }
             WM_TIMER => {
                 // (the slow look only draws when the devices or an update check may show
-                // something new; the frame timer draws what moves)
-                if wp == T_FRAME || w.view.tab == DEVICES_TAB || w.view.knobs != knob_targets() {
+                // something new; the frame timer draws what moves, unless the screen's own
+                // frames already do)
+                if (wp == T_FRAME && w.pacer.is_none()) || (wp != T_FRAME && (w.view.tab == DEVICES_TAB || w.view.knobs != knob_targets())) {
                     w.render();
                 }
                 Some(Act::None)
@@ -474,38 +686,103 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 /// Renders one tab of the window to a PNG without showing it (`skyshot --selftest-settings
-/// file.png`; `SKYSHOT_SETTINGS_TAB` picks the tab, 0 to 6).
+/// file.png`; `SKYSHOT_SETTINGS_TAB` picks the tab, 0 to 6: General, Capture, Presets,
+/// Appearance, Shortcuts, Devices, About).
+///
+/// `SKYSHOT_SETTINGS_REVEAL="far ring"`: the Appearance tab's two groups of options that far
+/// open (0 to 1 each). `SKYSHOT_SETTINGS_HOVER=n`: the tab's nth part pointed at.
+/// `SKYSHOT_SETTINGS_LIVE="option ms"`: the live preview beside the window too (the picture
+/// is then wider by it), with that option of the Appearance tab pointed at (menu, look, size,
+/// count, see, far, fav, order, grad, names, keys; none: nothing) `ms` into its play.
 #[allow(unused_unsafe)]
 pub fn selftest(path: &str) {
+    use crate::ui::settings::Opt;
     let tab: usize = std::env::var("SKYSHOT_SETTINGS_TAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let mut view = View { tab: tab.min(TABS.len() - 1), hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0, focus: None };
-    // (`SKYSHOT_SETTINGS_PV=n t`: the tab's nth small picture, `t` of the way through its
-    // play, its row pointed at)
-    if let Some((n, t)) = std::env::var("SKYSHOT_SETTINGS_PV").ok().and_then(|v| v.split_once(' ').and_then(|(n, t)| Some((n.parse::<usize>().ok()?, t.parse::<f32>().ok()?)))) {
-        if let Some(p) = crate::ui::settings::pvs_of(view.tab).get(n).copied() {
-            crate::ui::settings::pv_force(Some((p, t)));
-            view.hover = items(&view, 1.0).into_iter().map(|(i, _)| i).find(|i| crate::ui::settings::pv_of(*i) == Some(p));
-        }
+    if let Some((a, b)) = std::env::var("SKYSHOT_SETTINGS_REVEAL").ok().and_then(|v| v.split_once(' ').and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?)))) {
+        crate::ui::settings::reveal_force(Some((a, b)));
     }
+    if let Some(n) = std::env::var("SKYSHOT_SETTINGS_HOVER").ok().and_then(|v| v.parse::<usize>().ok()) {
+        view.hover = items(&view, 1.0).into_iter().map(|(i, _)| i).filter(|i| !matches!(i, Item::Tab(_) | Item::Close)).nth(n);
+    }
+    let live = std::env::var("SKYSHOT_SETTINGS_LIVE").ok().and_then(|v| {
+        let (o, ms) = v.split_once(' ')?;
+        let o = match o {
+            "menu" => Some(Opt::Menu),
+            "look" => Some(Opt::Look),
+            "size" => Some(Opt::Size),
+            "count" => Some(Opt::Count),
+            "see" => Some(Opt::See),
+            "far" => Some(Opt::Far),
+            "fav" => Some(Opt::Fav),
+            "order" => Some(Opt::Order),
+            "grad" => Some(Opt::Grad),
+            "names" => Some(Opt::Names),
+            "keys" => Some(Opt::Keys),
+            _ => None,
+        };
+        Some((o, ms.parse::<u64>().ok()?))
+    });
     unsafe {
         let s = crate::selftest_scale();
         let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
         let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
-        let Some(shot) = crate::selftest_behind(300, 200, ww, wh) else { return };
-        let bd = glass::backdrop(&shot.px, ww as usize, wh as usize, m, m, pw, ph);
+        // (with the preview: the picture is as much wider as the preview stands out)
+        let (sw, sh) = setlive::window(setlive::WIDE, H, s);
+        let cw = if live.is_some() { ww - m + sw } else { ww };
+        let Some(shot) = crate::selftest_behind(300, 200, cw, wh) else { return };
+        let bd = glass::backdrop(&shot.px, cw as usize, wh as usize, m, m, pw, ph);
         let Some(mut layer) = Layer::new(ww, wh) else { return };
+        if let Some((o, _)) = live {
+            view.hover = o.and_then(|o| items(&view, 1.0).into_iter().map(|(i, _)| i).find(|i| crate::ui::settings::opt_of(*i) == Some(o)));
+        }
         draw(layer.bytes(), ww, wh, s, &view, bd.as_ref());
-        // (`SKYSHOT_BENCH=file`: how long a frame takes to draw while a picture plays, on average)
+        // (`SKYSHOT_BENCH=file`: how long the window takes to draw, on average)
         if let Some(f) = crate::test_env("SKYSHOT_BENCH") {
             let t0 = Instant::now();
-            for k in 0..40 {
-                if let Some(p) = crate::ui::settings::pvs_of(view.tab).first().copied() {
-                    crate::ui::settings::pv_force(Some((p, k as f32 / 40.0)));
-                }
+            for _ in 0..40 {
                 draw(layer.bytes(), ww, wh, s, &view, bd.as_ref());
             }
             let _ = std::fs::write(f, format!("{:.2} ms per frame at scale {s}", t0.elapsed().as_secs_f64() * 1000.0 / 40.0));
         }
-        crate::selftest_save(path, &shot.px, layer.bytes(), ww, wh);
+        let Some((o, ms)) = live else {
+            crate::selftest_save(path, &shot.px, layer.bytes(), ww, wh);
+            return;
+        };
+        // The preview: its own clock, stepped a frame at a time up to the moment asked for.
+        let hh = crate::ui::settings::shown_height(&view, s);
+        let px0 = ww - m + (setlive::GAP * s).round() as i32;
+        let sbd = glass::backdrop(&shot.px, cw as usize, wh as usize, px0, m, (setlive::WIDE * s) as i32, ph);
+        let mut side = vec![0u8; (sw * sh * 4) as usize];
+        anim::set_film_time(Some(0));
+        setlive::draw(&mut side, sw, sh, s, true, setlive::WIDE, hh, sbd.as_ref());
+        // (the menu has opened and rests before the option is pointed at)
+        anim::set_film_time(Some(3_000_000));
+        setlive::draw(&mut side, sw, sh, s, true, setlive::WIDE, hh, sbd.as_ref());
+        setlive::point(o, s);
+        let mut t = 0;
+        loop {
+            anim::set_film_time(Some(3_000_000 + t * 1000));
+            setlive::draw(&mut side, sw, sh, s, true, setlive::WIDE, hh, sbd.as_ref());
+            if t >= ms {
+                break;
+            }
+            t = (t + 8).min(ms);
+        }
+        anim::set_film_time(None);
+        // (both windows on one sheet, the preview where it stands beside the other)
+        let mut both = vec![0u8; (cw * wh * 4) as usize];
+        for y in 0..wh {
+            let (a, b) = ((y * cw * 4) as usize, (y * ww * 4) as usize);
+            both[a..a + (ww * 4) as usize].copy_from_slice(&layer.bytes()[b..b + (ww * 4) as usize]);
+            for x in 0..sw {
+                let (i, j) = (((y * cw + ww - m + x) * 4) as usize, ((y * sw + x) * 4) as usize);
+                let k = 255 - side[j + 3] as u32;
+                for c in 0..4 {
+                    both[i + c] = (side[j + c] as u32 + (both[i + c] as u32 * k + 127) / 255).min(255) as u8;
+                }
+            }
+        }
+        crate::selftest_save(path, &shot.px, &both, cw, wh);
     }
 }

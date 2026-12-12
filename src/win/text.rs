@@ -17,8 +17,11 @@ const SH: i32 = 256;
 struct Tr {
     dc: HDC,
     bits: *mut u8,
-    fonts: [HFONT; 4],
-    scale: f32,
+    /// The fonts of the interface, by height in pixels and weight: made when first asked for
+    /// and kept. (They were four for one scaling, made anew whenever another scaling was asked
+    /// for: a menu at a size of its own draws at two scalings in every frame, and made eight
+    /// fonts for each.)
+    faces: HashMap<(i32, i32), HFONT>,
     /// Fonts for text typed onto a screenshot, by height in pixels.
     sized: HashMap<i32, HFONT>,
 }
@@ -42,12 +45,12 @@ fn make_font(px: i32, weight: i32) -> HFONT {
 /// Makes the drawing context on a thread of its own that never ends. Windows frees a memory
 /// drawing context made from no other when the thread that made it ends; made on whichever
 /// thread drew text first (a connection's, a test's), it would go with that thread.
-fn make(scale: f32) -> Option<Tr> {
+fn make() -> Option<Tr> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("skyshot-text".into())
         .spawn(move || {
-            let made = make_here(scale);
+            let made = make_here();
             let lives = made.is_some();
             let _ = tx.send(made);
             // (it stays for as long as its context is in use; with nothing made it ends)
@@ -61,7 +64,7 @@ fn make(scale: f32) -> Option<Tr> {
     rx.recv().ok()?
 }
 
-fn make_here(scale: f32) -> Option<Tr> {
+fn make_here() -> Option<Tr> {
     unsafe {
         let dc = CreateCompatibleDC(null_mut());
         if dc.is_null() {
@@ -82,35 +85,34 @@ fn make_here(scale: f32) -> Option<Tr> {
         SelectObject(dc, dib);
         SetBkMode(dc, 1 /* TRANSPARENT */);
         SetTextColor(dc, 0x00FF_FFFF);
-        let mk = |px: f32, weight: i32| make_font((px * scale).round() as i32, weight);
-        let fonts = [mk(13.0, 400), mk(13.0, 600), mk(11.5, 400), mk(15.0, 600)];
-        Some(Tr { dc, bits: bits as *mut u8, fonts, scale, sized: HashMap::new() })
+        Some(Tr { dc, bits: bits as *mut u8, faces: HashMap::new(), sized: HashMap::new() })
     }
 }
 
-/// `scale` is given for interface text; text of a fixed pixel height passes None.
-fn with<T>(scale: Option<f32>, f: impl FnOnce(&mut Tr) -> T) -> Option<T> {
-    {
-        let mut t = TR.lock().unwrap_or_else(|e| e.into_inner());
-        let scale = scale.unwrap_or_else(|| t.as_ref().map(|tr| tr.scale).unwrap_or(1.0));
-        // (a new scaling only replaces the interface fonts; the rest is kept)
-        match t.as_mut() {
-            Some(tr) if (tr.scale - scale).abs() > 0.001 => unsafe {
-                // (one of them is still selected for drawing: a font must not be deleted
-                // while it is, so the system's own takes its place first)
-                SelectObject(tr.dc, GetStockObject(13 /* SYSTEM_FONT */));
-                for f in tr.fonts {
-                    DeleteObject(f);
-                }
-                let mk = |px: f32, weight: i32| make_font((px * scale).round() as i32, weight);
-                tr.fonts = [mk(13.0, 400), mk(13.0, 600), mk(11.5, 400), mk(15.0, 600)];
-                tr.scale = scale;
-            },
-            Some(_) => {}
-            None => *t = make(scale),
-        }
-        t.as_mut().map(f)
+fn with<T>(f: impl FnOnce(&mut Tr) -> T) -> Option<T> {
+    let mut t = TR.lock().unwrap_or_else(|e| e.into_inner());
+    if t.is_none() {
+        *t = make();
     }
+    t.as_mut().map(f)
+}
+
+/// The font `font` of the interface at scaling `scale`.
+fn face(tr: &mut Tr, font: Font, scale: f32) -> HFONT {
+    let (px, weight) = [(13.0, 400), (13.0, 600), (11.5, 400), (15.0, 600)][font as usize];
+    let px = ((px * scale).round() as i32).clamp(4, 400);
+    // (never without end: should very many sizes ever have been asked for, all go and are
+    // made again as they are needed; one of them is still selected for drawing, and a font
+    // must not be deleted while it is, so the system's own takes its place first)
+    if tr.faces.len() >= 160 && !tr.faces.contains_key(&(px, weight)) {
+        unsafe {
+            SelectObject(tr.dc, GetStockObject(13 /* SYSTEM_FONT */));
+            for (_, f) in tr.faces.drain() {
+                DeleteObject(f);
+            }
+        }
+    }
+    *tr.faces.entry((px, weight)).or_insert_with(|| make_font(px, weight))
 }
 
 fn sized(tr: &mut Tr, px: f32) -> HFONT {
@@ -189,17 +191,24 @@ unsafe fn draw_with(tr: &Tr, font: HFONT, buf: &mut [u8], bw: i32, bh: i32, x: i
 
 /// Width and height of the text in pixels.
 pub fn measure(s: &str, font: Font, scale: f32) -> (i32, i32) {
-    with(Some(scale), |t| unsafe { measure_with(t, t.fonts[font as usize], s) }).unwrap_or((0, 0))
+    with(|t| unsafe {
+        let f = face(t, font, scale);
+        measure_with(t, f, s)
+    })
+    .unwrap_or((0, 0))
 }
 
 /// Draws the text with its top-left corner at (x, y) into a BGRA buffer of bw x bh pixels.
 pub fn draw(buf: &mut [u8], bw: i32, bh: i32, x: i32, y: i32, s: &str, font: Font, rgb: u32, alpha: u8, scale: f32) {
-    with(Some(scale), |t| unsafe { draw_with(t, t.fonts[font as usize], buf, bw, bh, x, y, s, rgb, alpha) });
+    with(|t| unsafe {
+        let f = face(t, font, scale);
+        draw_with(t, f, buf, bw, bh, x, y, s, rgb, alpha)
+    });
 }
 
 /// The same for text of any height in pixels (the text tool).
 pub fn measure_px(s: &str, px: f32) -> (i32, i32) {
-    with(None, |t| unsafe {
+    with(|t| unsafe {
         let f = sized(t, px);
         measure_with(t, f, s)
     })
@@ -207,7 +216,7 @@ pub fn measure_px(s: &str, px: f32) -> (i32, i32) {
 }
 
 pub fn draw_px(buf: &mut [u8], bw: i32, bh: i32, x: i32, y: i32, s: &str, px: f32, rgb: u32) {
-    with(None, |t| unsafe {
+    with(|t| unsafe {
         let f = sized(t, px);
         draw_with(t, f, buf, bw, bh, x, y, s, rgb, 255)
     });

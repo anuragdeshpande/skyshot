@@ -182,6 +182,8 @@ pub fn start_from(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
         // The stop control: under the area, or above it, or inside it at the bottom.
         let (ww, wh) = (((PW + 2.0 * PM) * s).round() as i32, ((PH + 2.0 * PM) * s).round() as i32);
         let rc = RECT { left: l, top: t, right: r, bottom: b };
+        // (the recording's card will fly in from its area)
+        super::thumb::film_area(l, t, r, b);
         let mut mi: MONITORINFO = zeroed();
         mi.cbSize = size_of::<MONITORINFO>() as u32;
         GetMonitorInfoW(MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST), &mut mi);
@@ -293,7 +295,10 @@ fn saved(path: &std::path::Path) {
     // (Media Foundation is used on a thread of its own, not on the one with the windows)
     let first = if crate::trim::is_gif(path) { crate::trim::gif_frame(path, 0) } else { std::thread::spawn(move || super::film::frame(&p, 0)).join().ok().flatten() };
     match first {
-        Some(img) => super::thumb::show_film("Recording saved", img, path),
+        Some(img) => {
+            super::thumb::fly_from_film();
+            super::thumb::show_film("Recording saved", img, path)
+        }
         None => super::toast::show_trim("Recording saved", path),
     }
 }

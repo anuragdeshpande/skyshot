@@ -344,9 +344,9 @@ pub struct Preset {
 
 /// The presets, in the order Settings shows them: Calm, Premium, Compact.
 pub const PRESETS: [Preset; 3] = [
-    Preset { name: "Calm", sub: "Plain toolbar", capture_menu: 0, menu_look: 0, menu_focus: 0, menu_far: 70, menu_fav: false, menu_order: false, menu_size: 100, menu_grad: false, countdown: 2 },
-    Preset { name: "Premium", sub: "Full ring", capture_menu: 1, menu_look: 0, menu_focus: 1, menu_far: 60, menu_fav: true, menu_order: false, menu_size: 100, menu_grad: true, countdown: 0 },
-    Preset { name: "Compact", sub: "Small ring", capture_menu: 2, menu_look: 1, menu_focus: 2, menu_far: 50, menu_fav: true, menu_order: true, menu_size: 80, menu_grad: false, countdown: 1 },
+    Preset { name: "Calm", sub: "Toolbar", capture_menu: 0, menu_look: 0, menu_focus: 0, menu_far: 70, menu_fav: false, menu_order: false, menu_size: 100, menu_grad: false, countdown: 2 },
+    Preset { name: "Premium", sub: "Ring with tools", capture_menu: 1, menu_look: 0, menu_focus: 1, menu_far: 60, menu_fav: true, menu_order: false, menu_size: 100, menu_grad: true, countdown: 0 },
+    Preset { name: "Compact", sub: "Compact ring", capture_menu: 2, menu_look: 1, menu_focus: 2, menu_far: 50, menu_fav: true, menu_order: true, menu_size: 80, menu_grad: false, countdown: 1 },
 ];
 /// The preset a fresh Skyshot starts with: Premium.
 pub const FRESH_PRESET: usize = 1;
