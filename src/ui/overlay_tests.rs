@@ -820,7 +820,7 @@ fn the_toolbar_has_seven_tools_undo_the_actions_and_close() {
     let bar = ov().layout().unwrap();
     let tools: Vec<Tool> = bar.items.iter().filter_map(|(b, _)| if let Btn::Tool(t) = b { Some(*t) } else { None }).collect();
     assert_eq!(tools, Tool::ALL.to_vec());
-    assert_eq!(bar.items.len(), 7 + 1 + crate::ui::private::FINDS as usize + 8 + DELAYS as usize + crate::ui::print::PRINTS as usize + 1);
+    assert_eq!(bar.items.len(), 7 + 1 + crate::ui::private::FINDS as usize + 8 + DELAYS as usize + BACKDROPS as usize + crate::ui::print::PRINTS as usize + 1);
     assert_eq!(bar.seps.len(), 3);
     assert!(bar.items.last().unwrap().0 == Btn::Close);
 }
@@ -2081,7 +2081,7 @@ fn words() -> Vec<crate::ui::words::Word> {
 fn no_words_leave_the_overlay_as_it_is() {
     let mut o = ov();
     assert!(!o.set_words(Vec::new()));
-    assert!(o.words.is_none() && o.layout().unwrap().items.len() == 17 + DELAYS as usize + crate::ui::print::PRINTS as usize + crate::ui::private::FINDS as usize);
+    assert!(o.words.is_none() && o.layout().unwrap().items.len() == 17 + DELAYS as usize + BACKDROPS as usize + crate::ui::print::PRINTS as usize + crate::ui::private::FINDS as usize);
 }
 
 #[test]

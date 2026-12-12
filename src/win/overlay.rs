@@ -515,6 +515,19 @@ fn spec_step(ov: &mut Overlay, w: &[&str]) {
                 }
             }
         }
+        // (`backdrop k pad`: that ground with that margin on; `backdrop-open`: its choices
+        // open, as its key opens them; `win l t r b round`: a made-up window there, its
+        // corners that round, to be lit and picked)
+        Some("backdrop") => {
+            ov.backdrop = Some(crate::ui::overlay::backdrop::Choice { kind: (n(1) as u8).min(crate::ui::overlay::backdrop::KINDS - 1), pad: (n(2) as u8).min(2) });
+            ov.inval = Some(ov.bounds());
+        }
+        Some("backdrop-open") => ov.backdrop_open(),
+        Some("win") => {
+            let r = R { l: n(1) as i32, t: n(2) as i32, r: n(3) as i32, b: n(4) as i32 };
+            ov.wins.push(r);
+            ov.win_round.push((r, n(5)));
+        }
         Some("arrow") => ov.marks.push(Mark::Arrow(Arrow::new(n(1), n(2), n(3), n(4), col(5), n(6)))),
         // (the newer marks: a double arrow, a line, an arrow bent by its middle; a
         // pen and a marker through points; shapes; a callout; pixels; a spotlight;
@@ -609,7 +622,9 @@ pub fn selftest(path: &str) {
             // (the toolbar's row and the tile of the tool in use, as they are once open)
             ov.refresh();
             // (`SKYSHOT_SELFTEST_COPY=file`: what Copy would give, written there)
-            if let Some(d) = crate::test_env("SKYSHOT_SELFTEST_COPY").and_then(|f| Some((f, ov.picture(true).as_ref().and_then(output::encode_png)?))) {
+            // (with its see-through pixels where it has them, as Copy and Save give it)
+            let clear = ov.clear();
+            if let Some(d) = crate::test_env("SKYSHOT_SELFTEST_COPY").and_then(|f| Some((f, ov.picture(true).as_ref().and_then(|i| if clear { output::encode_png_clear(i) } else { output::encode_png(i) })?))) {
                 let _ = std::fs::write(d.0, d.1);
             }
             // (`SKYSHOT_SELFTEST_TURN=0..1`: that moment of the toolbar turning from under the
@@ -1002,7 +1017,10 @@ fn open_with(video: bool, menu: bool, press: Option<Carried>, picture: Option<ou
         }
 
         let t_window = t0.elapsed();
-        let wins = windows_on_screen(hwnd, &shot);
+        let (wins, win_round): (Vec<R>, Vec<(R, f32)>) = {
+            let all = windows_on_screen(hwnd, &shot);
+            (all.iter().map(|w| w.0).collect(), all)
+        };
         let t_wins = t0.elapsed();
         let mons = monitors(&shot);
         let width = cfg.arrow_width.clamp(1.0, crate::ui::overlay::SIZE_MAX);
@@ -1017,6 +1035,7 @@ fn open_with(video: bool, menu: bool, press: Option<Carried>, picture: Option<ou
             }
             None => Overlay::new(shot, scale, video, sel, wins, mons, cfg.arrow_color, width),
         };
+        ov.win_round = win_round;
         if FROM_ICON.with(|f| f.replace(false)) {
             ov.opened_at = Some((at.x - ov.shot.x, at.y - ov.shot.y));
         }
@@ -1072,8 +1091,20 @@ fn open_with(video: bool, menu: bool, press: Option<Carried>, picture: Option<ou
     }
 }
 
-/// The visible top-level windows, front to back, as rectangles in overlay coordinates.
-fn windows_on_screen(own: HWND, shot: &Shot) -> Vec<R> {
+/// How round Windows draws the corners of a window, in pixels of its screen: 8 units from
+/// Windows 11 on (build 22000), 4 where the window asks for small ones, none where it asks
+/// for none, fills its screen, or on Windows 10.
+pub fn corner_radius(build: u32, zoomed: bool, preference: u32, dpi: u32) -> f32 {
+    // (DWM_WINDOW_CORNER_PREFERENCE: 0 the system's choice, 1 not round, 2 round, 3 small)
+    if build < 22000 || zoomed || preference == 1 {
+        return 0.0;
+    }
+    (if preference == 3 { 4.0 } else { 8.0 }) * dpi.max(96) as f32 / 96.0
+}
+
+/// The visible top-level windows, front to back, as rectangles in overlay coordinates, each
+/// with how round its corners are.
+fn windows_on_screen(own: HWND, shot: &Shot) -> Vec<(R, f32)> {
     // (over a made-up screen the real windows are not there: none, so that a pointer gliding
     // over it lights none of them, and nothing of the real desktop shows in a test picture)
     if crate::test_env("SKYSHOT_SELFTEST_SCREEN").is_some() {
@@ -1082,7 +1113,8 @@ fn windows_on_screen(own: HWND, shot: &Shot) -> Vec<R> {
     use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
     struct Ctx {
         own: HWND,
-        out: Vec<RECT>,
+        build: u32,
+        out: Vec<(RECT, f32)>,
     }
     unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> BOOL {
         let ctx = &mut *(lp as *mut Ctx);
@@ -1113,23 +1145,35 @@ fn windows_on_screen(own: HWND, shot: &Shot) -> Vec<R> {
             GetWindowRect(hwnd, &mut rc);
         }
         if rc.right - rc.left >= 40 && rc.bottom - rc.top >= 40 {
-            ctx.out.push(rc);
+            // (33: DWMWA_WINDOW_CORNER_PREFERENCE; a window that never set one, or a system
+            // that does not tell, leaves the system's choice)
+            let mut pref = 0u32;
+            if DwmGetWindowAttribute(hwnd, 33, &mut pref as *mut _ as *mut _, 4) != 0 {
+                pref = 0;
+            }
+            // (a window that covers its whole screen, as a film or a game does, is square too)
+            let mut mi: MONITORINFO = zeroed();
+            mi.cbSize = size_of::<MONITORINFO>() as u32;
+            let full = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi) != 0 && rc.left <= mi.rcMonitor.left && rc.top <= mi.rcMonitor.top && rc.right >= mi.rcMonitor.right && rc.bottom >= mi.rcMonitor.bottom;
+            let round = corner_radius(ctx.build, IsZoomed(hwnd) != 0 || full, pref, windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd));
+            ctx.out.push((rc, round));
         }
         1
     }
-    let mut ctx = Ctx { own, out: Vec::new() };
+    let mut ctx = Ctx { own, build: super::menucap::windows_build(), out: Vec::new() };
     unsafe {
         EnumWindows(Some(each), &mut ctx as *mut _ as LPARAM);
     }
     ctx.out
         .iter()
-        .map(|rc| R {
-            l: (rc.left - shot.x).clamp(0, shot.w),
-            t: (rc.top - shot.y).clamp(0, shot.h),
-            r: (rc.right - shot.x).clamp(0, shot.w),
-            b: (rc.bottom - shot.y).clamp(0, shot.h),
+        .map(|(rc, round)| {
+            let r = R { l: (rc.left - shot.x).clamp(0, shot.w), t: (rc.top - shot.y).clamp(0, shot.h), r: (rc.right - shot.x).clamp(0, shot.w), b: (rc.bottom - shot.y).clamp(0, shot.h) };
+            // (a window that reaches past the screen is cut there: its corners are not all in
+            // the picture, and it goes out square)
+            let whole = rc.left - shot.x >= 0 && rc.top - shot.y >= 0 && rc.right - shot.x <= shot.w && rc.bottom - shot.y <= shot.h;
+            (r, if whole { *round } else { 0.0 })
         })
-        .filter(|r| r.w() >= 40 && r.h() >= 40)
+        .filter(|(r, _)| r.w() >= 40 && r.h() >= 40)
         .collect()
 }
 
@@ -1271,17 +1315,21 @@ fn perform(hwnd: HWND, act: Action) {
             o.borrow().as_ref().map(|h| &h.ov).and_then(|ov| {
                 let s = ov.sel?;
                 let img = ov.picture(marks)?;
-                let img = if ov.shaped() { output::on_white(&img) } else { img };
+                // (so does a see-through backdrop, and a window with its shadow: `clear`)
+                let img = if ov.clear() { output::on_white(&img) } else { img };
                 // (a freeform edge makes the picture larger on every side: it stands that much
                 // further out)
                 // (only that: a picture marked up again may be larger than it is shown)
-                let pad = if ov.shaped() { ((img.w as i32 - (s.r.min(ov.shot.w) - s.l.max(0))) / 2).max(0) } else { 0 };
+                // (a backdrop's margin and the room for a window's shadow do the same)
+                let pad = if ov.backdrop.is_none() && ov.shaped() { ((img.w as i32 - (s.r.min(ov.shot.w) - s.l.max(0))) / 2).max(0) } else { ov.outset() };
                 Some((img, s.l.max(0) + ov.shot.x - pad, s.t.max(0) + ov.shot.y - pad))
             })
         })
     };
     // A freeform area with its see-through pixels, for copying and saving; None for a rectangle.
-    let clear_cut = || OV.with(|o| o.borrow().as_ref().map(|h| &h.ov).filter(|ov| ov.shaped()).and_then(|ov| ov.picture(true)));
+    // (and whatever else goes out with see-through pixels: a see-through backdrop, a window
+    // with its shadow)
+    let clear_cut = || OV.with(|o| o.borrow().as_ref().map(|h| &h.ov).filter(|ov| ov.clear()).and_then(|ov| ov.picture(true)));
     // The area of a capture that was completed (copied, saved, pinned): what "Repeat last
     // area" takes again. An area that was only selected and then closed is not one.
     let completed = || {
@@ -1724,5 +1772,23 @@ impl Host {
             self.invalidate();
             res
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::corner_radius;
+
+    #[test]
+    fn a_windows_corners_are_as_round_as_windows_draws_them() {
+        // (Windows 11: 8 units, more pixels on a denser screen; 4 where the window asks for small)
+        assert_eq!(corner_radius(22631, false, 0, 96), 8.0);
+        assert_eq!(corner_radius(22000, false, 2, 144), 12.0);
+        assert_eq!(corner_radius(26100, false, 0, 192), 16.0);
+        assert_eq!(corner_radius(22631, false, 3, 96), 4.0);
+        // (square: Windows 10, a window that fills its screen, one that asks for no rounding)
+        assert_eq!(corner_radius(19045, false, 0, 96), 0.0);
+        assert_eq!(corner_radius(22631, true, 0, 96), 0.0);
+        assert_eq!(corner_radius(22631, false, 1, 96), 0.0);
     }
 }

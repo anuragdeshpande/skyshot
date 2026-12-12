@@ -171,6 +171,14 @@ pub enum Btn {
     Auto,
     /// The second: the user scrolls the page, and what passes is joined (ui/hand.rs).
     ByHand,
+    /// Backdrop: puts the picture on a ground of its own, with rounded corners and a shadow
+    /// (ui/backdrop.rs). A click puts it on with the choice used last, or takes it off again;
+    /// pointed at, it opens its choices.
+    Backdrop,
+    /// One of Backdrop's grounds (`backdrop::NAMES`).
+    Back(u8),
+    /// The margin of the backdrop: each click takes the next of small, medium and large.
+    BackPad,
     /// Opens the palette with more colours.
     Palette,
     /// On a screen too small for the whole toolbar: opens the list of the commands that have
@@ -197,6 +205,7 @@ pub mod names {
     pub const RECORD: &str = "Record video";
     pub const GIF: &str = "Record GIF";
     pub const DELAY: &str = "Delay capture";
+    pub const BACKDROP: &str = "Backdrop";
     pub const FULL: &str = "Full screen";
     pub const SHAPES: &str = "Shapes";
     pub const STEP: &str = "Step";
@@ -223,6 +232,7 @@ impl Btn {
             Btn::Record => names::RECORD,
             Btn::Gif => names::GIF,
             Btn::Delay => names::DELAY,
+            Btn::Backdrop => names::BACKDROP,
             _ => "",
         }
     }
@@ -251,6 +261,9 @@ impl Btn {
             Btn::Secs(_) => "In 10 seconds",
             Btn::Auto => "Scroll automatically",
             Btn::ByHand => "Scroll by hand",
+            Btn::Backdrop => "Backdrop: a background, rounded corners and a shadow (Ctrl+B)",
+            Btn::Back(k) => backdrop::NAMES[(*k).min(backdrop::KINDS - 1) as usize],
+            Btn::BackPad => "Margin: small, medium or large",
             Btn::Palette => "More colours",
             Btn::More => "More commands",
             Btn::Close => "Close (Esc)",
@@ -330,6 +343,8 @@ pub enum Mi {
     Cancel,
     /// The edge of a freeform area (`config.cut_edge`): each pick takes the next one.
     Edge,
+    /// Backdrop on, with the choice used last, or off again.
+    Backdrop,
 }
 
 /// Whether this system reads text from the selection and pins it above the windows (both do:
@@ -348,6 +363,8 @@ pub const DELAYS: bool = cfg!(windows);
 /// Esc that end it. Where it cannot yet, Whole page has no choices and scrolls by itself.
 pub const BY_HAND: bool = cfg!(windows);
 
+pub use backdrop::BACKDROPS;
+
 /// Delay capture, Record and GIF: the three in red, which no ordering moves.
 pub fn trio(b: Btn) -> bool {
     matches!(b, Btn::Delay | Btn::Record | Btn::Gif)
@@ -356,7 +373,7 @@ pub fn trio(b: Btn) -> bool {
 /// Whether a command opens choices when it is pointed at: the seconds of the three in red,
 /// and how Whole page is scrolled.
 pub fn chipped(b: Btn) -> bool {
-    (DELAYS && trio(b)) || (BY_HAND && b == Btn::Scroll)
+    (DELAYS && trio(b)) || (BY_HAND && b == Btn::Scroll) || (BACKDROPS && b == Btn::Backdrop)
 }
 
 /// The choices of such a command, in their order: the first is what a plain click does (but
@@ -364,6 +381,9 @@ pub fn chipped(b: Btn) -> bool {
 pub fn chips(cmd: Btn) -> Vec<Btn> {
     if cmd == Btn::Scroll {
         vec![Btn::Auto, Btn::ByHand]
+    } else if cmd == Btn::Backdrop {
+        // (every ground, then the margin)
+        (0..backdrop::KINDS).map(Btn::Back).chain([Btn::BackPad]).collect()
     } else {
         std::iter::once(Btn::Now).chain(count::SECS.iter().map(|s| Btn::Secs(*s))).collect()
     }
@@ -376,7 +396,17 @@ pub const CHIP_LEAST: f32 = 0.74;
 
 /// Whether `b` is one of those choices.
 pub fn chip(b: Btn) -> bool {
-    matches!(b, Btn::Now | Btn::Secs(_) | Btn::Auto | Btn::ByHand)
+    matches!(b, Btn::Now | Btn::Secs(_) | Btn::Auto | Btn::ByHand | Btn::Back(_) | Btn::BackPad)
+}
+
+/// How wide a choice is on the ring, in units along its arc.
+pub fn chip_units(b: Btn) -> f32 {
+    match b {
+        Btn::Auto | Btn::ByHand => 50.0,
+        Btn::Back(_) => 25.0,
+        Btn::BackPad => 58.0,
+        _ => 36.0,
+    }
 }
 
 /// The face of a chip of the command `cmd`, the same on the toolbar's row and on the rings: its
@@ -396,6 +426,8 @@ pub fn chip_face(b: Btn, cmd: Option<Btn>) -> (Icon, String, f32) {
             20.0,
         ),
         Btn::ByHand => (Icon::Wheel, "By hand".to_string(), 15.0),
+        // (the margin in use, or the one that would be: `backdrop::Choice::last`)
+        Btn::BackPad => (Icon::Margin, backdrop::PADS[backdrop::Choice::last().pad as usize].to_string(), 15.0),
         _ => (Icon::Scroll, String::new(), 20.0),
     }
 }
@@ -422,6 +454,9 @@ pub fn capture_keys() -> Vec<(&'static str, &'static str)> {
     v.extend([(names::OCR, "Ctrl+T"), (names::PIN, "Ctrl+F"), (names::SCROLL, "Ctrl+L")]);
     if DELAYS {
         v.push((names::DELAY, "Ctrl+D"));
+    }
+    if BACKDROPS {
+        v.push((names::BACKDROP, "Ctrl+B"));
     }
     v.extend([(names::RECORD, "Ctrl+R"), (names::GIF, "Ctrl+G"), (names::FULL, "Ctrl+A"), (names::UNDO, "Ctrl+Z"), ("Copy at once", "Ctrl+drag"), ("Freeform area", "Alt+drag")]);
     // (the colour under the pointer, while the magnifier shows it: before an area is chosen)
@@ -450,6 +485,11 @@ pub const MENU: [(Mi, &str, &str); 14] = [
     (Mi::Cancel, "Cancel", "Esc"),
 ];
 
+/// Backdrop's row in the list under "More", where its button has no room. It has no row in
+/// the right-click menu: that stays as high as fits a small screen at 200 %, and Backdrop
+/// has its button and its key.
+pub const MENU_MORE: [(Mi, &str, &str); 1] = [(Mi::Backdrop, names::BACKDROP, "Ctrl+B")];
+
 /// The menu's row for a command of the toolbar (those that can go under "More").
 fn mi_of(b: Btn) -> Option<Mi> {
     Some(match b {
@@ -457,6 +497,7 @@ fn mi_of(b: Btn) -> Option<Mi> {
         Btn::Pdf => Mi::Pdf,
         Btn::Ocr => Mi::Ocr,
         Btn::Pin => Mi::Pin,
+        Btn::Backdrop => Mi::Backdrop,
         Btn::Scroll => Mi::Scroll,
         Btn::Record => Mi::Record,
         Btn::Gif => Mi::Gif,
@@ -481,6 +522,7 @@ fn mi_icon(m: Mi) -> Icon {
         Mi::Clear => Icon::Trash,
         Mi::Cancel => Icon::Close,
         Mi::Edge => Icon::Lasso,
+        Mi::Backdrop => Icon::Backdrop,
     }
 }
 
@@ -1056,6 +1098,17 @@ pub struct Overlay {
     /// commands stand in, made up, since the real one reads and writes the settings.
     pub rank_made_up: Option<Vec<String>>,
     pub count: Option<count::Count>,
+    /// The backdrop the picture goes out on (ui/backdrop.rs); None: as it is. Every capture
+    /// starts without one.
+    pub backdrop: Option<backdrop::Choice>,
+    /// The backdrop as the overlay shows it, kept while nothing about it changes.
+    back_kept: std::cell::RefCell<Option<std::rc::Rc<backdrop::Kept>>>,
+    /// The window that was picked by a click on it while it was lit: while the selection is
+    /// still that, the capture is a window's (`win_shadow`).
+    pub win_pick: Option<R>,
+    /// How round the corners of each window in `wins` are, in pixels (the system's window
+    /// says: none for a window that fills its screen, or on a system with square windows).
+    pub win_round: Vec<(R, f32)>,
 }
 
 impl Drop for Overlay {
@@ -1345,6 +1398,10 @@ impl Overlay {
             count: None,
             laid: None,
             rank_made_up: None,
+            backdrop: None,
+            back_kept: std::cell::RefCell::new(None),
+            win_pick: None,
+            win_round: Vec::new(),
         }
     }
 
@@ -1387,6 +1444,13 @@ impl Overlay {
     /// pixels outside the outline are see-through (white, alpha 0) and its edge is smooth:
     /// `output::on_white` gives the same on white, for what has no see-through pixels.
     pub fn picture(&self, marks: bool) -> Option<crate::output::Image> {
+        let img = self.picture_bare(marks)?;
+        // (what goes out wears its backdrop, or a window its shadow; what is read does not)
+        Some(if marks { self.dressed(img) } else { img })
+    }
+
+    /// The selection as a picture, without a backdrop or a window's shadow.
+    pub(super) fn picture_bare(&self, marks: bool) -> Option<crate::output::Image> {
         let s = self.sel?;
         // (a picture marked up again that was shown smaller: the whole of it, laid.rs)
         if let Some(img) = self.laid_picture(marks) {
@@ -1466,7 +1530,7 @@ impl Overlay {
                 Action::Copy
             }
             (true, _) if before.is_none() => {
-                self.sel = self.win_at(x, y);
+                self.sel = self.pick_win(x, y);
                 if self.sel.is_some() {
                     Action::Copy
                 } else {
@@ -1927,7 +1991,7 @@ impl Overlay {
             // Before any area is chosen, a right click on a window that is lit up copies that
             // window, with the toolbar and with the ring alike; anywhere else it is the quick way
             // out, as Esc (owner's choice, 12 Dec 2026).
-            if let Some(win) = self.win_at(x, y) {
+            if let Some(win) = self.pick_win(x, y) {
                 self.sel = Some(win);
                 return Action::Copy;
             }
@@ -1938,6 +2002,7 @@ impl Overlay {
         if self.ring_mode() && matches!(self.drag, Drag::None) {
             if let Some(win) = self.hover_win() {
                 self.sel = Some(win);
+                self.win_pick = Some(win);
                 self.shape = None;
             }
             if self.sel.is_some() {
@@ -1951,6 +2016,7 @@ impl Overlay {
             // Copy, Save and the rest apply to it.
             if let Some(win) = self.hover_win() {
                 self.sel = Some(win);
+                self.win_pick = Some(win);
                 self.shape = None;
             }
             self.open_menu(x, y);
@@ -2127,6 +2193,12 @@ impl Overlay {
             self.chips_focus(1);
             self.refresh();
             Action::None
+        } else if letter(b'B') && BACKDROPS && self.sel.is_some() && !self.video && !self.text && self.words.is_none() {
+            // (its choices open and stay, the keys on the one in use: Left and Right to the
+            // others, Enter takes the one reached, Esc puts them away)
+            self.backdrop_open();
+            self.refresh();
+            Action::None
         } else if letter(b'R') {
             Action::Record
         } else if letter(b'L') {
@@ -2192,6 +2264,8 @@ impl Overlay {
         }
         self.typing.as_ref().map(|(x, y, s)| (*x, *y, s.len())).hash(&mut hs);
         (self.marks.len(), self.history.len(), self.selected).hash(&mut hs);
+        // (the backdrop lies under the menus' glass too)
+        self.backdrop.map(|c| (c.kind, c.pad)).hash(&mut hs);
         hs.finish()
     }
 
@@ -2370,7 +2444,7 @@ impl Overlay {
     /// "More" has only the commands that lost their button, in the toolbar's order.
     pub fn menu_rows(&self) -> Vec<(Mi, &'static str, &'static str)> {
         if self.menu_more {
-            return self.overflow().into_iter().filter_map(mi_of).filter_map(|m| MENU.iter().copied().find(|(x, _, _)| *x == m)).collect();
+            return self.overflow().into_iter().filter_map(mi_of).filter_map(|m| MENU.iter().chain(&MENU_MORE).copied().find(|(x, _, _)| *x == m)).collect();
         }
         MENU.iter().copied().filter(|(m, _, _)| *m != Mi::Edge || self.shaped()).collect()
     }
@@ -2555,7 +2629,7 @@ impl Overlay {
         }
         // (from the list under "More" it counts as a use, as the button would)
         if more {
-            if let Some(b) = [Btn::Print, Btn::Pdf, Btn::Ocr, Btn::Pin, Btn::Scroll, Btn::Record, Btn::Gif].into_iter().find(|b| mi_of(*b) == Some(m)) {
+            if let Some(b) = [Btn::Print, Btn::Pdf, Btn::Ocr, Btn::Pin, Btn::Backdrop, Btn::Scroll, Btn::Record, Btn::Gif].into_iter().find(|b| mi_of(*b) == Some(m)) {
                 self.count_use(b);
             }
         }
@@ -2834,8 +2908,15 @@ impl Overlay {
                 let len = match b {
                     Btn::Now | Btn::Auto => bs,
                     Btn::ByHand => least(76.0),
+                    Btn::Back(_) => cw,
+                    Btn::BackPad => least(82.0),
                     _ => least(52.0),
                 };
+                // (the margin stands apart from the grounds)
+                if b == Btn::BackPad {
+                    seps.push(x + sep / 2);
+                    x += sep;
+                }
                 rel.push((b, x, len));
                 x += len;
             }
@@ -3286,6 +3367,13 @@ impl Overlay {
         Some(Mark::BlurShape { l, t, r, b, k: strength(self.width, self.scale), pts })
     }
 
+    /// The window under (x, y), taken as the area by a click on it: the capture is that
+    /// window's until the area is changed (`win_shadow`).
+    fn pick_win(&mut self, x: i32, y: i32) -> Option<R> {
+        self.win_pick = self.win_at(x, y);
+        self.win_pick
+    }
+
     pub fn win_at(&self, x: i32, y: i32) -> Option<R> {
         self.wins.iter().copied().find(|r| r.has(x, y))
     }
@@ -3302,6 +3390,9 @@ impl Overlay {
         }
         if m == Mi::Edge {
             return self.shaped();
+        }
+        if m == Mi::Backdrop && !BACKDROPS {
+            return false;
         }
         if matches!(m, Mi::Scroll | Mi::Record | Mi::Gif) && !self.live_ok() {
             return false;
@@ -3351,6 +3442,7 @@ impl Overlay {
                 let next = (crate::config::get().cut_edge.min(2) + 1) % 3;
                 crate::config::update(|c| c.cut_edge = next);
             }
+            Mi::Backdrop => self.backdrop_toggle(),
         }
         Action::None
     }
@@ -3817,7 +3909,7 @@ impl Overlay {
                             self.sel = Some(orig);
                         } else {
                             // A plain click: take the window under the mouse, if there is one.
-                            self.sel = self.win_at(self.mouse.0, self.mouse.1);
+                            self.sel = self.pick_win(self.mouse.0, self.mouse.1);
                             self.shape = None;
                             self.marks.clear();
                             self.history.clear();
@@ -3832,7 +3924,7 @@ impl Overlay {
                 if small || pts.len() < 3 {
                     // A plain click (or a scribble too small to hold anything): take the window
                     // under the mouse, as a click does without Alt.
-                    self.sel = self.win_at(self.mouse.0, self.mouse.1);
+                    self.sel = self.pick_win(self.mouse.0, self.mouse.1);
                     self.shape = None;
                     self.marks.clear();
                     self.history.clear();
@@ -4006,6 +4098,11 @@ impl Overlay {
                     return if b == Btn::ByHand && BY_HAND { Action::ScrollHand } else { Action::Scroll };
                 }
             }
+            // Backdrop: on with the choice used last, or off again; a ground picked from its
+            // choices; the next margin. None of them takes the picture: the overlay shows it.
+            Btn::Backdrop => self.backdrop_toggle(),
+            Btn::Back(k) => self.backdrop_pick(k),
+            Btn::BackPad => self.backdrop_pad_next(),
             Btn::Palette => self.palette = !self.palette,
             Btn::More => self.open_more(),
             Btn::Close => return Action::Close,
@@ -4276,7 +4373,7 @@ impl Overlay {
             return vec![vec![Btn::Copy], vec![Btn::Close]];
         }
         let mut out = if EXTRAS {
-            vec![Btn::Copy, Btn::Save, Btn::Print, Btn::Pdf, Btn::Ocr, Btn::Pin, Btn::Scroll, Btn::Delay, Btn::Record, Btn::Gif]
+            vec![Btn::Copy, Btn::Save, Btn::Print, Btn::Pdf, Btn::Ocr, Btn::Pin, Btn::Backdrop, Btn::Scroll, Btn::Delay, Btn::Record, Btn::Gif]
         } else {
             vec![Btn::Copy, Btn::Save, Btn::Print, Btn::Pdf, Btn::Scroll, Btn::Delay, Btn::Record, Btn::Gif]
         };
@@ -4285,6 +4382,9 @@ impl Overlay {
         }
         if !DELAYS {
             out.retain(|b| *b != Btn::Delay);
+        }
+        if !BACKDROPS {
+            out.retain(|b| *b != Btn::Backdrop);
         }
         if !self.live_ok() {
             out.retain(|b| !matches!(b, Btn::Scroll | Btn::Delay | Btn::Record | Btn::Gif));
@@ -4638,6 +4738,9 @@ impl Overlay {
         if let Some(r) = self.ring_hint_rect() {
             add(r, self.px(40.0));
         }
+        if let Some(r) = self.back_extent() {
+            add(r, 2);
+        }
         e
     }
 
@@ -4884,7 +4987,7 @@ impl Overlay {
         let main = b == Btn::Record && self.video;
         if !whole {
             // (no highlights on an item that is still arriving)
-        } else if chosen || (b == Btn::Palette && self.palette) || (b == Btn::More && self.more_open()) {
+        } else if chosen || (b == Btn::Palette && self.palette) || (b == Btn::More && self.more_open()) || (b == Btn::Backdrop && self.backdrop.is_some()) {
             // (the variant in use: the same blue tile as the tool in use on the toolbar)
             in_use_tile(pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 8.0 * sc, 1.0);
         } else if main {
@@ -4895,7 +4998,7 @@ impl Overlay {
             fill_rrect(pm, x + 1.0, y + 1.0, bw_ - 2.0, bh_ - 2.0, 8.0 * sc, layer(), la(20));
         }
         let hot = lit_ink(false);
-        let fg = if lit { hot } else if in_use || chosen { tool_ink() } else { ink() };
+        let fg = if lit { hot } else if in_use || chosen || (b == Btn::Backdrop && self.backdrop.is_some()) { tool_ink() } else { ink() };
         // (with "Graduated sizes" what stands in the row is a step smaller than the toolbar)
         let g = if (matches!(b, Btn::Var(_) | Btn::Color(_) | Btn::Palette | Btn::Slider) || chip(b)) && !self.ring_mode() { g * self.row_scale() } else { g };
         // (20 units: every line of an icon falls on whole pixels at 100 %)
@@ -4917,13 +5020,23 @@ impl Overlay {
             Btn::Pin => draw_icon(pm, Icon::Pin, cx, cy, isz, fg),
             Btn::Record => draw_icon(pm, Icon::Video, cx, cy, isz, if lit { lit_ink(true) } else { VIDEO }),
             Btn::Delay => draw_icon(pm, Icon::Stopwatch, cx, cy, isz, if lit { lit_ink(true) } else { VIDEO }),
-            Btn::Now | Btn::Secs(_) | Btn::Auto | Btn::ByHand => {
+            Btn::Backdrop => draw_icon(pm, Icon::Backdrop, cx, cy, isz, fg),
+            Btn::Back(k) => {
+                // A ground: a small sample of it; the one in use wears the ring of what is chosen.
+                let half = 7.0 * sc * g;
+                backdrop::swatch(pm, cx, cy, 2.0 * half, k, 1.0);
+                if whole && self.backdrop.map(|c| c.kind) == Some(k) {
+                    stroke_rrect(pm, cx - half - 3.0 * sc, cy - half - 3.0 * sc, 2.0 * half + 6.0 * sc, 2.0 * half + 6.0 * sc, 6.5 * sc * g, (2.0 * sc).max(1.0), if lit { lit_colors(false).1 } else { ACCENT }, 255);
+                }
+            }
+            Btn::Now | Btn::Secs(_) | Btn::Auto | Btn::ByHand | Btn::BackPad => {
                 // A chip. "Now" is the command's own icon alone (a camera under Delay
                 // capture), named only by its tooltip; the seconds are the stopwatch and
                 // their number; all in red as the three are. Under Whole page: its own icon
                 // alone for Auto, a wheel and "By hand", in the toolbar's own ink.
                 let red = matches!(b, Btn::Now | Btn::Secs(_));
                 let (icon, word, size) = chip_face(b, self.row_cmd);
+                let word = if b == Btn::BackPad { self.back_pad_word().to_string() } else { word };
                 let rgb = if !red { fg } else if lit { lit_ink(true) } else { VIDEO };
                 if word.is_empty() {
                     draw_icon(pm, icon, cx, cy, isz, rgb);
@@ -5016,7 +5129,9 @@ impl Overlay {
             }
         }
         let hov = self.hover_win();
-        if let Some(s) = self.sel.or(hov) {
+        // (a backdrop's result shown smaller stands in for the picture and its marks)
+        let whole = self.back_whole();
+        if let Some(s) = self.sel.or(hov).filter(|_| !whole) {
             let (l, r) = (s.l.clamp(cl as i32, cr as i32) as usize, s.r.clamp(cl as i32, cr as i32) as usize);
             let (t, b) = (s.t.clamp(ct as i32, cb as i32) as usize, s.b.clamp(ct as i32, cb as i32) as usize);
             if r > l {
@@ -5047,7 +5162,7 @@ impl Overlay {
             // The mark that was just drawn settles into its form.
             let born = self.born.map(|(i, since)| (i, (crate::ui::anim::since(since).as_secs_f32() / POP).min(1.0)));
             // The spotlights dim the rest of the selection, under everything else drawn on it.
-            if let Some(s) = self.sel {
+            if let Some(s) = self.sel.filter(|_| !whole) {
                 let area = (s.l as f32, s.t as f32, s.r as f32, s.b as f32);
                 match &live {
                     Some(m @ Mark::Spot { .. }) => {
@@ -5061,7 +5176,7 @@ impl Overlay {
                     }
                 }
             }
-            for (i, m) in self.marks.iter().enumerate() {
+            for (i, m) in self.marks.iter().enumerate().filter(|_| !whole) {
                 let pop = match born {
                     Some((bi, t)) if bi == i => crate::ui::anim::spring(t),
                     _ => 1.0,
@@ -5069,7 +5184,7 @@ impl Overlay {
                 draw_mark_in(&mut pm, m, 0.0, 0.0, pop, within);
             }
             // The mark that was just removed fades away.
-            if let Some((m, since)) = &self.dying {
+            if let Some((m, since)) = self.dying.as_ref().filter(|_| !whole) {
                 let t = crate::ui::anim::since(since).as_secs_f32() / FADE;
                 if t < 1.0 {
                     ghost(&mut pm, around(m, 40.0 * sc), 1.0 - ease(t), |pm| draw_mark_in(pm, m, 0.0, 0.0, 1.0, within));
@@ -5078,7 +5193,7 @@ impl Overlay {
             // Marks show only inside the selection, as in the picture that is copied: where
             // one reaches out of it (a long text, a mark left behind by a frame made
             // smaller), the dimmed screen comes back over it.
-            if let Some(s) = self.sel {
+            if let Some(s) = self.sel.filter(|_| !whole) {
                 if !self.marks.is_empty() || self.dying.is_some() {
                     let mut area = clip;
                     for m in self.marks.iter().chain(self.dying.as_ref().map(|d| &d.0)) {
@@ -5093,11 +5208,13 @@ impl Overlay {
             // to where it began is no straight line that swings round with the pointer)
             if matches!(self.drag, Drag::Lasso) {
                 self.dim_outside(pm.data_mut(), clip, R { l: -1, t: -1, r: -1, b: -1 });
-            } else if let (Some(s), Some(pts)) = (self.sel, self.outline()) {
+            } else if let (Some(s), Some(pts), false) = (self.sel, self.outline(), self.back_around()) {
                 self.dim_outside_shape(pm.data_mut(), clip, s, &pts);
             }
             // The words read: a thin line under each (this can be picked); the picked ones on a
             // coloured ground. Two different signs, so that one is not taken for the other.
+            // The backdrop, as what goes out will have it (ui/backdrop.rs).
+            self.back_paint(pm.data_mut(), clip);
             if let Some((words, (ox, oy))) = &self.words {
                 let picked = self.pick.map(|(a, b)| (a.min(b), a.max(b)));
                 let pad = sc.round().max(1.0);
@@ -5235,6 +5352,9 @@ impl Overlay {
                     corners.extend(self.lasso_anchor);
                     let pts = calm_line(&self.lasso, &corners, LASSO_EVEN * self.scale.max(1.0), false);
                     stroke_open(&mut pm, &pts, (1.5 * sc).max(1.0), edge);
+                } else if self.back_around() {
+                    // (a backdrop lies around the area: its edge is the picture's own rounded
+                    // one, and no line is drawn over it; the handles stand where they did)
                 } else if let Some(pts) = self.outline() {
                     // A freeform area: its outline, and a faint frame around it that its
                     // handles sit on.
@@ -5594,6 +5714,8 @@ pub mod colors;
 pub mod count;
 #[path = "laid.rs"]
 pub mod laid;
+#[path = "backdrop.rs"]
+pub mod backdrop;
 
 #[cfg(test)]
 #[path = "overlay_tests.rs"]

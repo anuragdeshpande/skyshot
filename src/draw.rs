@@ -1349,6 +1349,10 @@ pub enum Icon {
     Camera,
     /// A mouse with its wheel: a whole page scrolled by hand.
     Wheel,
+    /// A picture lying on a larger ground: Backdrop.
+    Backdrop,
+    /// A picture between four corners that stand off from it: the backdrop's margin.
+    Margin,
 }
 
 fn arc(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32, a0: f32, a1: f32) {
@@ -1888,6 +1892,24 @@ pub fn draw_icon_turned(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: 
             pb.line_to(10.0, 5.5);
             pb.move_to(10.0, 11.0);
             pb.line_to(12.2, 8.6);
+        }
+        Icon::Backdrop => {
+            if let Some(p) = rrect(2.5, 3.5, 15.0, 13.0, 3.2) {
+                pb.push_path(&p);
+            }
+            if let Some(p) = rrect(6.0, 7.0, 8.0, 6.0, 1.4) {
+                pb.push_path(&p);
+            }
+        }
+        Icon::Margin => {
+            if let Some(p) = rrect(7.0, 7.0, 6.0, 6.0, 1.2) {
+                pb.push_path(&p);
+            }
+            for (x, y, dx, dy) in [(3.0, 3.0, 1.0, 1.0), (17.0, 3.0, -1.0, 1.0), (3.0, 17.0, 1.0, -1.0), (17.0, 17.0, -1.0, -1.0)] {
+                pb.move_to(x + 3.0 * dx, y);
+                pb.line_to(x, y);
+                pb.line_to(x, y + 3.0 * dy);
+            }
         }
         Icon::Wheel => {
             // the body, round at both ends, and the wheel in its upper half

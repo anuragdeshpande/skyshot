@@ -980,6 +980,7 @@ impl Overlay {
             return false;
         }
         self.shot = shot;
+        *self.back_kept.borrow_mut() = None;
         // (what was read or blurred from the old picture's glass is of the old picture)
         self.drop_words();
         *self.bar_under.borrow_mut() = None;

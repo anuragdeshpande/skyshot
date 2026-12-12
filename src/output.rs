@@ -569,13 +569,15 @@ fn chosen(dir: &str) -> Option<PathBuf> {
 }
 
 /// Where screenshots go: the folder chosen in the panel, or Pictures\Skyshot.
+/// (A portable copy's: "Skyshot data\Screenshots" until a folder is chosen.)
 pub fn pictures_dir() -> PathBuf {
-    chosen(&crate::config::get().shots_dir).unwrap_or_else(|| default_dir(false))
+    chosen(&crate::config::get().shots_dir).or_else(|| crate::config::portable_out(false)).unwrap_or_else(|| default_dir(false))
 }
 
 /// Where recordings go: the folder chosen in the panel, or Videos\Skyshot.
+/// (A portable copy's: "Skyshot data\Recordings" until a folder is chosen.)
 pub fn videos_dir() -> PathBuf {
-    chosen(&crate::config::get().videos_dir).unwrap_or_else(|| default_dir(true))
+    chosen(&crate::config::get().videos_dir).or_else(|| crate::config::portable_out(true)).unwrap_or_else(|| default_dir(true))
 }
 
 #[cfg(test)]

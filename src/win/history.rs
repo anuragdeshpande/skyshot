@@ -6,10 +6,17 @@
 //! closes the window, gives the keyboard back to the window that had it and pastes there
 //! (Ctrl+V is sent to it). A right click only copies. Esc, or a click anywhere else, closes it.
 //!
+//! What is typed goes into the search field at its top (ui/history.rs: the list then shows
+//! what has the words, texts by their text and pictures by the words read on them); Backspace
+//! takes a letter back, Ctrl+Backspace a word, and Esc empties the field before it closes the
+//! window. The arrows and Enter are the list's, as before.
+//!
 //! Pinned (the pin at its top right; `config.history_pinned`), the window stays open above
 //! everything and never takes the keyboard, so a click pastes straight into whatever is being
 //! typed in; it is see-through while the pointer is elsewhere and solid under it; it is moved
 //! by its header and opens where it was left. Entries have pins of their own (history.rs).
+//! A click on its search field gives it the keyboard for the search; a paste gives the
+//! keyboard back to where the user was typing first.
 
 use crate::glass::{self, Layer};
 use crate::history::Entry;
@@ -62,6 +69,10 @@ struct Win {
     flash: Option<((bool, String), f32, Did)>,
     last: Instant,
     ticking: bool,
+    /// The history as it is searched (ui/history.rs `Found`).
+    found: crate::ui::history::Found,
+    /// The first half of a letter that Windows sends in two (WM_CHAR).
+    high: Option<u16>,
 }
 
 thread_local! {
@@ -125,9 +136,21 @@ impl Win {
     fn reload(&mut self) {
         self.seen = crate::history::changes();
         let chosen = self.view.entries.get(self.view.selected).map(|e| e.id());
-        self.view.entries = crate::ui::history::shown();
+        self.found = crate::ui::history::Found::load();
+        self.view.entries = self.found.shown();
         self.view.selected = chosen.and_then(|c| self.view.entries.iter().position(|e| e.id() == c)).unwrap_or(0);
         follow(&mut self.view);
+    }
+
+    /// The search field changed: the list shows what has its words now, from the top.
+    fn search(&mut self) {
+        self.view.entries = self.found.shown();
+        (self.view.selected, self.view.scroll) = (0, 0);
+        // (another row, or none, lies under the pointer now)
+        if self.view.hover.is_some() {
+            self.rehover();
+        }
+        self.render();
     }
 }
 
@@ -195,8 +218,11 @@ fn open_at(at: Option<(i32, i32)>) {
         let ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | if pinned { WS_EX_NOACTIVATE } else { 0 };
         let hwnd = CreateWindowExW(ex, class.as_ptr(), wide("Clipboard history").as_ptr(), WS_POPUP, x, y, ww, wh, null_mut(), null_mut(), hinst, null_mut());
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
-        let view = View { entries: crate::ui::history::shown(), scroll: 0, selected: 0, hover: None, this: "This PC", pinned, flash: None };
         crate::ui::history::opened();
+        // (the window that is not pinned has the keyboard, and so has its search field)
+        crate::ui::history::set_focus(!pinned);
+        let found = crate::ui::history::Found::load();
+        let view = View { entries: found.shown(), scroll: 0, selected: 0, hover: None, this: "This PC", pinned, flash: None };
         let mut w = Win {
             hwnd,
             layer,
@@ -215,6 +241,8 @@ fn open_at(at: Option<(i32, i32)>) {
             flash: None,
             last: Instant::now(),
             ticking: false,
+            found,
+            high: None,
         };
         w.render();
         WIN.with(|c| *c.borrow_mut() = Some(w));
@@ -260,6 +288,11 @@ enum Act {
     PinWindow,
     /// A picture, opened in the capture overlay to be marked up again.
     MarkUp(Entry),
+    /// A click on the search field of the pinned window: it takes the keyboard for the search.
+    Search,
+    /// Esc in the pinned window, its search field empty: the keyboard goes back to the window
+    /// that had it.
+    Back,
 }
 
 fn click(w: &mut Win, item: Item, right: bool) -> Act {
@@ -270,6 +303,13 @@ fn click(w: &mut Win, item: Item, right: bool) -> Act {
             w.reload();
             w.view.scroll = 0;
             w.render();
+            Act::None
+        }
+        // (the search field: the window that is not pinned has the keyboard already)
+        Item::Search if !right && w.view.pinned => Act::Search,
+        Item::Erase if !right => {
+            crate::ui::history::escape();
+            w.search();
             Act::None
         }
         Item::Close if !right => Act::Close,
@@ -437,6 +477,31 @@ fn perform(act: Act) {
                 }
             });
         }
+        Act::Search => {
+            // (what had the keyboard gets it back at a paste: see `put_and`)
+            let Some(hwnd) = WIN.with(|c| c.borrow().as_ref().map(|w| w.hwnd)) else { return };
+            unsafe {
+                let had = GetForegroundWindow();
+                if had != hwnd {
+                    WIN.with(|c| {
+                        if let Some(w) = c.borrow_mut().as_mut() {
+                            w.before = had;
+                        }
+                    });
+                    SetForegroundWindow(hwnd);
+                }
+            }
+        }
+        Act::Back => {
+            let before = WIN.with(|c| c.borrow().as_ref().map(|w| w.before));
+            if let Some(before) = before.filter(|b| !b.is_null()) {
+                unsafe {
+                    if IsWindow(before) != 0 {
+                        SetForegroundWindow(before);
+                    }
+                }
+            }
+        }
         Act::MarkUp(e) => {
             // The picture as it is kept, whole; then this window goes (pinned or not: the
             // overlay covers the screen) and the overlay opens on the picture.
@@ -467,6 +532,9 @@ fn put_and(e: Entry, paste: bool) {
     // it) or the one that had it before this window opened. Settled at the click, before the
     // clipboard work: a large picture takes a moment, and the user may have gone elsewhere.
     let (pinned, target) = WIN.with(|c| match c.borrow().as_ref() {
+        // (the pinned window has the keyboard itself while it is searched: the paste goes to
+        // the window that had it before, which gets it back below)
+        Some(w) if w.view.pinned && unsafe { GetForegroundWindow() } == w.hwnd => (true, w.before),
         Some(w) if w.view.pinned => (true, unsafe { GetForegroundWindow() }),
         Some(w) => (false, w.before),
         None => (false, std::ptr::null_mut()),
@@ -477,6 +545,11 @@ fn put_and(e: Entry, paste: bool) {
     }
     if !pinned {
         close(true);
+    } else if paste && !target.is_null() && unsafe { IsWindow(target) != 0 && GetForegroundWindow() != target } {
+        // (see above: the searched pinned window gives the keyboard back)
+        unsafe {
+            SetForegroundWindow(target);
+        }
     }
     // (said only once it is known: "Pasted" when the keys went to that window, else "Copied")
     let pasted = paste && paste_keys(target);
@@ -529,7 +602,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some(Act::None)
             }
             WM_SETCURSOR if (lp & 0xffff) as u32 == HTCLIENT => {
-                SetCursor(LoadCursorW(null_mut(), if w.view.hover.is_some() { IDC_HAND } else { IDC_ARROW }));
+                let cursor = match w.view.hover {
+                    Some(Item::Search) => IDC_IBEAM,
+                    Some(_) => IDC_HAND,
+                    None => IDC_ARROW,
+                };
+                SetCursor(LoadCursorW(null_mut(), cursor));
                 Some(Act::None)
             }
             // A click pastes; a right click only copies.
@@ -543,7 +621,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 Some(Act::None)
             }
-            // Up and Down choose, Enter pastes, Esc closes (the pinned window has no keys).
+            // What is typed goes into the search field: a letter to its end, Backspace takes
+            // one back (with Ctrl, which Windows sends as 0x7F, a word).
+            WM_CHAR if crate::ui::history::SEARCH => {
+                let unit = wp as u16;
+                let changed = match unit {
+                    0x08 => crate::ui::history::erase(false),
+                    0x7F => crate::ui::history::erase(true),
+                    0xD800..=0xDBFF => {
+                        w.high = Some(unit);
+                        false
+                    }
+                    _ => {
+                        let pair = [w.high.take().unwrap_or(0), unit];
+                        let c = if (0xDC00..=0xDFFF).contains(&unit) { char::decode_utf16(pair).next().and_then(Result::ok) } else { char::from_u32(unit as u32) };
+                        c.is_some_and(crate::ui::history::type_char)
+                    }
+                };
+                if changed {
+                    w.search();
+                }
+                Some(Act::None)
+            }
+            // Up and Down choose, Enter pastes, Esc empties the search field and then closes
+            // (the pinned window has keys only while its search field has the keyboard).
             WM_KEYDOWN => match wp as u16 {
                 VK_DOWN | VK_UP if !w.view.entries.is_empty() => {
                     let n = w.view.entries.len();
@@ -554,6 +655,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     Some(Act::None)
                 }
                 VK_RETURN => Some(click(w, Item::Row(w.view.selected), false)),
+                VK_ESCAPE if crate::ui::history::escape() => {
+                    w.search();
+                    Some(Act::None)
+                }
+                // (the pinned window stays open: Esc gives the keyboard back)
+                VK_ESCAPE if w.view.pinned => Some(Act::Back),
                 VK_ESCAPE => Some(Act::Close),
                 _ => Some(Act::None),
             },
@@ -601,6 +708,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             // (clicked somewhere else: the window goes, as a menu would; a pinned one stays)
             WM_ACTIVATE if (wp & 0xffff) as u32 == WA_INACTIVE && !w.view.pinned => Some(Act::Close),
+            // (the search field shows whether the window has the keyboard; Windows then does
+            // its own part)
+            WM_ACTIVATE => {
+                if crate::ui::history::set_focus((wp & 0xffff) as u32 != WA_INACTIVE) {
+                    w.render();
+                }
+                None
+            }
             WM_CLOSE => Some(Act::Close),
             _ => None,
         }
@@ -638,6 +753,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 /// Renders the window to a PNG without showing it (`skyshot --selftest-history file.png`; with
 /// `SKYSHOT_HISTORY_EMPTY` set, the empty list), with made-up entries. `SKYSHOT_HISTORY_PINNED`
 /// shows the window as pinned, with the sign of a paste on its second row.
+/// `SKYSHOT_HISTORY_SEARCH=words` shows it searched for those words, its field with the keyboard.
 #[allow(unused_unsafe)]
 pub fn selftest(path: &str) {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -663,10 +779,22 @@ pub fn selftest(path: &str) {
             }
         }
     }
+    // (searched: the made-up pictures have made-up words on them, and the rows are those that
+    // have the words typed)
+    let search = std::env::var("SKYSHOT_HISTORY_SEARCH").ok();
+    if let Some(q) = &search {
+        for (e, words) in entries.iter_mut().filter(|e| e.is_image()).zip(["Račun 2026-118 · Šišanje i brijanje · ukupno 24,00 EUR", "Thursday plan: meeting notes, budget, release"]) {
+            e.words = Some(words.into());
+        }
+        crate::ui::history::set_query(q);
+        crate::ui::history::set_focus(true);
+        entries = crate::ui::history::Found::of(entries).shown();
+    }
     let pinned = std::env::var_os("SKYSHOT_HISTORY_PINNED").is_some();
     // (the pills count these made-up rows, not what this computer's history holds)
     crate::ui::history::count_shown();
-    let view = View { entries, scroll: 0, selected: if markup.is_some() { 1 } else { 2 }, hover: match markup.as_deref() {
+    let view = View { entries, scroll: 0, selected: if search.is_some() { 0 } else if markup.is_some() { 1 } else { 2 }, hover: match markup.as_deref() {
+        _ if search.is_some() => None,
         Some("pen") => Some(Item::RowEdit(1)),
         Some(_) => Some(Item::Row(1)),
         None if pinned => None,
@@ -689,7 +817,36 @@ pub fn selftest(path: &str) {
                 v.scroll = k % 40;
                 draw(layer.bytes(), ww, wh, s, &v, bd.as_ref());
             }
-            let _ = std::fs::write(f, format!("{:.2} ms per frame at scale {s}", t0.elapsed().as_secs_f64() * 1000.0 / 40.0));
+            let scrolled = t0.elapsed().as_secs_f64() * 1000.0 / 40.0;
+            // (and a search typed letter by letter into a history of a thousand entries, every
+            // fourth a picture with words on it: each letter filters the list and draws it)
+            let all: Vec<Entry> = (0..1000u64)
+                .map(|i| match i % 4 {
+                    3 => Entry { image: format!("made-up-{i}"), size: (1920, 1080), words: Some(format!("Screen {i}: meeting notes for Thursday, budget čćžšđ and the release plan")), at: now - i * 60, ..Default::default() },
+                    _ => Entry { text: format!("Entry number {i}: the meeting was moved to Thursday at {}\nsecond line of {i}", i % 12), at: now - i * 60, ..Default::default() },
+                })
+                .collect();
+            let found = crate::ui::history::Found::of(all);
+            let was = crate::ui::history::query();
+            crate::ui::history::set_query("");
+            let (mut worst, mut sum, mut n) = (0.0f64, 0.0f64, 0);
+            for round in 0..5 {
+                for c in "thursday meeting 11".chars() {
+                    let t0 = anim::now();
+                    crate::ui::history::type_char(c);
+                    v.entries = found.shown();
+                    (v.scroll, v.selected) = (0, 0);
+                    draw(layer.bytes(), ww, wh, s, &v, bd.as_ref());
+                    let ms = anim::since(t0).as_secs_f64() * 1000.0;
+                    // (the first round makes what is made once: the entries as they are searched)
+                    if round > 0 {
+                        (worst, sum, n) = (worst.max(ms), sum + ms, n + 1);
+                    }
+                }
+                crate::ui::history::set_query("");
+            }
+            crate::ui::history::set_query(&was);
+            let _ = std::fs::write(f, format!("{:.2} ms per frame at scale {s}\nsearch of 1000 entries: {:.2} ms a letter on average, {:.2} ms at worst, at scale {s}", scrolled, sum / n as f64, worst));
         }
         crate::selftest_save(path, &shot.px, layer.bytes(), ww, wh);
     }

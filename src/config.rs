@@ -1,5 +1,10 @@
 //! Settings, kept in %APPDATA%\Skyshot\config.json (on a Mac:
 //! ~/Library/Application Support/Skyshot/config.json).
+//!
+//! Portable (Windows): with a folder named "Skyshot data" beside skyshot.exe, everything
+//! Skyshot keeps is kept there instead (`portable`, `dir`): the settings, the clipboard
+//! history and its pictures, the group's files, and the screenshots and recordings until
+//! folders are chosen for them. Nothing is then written to this PC by itself.
 
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -143,6 +148,13 @@ pub struct Config {
     /// The round menu was hidden by a click in its middle once, and the hint that a right-click
     /// brings it back was shown: it is shown that once and never again.
     pub ring_hint_seen: bool,
+    /// The backdrop used last (ui/backdrop.rs): its ground (`backdrop::NAMES`) and its margin
+    /// (0 small, 1 medium, 2 large). A click on Backdrop puts this one on.
+    pub backdrop: u8,
+    pub backdrop_pad: u8,
+    /// A window captured by a click on it while it is lit goes out with its rounded corners
+    /// and a soft shadow, on nothing (Settings > Capture; off by default).
+    pub window_shadow: bool,
 }
 
 /// Counters of what was done, shown in Settings > About.
@@ -320,6 +332,9 @@ impl Default for Config {
             desktop_menu: false,
             recent_colors: Vec::new(),
             ring_hint_seen: false,
+            backdrop: 0,
+            backdrop_pad: 1,
+            window_shadow: false,
         }
     }
 }
@@ -406,11 +421,62 @@ pub fn dir() -> PathBuf {
     return std::env::temp_dir().join(format!("skyshot-unit-tests-{}", std::process::id()));
     #[cfg(not(test))]
     {
-        if let Some(d) = std::env::var_os("SKYSHOT_CONFIG_DIR") {
-            return PathBuf::from(d);
-        }
-        base_dir()
+        dir_of(std::env::var_os("SKYSHOT_CONFIG_DIR").map(PathBuf::from), portable(), base_dir)
     }
+}
+
+/// Which folder it is: a test instance's own; else the portable copy's "Skyshot data"; else
+/// the user's (`base`, asked for only then).
+pub fn dir_of(test: Option<PathBuf>, portable: Option<PathBuf>, base: impl FnOnce() -> PathBuf) -> PathBuf {
+    test.or(portable).unwrap_or_else(base)
+}
+
+/// The folder that makes a copy of Skyshot portable when it sits beside the program.
+pub const PORTABLE_FOLDER: &str = "Skyshot data";
+
+/// That folder beside the program `exe`, if it is there (a folder, not a file of that name).
+pub fn portable_beside(exe: &std::path::Path) -> Option<PathBuf> {
+    let d = exe.parent()?.join(PORTABLE_FOLDER);
+    d.is_dir().then_some(d)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For the tests: the folder a portable copy would have (each test thread its own).
+    pub static PORTABLE_MADE_UP: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// This copy is portable: its folder "Skyshot data", beside skyshot.exe. Then everything is
+/// kept there, starting with Windows and the right-click entry are never switched on by
+/// themselves, and nothing offers to install or remove. Only on Windows, and never for an
+/// installed copy or the Store's (their folders are not theirs to write).
+pub fn portable() -> Option<PathBuf> {
+    #[cfg(test)]
+    return PORTABLE_MADE_UP.with(|p| p.borrow().clone());
+    #[cfg(all(windows, not(test)))]
+    {
+        static P: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+        P.get_or_init(|| {
+            // (`SKYSHOT_PORTABLE=folder` in test mode: a render of how a portable copy looks)
+            if let Some(d) = crate::test_env("SKYSHOT_PORTABLE") {
+                return Some(PathBuf::from(d));
+            }
+            if crate::installed() {
+                return None;
+            }
+            std::env::current_exe().ok().and_then(|e| portable_beside(&e))
+        })
+        .clone()
+    }
+    #[cfg(all(not(windows), not(test)))]
+    None
+}
+
+/// Where a portable copy's screenshots (or recordings) go until a folder is chosen for them:
+/// a folder of their own in "Skyshot data", made when first asked for.
+pub fn portable_out(videos: bool) -> Option<PathBuf> {
+    let d = portable()?.join(if videos { "Recordings" } else { "Screenshots" });
+    std::fs::create_dir_all(&d).ok().map(|_| d)
 }
 
 #[cfg(all(windows, not(test)))]
@@ -654,6 +720,97 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn a_folder_named_skyshot_data_beside_the_program_makes_it_portable() {
+        let d = folder("portable");
+        let exe = d.join("skyshot.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        // (no such folder: an ordinary copy, with the user's own settings folder)
+        assert_eq!(portable_beside(&exe), None);
+        let user = d.join("AppData").join("Skyshot");
+        assert_eq!(dir_of(None, portable_beside(&exe), || user.clone()), user);
+        // (a file of that name is not the folder)
+        std::fs::write(d.join(PORTABLE_FOLDER), b"").unwrap();
+        assert_eq!(portable_beside(&exe), None);
+        std::fs::remove_file(d.join(PORTABLE_FOLDER)).unwrap();
+        // (the folder: everything is kept in it, and the user's folder is not even asked for)
+        std::fs::create_dir(d.join(PORTABLE_FOLDER)).unwrap();
+        let data = d.join("Skyshot data");
+        assert_eq!(portable_beside(&exe), Some(data.clone()));
+        assert_eq!(dir_of(None, portable_beside(&exe), || panic!("the user's folder was asked for")), data);
+        // (a test instance keeps its own folder even so)
+        let test = d.join("test");
+        assert_eq!(dir_of(Some(test.clone()), Some(data.clone()), || panic!()), test);
+        // (the folder of another program beside it does not count)
+        assert_eq!(portable_beside(&d.join("elsewhere").join("skyshot.exe")), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Everything Skyshot keeps is in `dir()`, so that a portable copy keeps it in its folder:
+    /// no other part of the program asks Windows for the user's own folders, but the ones
+    /// named here, which are not for what a portable copy keeps.
+    #[test]
+    fn nothing_is_kept_outside_the_settings_folder() {
+        // (file, the name of the folder asked for, why it may)
+        let may = [
+            ("config.rs", "APPDATA", "the settings folder of a copy that is not portable"),
+            ("win/setup.rs", "ProgramFiles", "where the installer puts the program"),
+            ("win/setup.rs", "LOCALAPPDATA", "where versions before 1.0 installed themselves"),
+            ("win/setup.rs", "ProgramData", "the Start menu entry of an installed copy"),
+            ("win/setup.rs", "APPDATA", "an older Start menu entry, and the settings an uninstall removes"),
+            ("win/files.rs", "USERPROFILE", "Pictures and Videos, where a copy that is not portable saves"),
+        ];
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        let mut dirs = vec![src.clone()];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    // (the Mac half has no portable copy)
+                    if p.file_name().map(|n| n != "mac").unwrap_or(true) {
+                        dirs.push(p);
+                    }
+                } else if p.extension().map(|x| x == "rs").unwrap_or(false) {
+                    files.push(p);
+                }
+            }
+        }
+        assert!(files.len() > 40);
+        for f in files {
+            let name = f.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+            let text = std::fs::read_to_string(&f).unwrap();
+            for folder in ["APPDATA", "LOCALAPPDATA", "USERPROFILE", "ProgramData", "ProgramFiles", "HOMEPATH", "PUBLIC"] {
+                // (as a name in quotes: what is asked of the environment; and not this list)
+                let asked = text.lines().filter(|l| l.contains(&format!("\"{folder}\"")) && !l.contains("\"the ") && !l.trim_start().starts_with("(\"") && !l.contains("for folder in")).count();
+                assert!(asked == 0 || may.iter().any(|(file, fo, _)| *file == name && *fo == folder), "{name} asks for %{folder}%: what it keeps there would not travel with a portable copy");
+            }
+        }
+        // (and the settings folder is where the files of each part are: the settings here,
+        // the rest by `dir()` in history.rs, sync/mod.rs and win/secret.rs)
+        assert_eq!(path(), dir().join("config.json"));
+        for (file, needs) in [("history.rs", "crate::config::dir().join(\"history"), ("sync/mod.rs", "crate::config::dir().join(\"sync.json\")"), ("win/secret.rs", "crate::config::dir().join(\"group.key\")")] {
+            assert!(std::fs::read_to_string(src.join(file)).unwrap().contains(needs), "{file}");
+        }
+    }
+
+    #[test]
+    fn a_portable_copy_keeps_its_screenshots_and_recordings_in_its_folder() {
+        assert_eq!((portable(), portable_out(false)), (None, None));
+        let d = folder("portable-out");
+        let data = d.join(PORTABLE_FOLDER);
+        std::fs::create_dir(&data).unwrap();
+        PORTABLE_MADE_UP.with(|p| *p.borrow_mut() = Some(data.clone()));
+        assert_eq!(portable_out(false), Some(data.join("Screenshots")));
+        assert_eq!(portable_out(true), Some(data.join("Recordings")));
+        assert!(data.join("Screenshots").is_dir() && data.join("Recordings").is_dir());
+        // (where screenshots go: there, until a folder is chosen)
+        assert_eq!(crate::output::pictures_dir(), data.join("Screenshots"));
+        assert_eq!(crate::output::videos_dir(), data.join("Recordings"));
+        PORTABLE_MADE_UP.with(|p| *p.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -35,7 +35,43 @@ pub fn read(img: Image) -> Read {
     }
     // On a thread of its own: the recognition is waited for, and the thread of the windows
     // must not wait on Windows' own machinery.
-    std::thread::spawn(move || recognise(&img).unwrap_or(Read::Unavailable)).join().unwrap_or(Read::Unavailable)
+    std::thread::spawn(move || recognise(&img, ENLARGED).unwrap_or(Read::Unavailable)).join().unwrap_or(Read::Unavailable)
+}
+
+/// The most pixels a picture is enlarged to before it is read, when the user asked for its
+/// text ("Copy text").
+const ENLARGED: usize = 40_000_000;
+/// The same for a picture of the clipboard history read in the background: less, so that what
+/// is given to the reader is never more than 64 MB (a screenshot of up to 2560 x 1440 is still
+/// enlarged; a larger one is read as it is).
+#[cfg_attr(test, allow(dead_code))]
+const ENLARGED_QUIETLY: usize = 16_000_000;
+
+/// (any thread; waits for the result) The words on a picture of the clipboard history (its
+/// PNG), in reading order with a space between them, for the search of the history's window:
+/// empty when it holds none, None when it could not be read. The same recognition as `read`,
+/// on a thread that Windows lets run only while nothing else wants the processor or the disk.
+/// What was read is told to nobody but the caller: not to a log, not to a file.
+#[cfg_attr(test, allow(dead_code))]
+pub fn read_quietly(png: &[u8]) -> Option<String> {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            // SAFETY: the calling thread's own handle, and a priority Windows knows.
+            unsafe {
+                SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+            }
+            let img = crate::output::decode_png(png).filter(|i| i.w > 0 && i.h > 0)?;
+            match recognise(&img, ENLARGED_QUIETLY).ok()? {
+                Read::Words(words) => Some(words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ")),
+                Read::Nothing => Some(String::new()),
+                Read::Unavailable => None,
+            }
+        })
+        .join()
+        .ok()
+        .flatten()
+    })
 }
 
 /// The reader to use (see the top of this file).
@@ -63,7 +99,8 @@ fn engine() -> windows::core::Result<OcrEngine> {
     OcrEngine::TryCreateFromUserProfileLanguages()
 }
 
-fn recognise(img: &Image) -> windows::core::Result<Read> {
+/// Reads the picture; enlarged first while that makes no more than `most` pixels of it.
+fn recognise(img: &Image, most: usize) -> windows::core::Result<Read> {
     let engine = engine()?;
     if crate::test_env("SKYSHOT_OCR_LANGS").is_some() {
         let have: Vec<String> = OcrEngine::AvailableRecognizerLanguages()?.into_iter().filter_map(|l| l.LanguageTag().ok()).map(|t| t.to_string()).collect();
@@ -80,7 +117,7 @@ fn recognise(img: &Image) -> windows::core::Result<Read> {
     // pixels of what is read there are to one of the picture.
     let (pw, ph) = (padded.w as usize, padded.h as usize);
     let times = crate::test_env("SKYSHOT_OCR_TIMES").and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).clamp(1, 4);
-    let (given, k) = if times > 1 && pw.max(ph) * times <= max && pw * ph * times * times <= 40_000_000 {
+    let (given, k) = if times > 1 && pw.max(ph) * times <= max && pw * ph * times * times <= most {
         (enlarge(&padded, times), times as f32)
     } else if pw.max(ph) > max {
         let small = crate::output::shrink(&padded, max as u32, max as u32);

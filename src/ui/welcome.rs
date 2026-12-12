@@ -531,7 +531,14 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 if let Some([x, y, w, h]) = rect_of(Item::P(PItem::Toggle(5))) {
                     let hot = hot_of(Item::P(PItem::Toggle(5)));
                     hover_tile(&mut pm, u(x + 4.0), u(y + 4.0), (w - 8.0) * s, (h - 8.0) * s, 7.0 * s, hot, false, false, s);
-                    labels.push((TOGGLES[5].into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft(), 255));
+                    if crate::config::portable().is_some() {
+                        // (a portable copy: off until it is switched on, and it says that this
+                        // is kept on this PC, not in its folder)
+                        labels.push((TOGGLES[5].into(), x + 12.0, y + 5.0, Font::Body, soft(), 255));
+                        labels.push((crate::ui::settings::THIS_PC.into(), x + 12.0, y + 24.0, Font::Small, muted(), 255));
+                    } else {
+                        labels.push((TOGGLES[5].into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft(), 255));
+                    }
                     switch(&mut pm, x, y, w, h, v.knobs[0]);
                 }
                 for i in 0..THEMES.len() {

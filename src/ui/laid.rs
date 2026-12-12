@@ -93,7 +93,7 @@ impl Overlay {
 
     /// The picture being marked up, whole, when it was shown smaller and the selection is
     /// still all of it: (the picture, how much larger it is than shown, across and down).
-    fn laid_whole(&self) -> Option<(&Laid, f32, f32)> {
+    pub(super) fn laid_whole(&self) -> Option<(&Laid, f32, f32)> {
         let p = self.laid.as_ref()?;
         let whole = self.sel == Some(p.rect) && self.shape.is_none();
         let smaller = p.rect.w() as u32 != p.full.w || p.rect.h() as u32 != p.full.h;

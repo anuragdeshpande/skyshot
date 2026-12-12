@@ -98,6 +98,12 @@ pub struct Entry {
     /// computers the later choice counts.
     #[serde(default)]
     pub pin_at: u64,
+    /// The words on a picture, as the system's text recognition read them on this computer
+    /// (see `read_pictures`): the history's window searches the pictures by them. None until
+    /// the picture was read; empty when it holds no words. Kept with the entry, so a picture
+    /// is read once; never told to another computer, which reads its own copy itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<String>,
 }
 
 impl Entry {
@@ -573,6 +579,8 @@ pub fn merge_pinned_image(png: &[u8], at: u64, pin_at: u64, from: &str, unpack: 
     order(&mut l);
     commit(&l);
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // (read here, in the background: its words are not sent along)
+    wake_reader();
     true
 }
 
@@ -681,6 +689,8 @@ pub fn merge_image(png: &[u8], at: u64, from: &str, unpack: impl FnOnce() -> Opt
     order(&mut l);
     commit(&l);
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // (read here, in the background: its words are not sent along)
+    wake_reader();
     true
 }
 
@@ -864,6 +874,7 @@ extern "C" {
 }
 
 extern "C" fn write_at_exit() {
+    stop_reading();
     flush();
 }
 
@@ -916,6 +927,8 @@ pub fn add_image(img: &crate::output::Image, png: &[u8], from: Option<&str>) {
     order(&mut l);
     commit(&l);
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // (its words are read in the background, for the search of the history's window)
+    wake_reader();
 }
 
 fn now() -> u64 {
@@ -1070,6 +1083,143 @@ pub fn settings_changed() {
 /// another computer copied in between would be taken for the earlier run's).
 pub fn start() {
     drop(list());
+    // (and the pictures are read from now on, where this system's window searches them: those
+    // an earlier version left unread first, a few seconds after the start, then each new one)
+    #[cfg(all(windows, not(test)))]
+    if crate::ui::history::SEARCH {
+        read_pictures(Box::new(crate::ocr::read_quietly), READ_FIRST, READ_PAUSE);
+    }
+}
+
+// ---- the words on the pictures ----
+
+/// No more of a picture's words are kept than this many bytes (a screen full of small print is
+/// a few thousand): the list is written whole at every change.
+pub const MAX_WORDS: usize = 16 * 1024;
+/// A picture of more pixels is not read (a very long scrolling capture; a 5K screen is 15
+/// million): unpacked it takes four bytes a pixel, a few times over while it is read. It is
+/// found by no word, as a picture without any.
+pub const MAX_READ_PIXELS: u64 = 20_000_000;
+/// How long after the start the first picture is read, and how long the reader rests between
+/// two pictures: the pass over a history that was never read is not to be felt.
+#[cfg(all(windows, not(test)))]
+const READ_FIRST: std::time::Duration = std::time::Duration::from_secs(4);
+#[cfg(all(windows, not(test)))]
+const READ_PAUSE: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// What reads the words on a picture (its PNG): the system's text recognition, on this
+/// computer. None when it could not be read (no recognition for the user's languages, or it
+/// failed): the picture is then left for the next run of Skyshot.
+pub type Reader = Box<dyn Fn(&[u8]) -> Option<String> + Send>;
+
+/// The pass that reads the pictures, while it runs: what wakes it, and what tells it to stop.
+static READING: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::Arc<std::sync::atomic::AtomicBool>)>> = Mutex::new(None);
+/// The pictures that could not be read in this run: not asked again until the next.
+static TRIED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+fn tried() -> std::sync::MutexGuard<'static, Option<std::collections::HashSet<String>>> {
+    let mut g = TRIED.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(Default::default);
+    g
+}
+
+/// Starts the pass that reads the words on the pictures, on one thread of its own: the newest
+/// picture without words first, one at a time, each once, with a rest of `pause` between two
+/// (the first after `first`); then it sleeps until a picture enters the history
+/// (`wake_reader`). It ends with `stop_reading`. None when it runs already.
+pub fn read_pictures(reader: Reader, first: std::time::Duration, pause: std::time::Duration) -> Option<std::thread::JoinHandle<()>> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut running = READING.lock().unwrap_or_else(|e| e.into_inner());
+    if running.is_some() {
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    *running = Some((tx, stop.clone()));
+    // (a rest that ends at once when the pass is told to stop)
+    fn rest(d: std::time::Duration, stop: &std::sync::atomic::AtomicBool) {
+        let t0 = crate::ui::anim::now();
+        while !stop.load(SeqCst) && crate::ui::anim::since(t0) < d {
+            std::thread::sleep(std::time::Duration::from_millis(20).min(d));
+        }
+    }
+    Some(std::thread::spawn(move || {
+        rest(first, &stop);
+        while !stop.load(SeqCst) {
+            let Some(e) = next_unread() else {
+                // (nothing to read: asleep until a picture comes, or the pass is stopped)
+                if rx.recv().is_err() {
+                    break;
+                }
+                continue;
+            };
+            let large = e.size.0 as u64 * e.size.1 as u64 > MAX_READ_PIXELS;
+            let words = if large { Some(String::new()) } else { image_png(&e).and_then(|png| reader(&png)) };
+            match words {
+                Some(w) => set_words(&e.image, &w),
+                None => {
+                    if let Some(t) = tried().as_mut() {
+                        t.insert(e.image.clone());
+                    }
+                }
+            }
+            rest(pause, &stop);
+        }
+    }))
+}
+
+/// Ends the pass that reads the pictures (Skyshot is closing): the picture being read is the
+/// last one, and what was not read is read in the next run.
+pub fn stop_reading() {
+    if let Some((tx, stop)) = READING.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = tx.send(());
+    }
+}
+
+/// A picture entered the history: the pass, if it runs, reads it.
+fn wake_reader() {
+    if let Some((tx, _)) = READING.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let _ = tx.send(());
+    }
+}
+
+/// The newest picture whose words were not read yet.
+fn next_unread() -> Option<Entry> {
+    let l = list();
+    let t = tried();
+    l.iter().find(|e| e.is_image() && e.words.is_none() && !t.as_ref().is_some_and(|t| t.contains(&e.image))).cloned()
+}
+
+/// How many pictures the pass still has to read (0 when none runs): the history's window says
+/// so while it is searched.
+pub fn unread() -> usize {
+    if READING.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        return 0;
+    }
+    let l = list();
+    let t = tried();
+    l.iter().filter(|e| e.is_image() && e.words.is_none() && !t.as_ref().is_some_and(|t| t.contains(&e.image))).count()
+}
+
+/// The words read on a picture are kept with its entry (and written with the list, when the
+/// entry is): runs of spaces and line ends made one space, and no more than `MAX_WORDS`.
+fn set_words(name: &str, words: &str) {
+    let mut out = String::with_capacity(words.len().min(MAX_WORDS));
+    for w in words.split_whitespace() {
+        if out.len() + w.len() + 1 > MAX_WORDS {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(w);
+    }
+    let mut l = list();
+    let Some(e) = l.iter_mut().find(|e| e.image == name) else { return };
+    e.words = Some(out);
+    later();
+    CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// How long ago, in a few letters: "now", "5 min", "3 h", "2 d".
@@ -1354,6 +1504,188 @@ mod tests {
         assert_eq!(held, 1, "pictures that left the list are still held");
         keep(true);
         limit(MAX_ITEMS);
+        let _ = clear();
+        cleared().store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// A reader for the tests: it counts how many times each picture (by its name) was given
+    /// to it, and says `words` of a picture, or that it could not read it (None).
+    fn reader(asked: std::sync::Arc<Mutex<std::collections::HashMap<String, usize>>>, words: impl Fn(&str) -> Option<String> + Send + 'static) -> Reader {
+        Box::new(move |png| {
+            let name = id_of(png);
+            *asked.lock().unwrap().entry(name.clone()).or_default() += 1;
+            words(&name)
+        })
+    }
+
+    /// Waits until the pass has nothing left to read (two seconds at most).
+    fn read_out() {
+        let t0 = crate::ui::anim::now();
+        while unread() > 0 && crate::ui::anim::since(t0) < std::time::Duration::from_secs(2) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(unread(), 0, "the pass did not read every picture");
+    }
+
+    fn words_of(name: &str) -> Option<String> {
+        entries().into_iter().find(|e| e.image == name).and_then(|e| e.words)
+    }
+
+    #[test]
+    fn every_picture_is_read_once_and_its_words_are_still_there_after_a_restart() {
+        let _one = one();
+        start();
+        keep(true);
+        limit(MAX_ITEMS);
+        let _ = clear();
+        cleared().store(0, std::sync::atomic::Ordering::SeqCst);
+        let names: Vec<String> = (40..44u8)
+            .map(|seed| {
+                let (img, png) = picture(seed);
+                add_image(&img, &png, None);
+                id_of(&png)
+            })
+            .collect();
+        add("history test: a text beside the pictures", None);
+        assert!(names.iter().all(|n| words_of(n).is_none()));
+        let asked = std::sync::Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let none = std::time::Duration::ZERO;
+        let pass = read_pictures(reader(asked.clone(), |name| Some(format!("  words   of\n{name}  "))), none, none).expect("the pass");
+        // (one pass at a time: never two pictures read together)
+        assert!(read_pictures(reader(asked.clone(), |_| None), none, none).is_none());
+        read_out();
+        for n in &names {
+            assert_eq!(asked.lock().unwrap().get(n), Some(&1), "a picture was not read once");
+            // (kept with single spaces)
+            assert_eq!(words_of(n), Some(format!("words of {n}")));
+        }
+        // (a picture that comes while the pass sleeps is read too: copied here, and from
+        // another computer, which sends no words)
+        let (img, png) = picture(44);
+        add_image(&img, &png, None);
+        let (img2, png2) = picture(45);
+        assert!(merge_image(&png2, now(), "Other", || Some(img2)));
+        read_out();
+        for n in [id_of(&png), id_of(&png2)] {
+            assert_eq!(asked.lock().unwrap().get(&n), Some(&1));
+            assert_eq!(words_of(&n), Some(format!("words of {n}")));
+        }
+        // (copied again, it goes to the top with its words: not read again)
+        add_image(&img, &png, None);
+        read_out();
+        assert_eq!(asked.lock().unwrap().get(&id_of(&png)), Some(&1));
+        stop_reading();
+        pass.join().unwrap();
+        // (written with the list: what a restart reads has the words, and a pass after it
+        // finds nothing to read)
+        let disk = on_disk();
+        for n in &names {
+            assert_eq!(disk.iter().find(|e| &e.image == n).and_then(|e| e.words.clone()), Some(format!("words of {n}")));
+        }
+        assert!(disk.iter().filter(|e| !e.is_image()).all(|e| e.words.is_none()));
+        assert!(!std::fs::read_to_string(file()).unwrap().contains("\"words\":null"), "a text is written with words it never has");
+        let again = std::sync::Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let pass = read_pictures(reader(again.clone(), |_| Some("read twice".into())), none, none).expect("the pass");
+        read_out();
+        stop_reading();
+        pass.join().unwrap();
+        assert!(names.iter().all(|n| !again.lock().unwrap().contains_key(n)), "a picture with words was read again");
+        let _ = clear();
+        cleared().store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn a_picture_that_cannot_be_read_does_not_stop_the_pass() {
+        let _one = one();
+        start();
+        keep(true);
+        limit(MAX_ITEMS);
+        let _ = clear();
+        cleared().store(0, std::sync::atomic::Ordering::SeqCst);
+        let names: Vec<String> = (50..55u8)
+            .map(|seed| {
+                let (img, png) = picture(seed);
+                add_image(&img, &png, None);
+                id_of(&png)
+            })
+            .collect();
+        // (the newest is read first, and is the one that fails; another has lost its file)
+        let bad = names[4].clone();
+        let lost = names[2].clone();
+        std::fs::remove_file(folder().join(format!("{lost}.png"))).unwrap();
+        let asked = std::sync::Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let fails = bad.clone();
+        let none = std::time::Duration::ZERO;
+        let pass = read_pictures(reader(asked.clone(), move |name| (name != fails).then(|| "read".to_string())), none, none).expect("the pass");
+        read_out();
+        for n in &names {
+            let want = if *n == bad || *n == lost { None } else { Some("read".to_string()) };
+            assert_eq!(words_of(n), want);
+        }
+        // (asked once, not again and again; and not at all without its file)
+        assert_eq!(asked.lock().unwrap().get(&bad), Some(&1));
+        assert_eq!(asked.lock().unwrap().get(&lost), None);
+        // (a picture too large to read is not given to the reader: it has no words)
+        {
+            let mut l = list();
+            let e = l.iter_mut().find(|e| e.image == names[0]).unwrap();
+            (e.words, e.size) = (None, (8000, 4000));
+        }
+        wake_reader();
+        read_out();
+        assert_eq!(words_of(&names[0]), Some(String::new()));
+        assert_eq!(asked.lock().unwrap().get(&names[0]), Some(&1));
+        stop_reading();
+        pass.join().unwrap();
+        let _ = clear();
+        cleared().store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn the_pass_stops_when_skyshot_closes() {
+        let _one = one();
+        start();
+        keep(true);
+        limit(MAX_ITEMS);
+        let _ = clear();
+        cleared().store(0, std::sync::atomic::Ordering::SeqCst);
+        for seed in 60..66u8 {
+            let (img, png) = picture(seed);
+            add_image(&img, &png, None);
+        }
+        // (the reader says when it has a picture, and reads on only when it is let)
+        let (has, got) = std::sync::mpsc::channel::<()>();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = count.clone();
+        let pass = read_pictures(
+            Box::new(move |_| {
+                n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = has.send(());
+                let _ = wait.lock().unwrap().recv();
+                Some("read".into())
+            }),
+            std::time::Duration::ZERO,
+            // (a long rest between two pictures: the stop does not wait for it to end)
+            std::time::Duration::from_secs(30),
+        )
+        .expect("the pass");
+        got.recv().unwrap();
+        let t0 = crate::ui::anim::now();
+        stop_reading();
+        go.send(()).unwrap();
+        pass.join().unwrap();
+        assert!(crate::ui::anim::since(t0) < std::time::Duration::from_secs(5), "the pass rested on after it was stopped");
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1, "pictures were read after the stop");
+        assert_eq!(entries().iter().filter(|e| e.is_image() && e.words.is_none()).count(), 5);
+        // (nothing runs: nothing is said to be read still)
+        assert_eq!(unread(), 0);
+        // (a pass that sleeps, with nothing to read, ends at the stop as well)
+        let pass = read_pictures(Box::new(|_| Some(String::new())), std::time::Duration::ZERO, std::time::Duration::ZERO).expect("the pass");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        stop_reading();
+        pass.join().unwrap();
         let _ = clear();
         cleared().store(0, std::sync::atomic::Ordering::SeqCst);
     }

@@ -254,6 +254,7 @@ fn perform(act: Act) {
                 }
                 Item::P(p) => flyout::click(p),
                 Item::Guides => config::update(|c| c.guides = !c.guides),
+                Item::WinShadow => crate::ui::settings::toggle_win_shadow(),
                 // (Windows only: never offered on a Mac)
                 Item::DesktopMenu => {}
                 Item::ResetKeys => {

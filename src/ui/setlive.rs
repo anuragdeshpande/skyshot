@@ -1007,8 +1007,11 @@ mod tests {
                     let p = spot(Btn::Record);
                     pointer(Some((p.0 - 2, p.1)));
                     pointer(Some(p));
+                    // (until the seconds are open, with room for a machine busy with other
+                    // tests: the rest before they open is a quarter of a second)
+                    let open = || STATE.with(|st| st.borrow().scene.as_ref().unwrap().ov.chips_of() == Some(Btn::Record));
                     let t0 = Instant::now();
-                    while t0.elapsed().as_secs_f32() < 0.6 {
+                    while !open() && t0.elapsed().as_secs_f32() < 5.0 {
                         std::thread::sleep(std::time::Duration::from_millis(15));
                         drawn(S);
                     }

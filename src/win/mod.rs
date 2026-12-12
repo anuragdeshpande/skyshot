@@ -383,6 +383,43 @@ pub fn desktop_menu(on: bool) {
     }
 }
 
+/// Whether the right-click entries are in this PC's registry now.
+pub fn desktop_menu_here() -> bool {
+    unsafe {
+        let mut key: HKEY = null_mut();
+        let there = RegOpenKeyExW(HKEY_CURRENT_USER, wide(MENU_KEYS[0]).as_ptr(), 0, KEY_READ, &mut key) == 0;
+        if there {
+            RegCloseKey(key);
+        }
+        there
+    }
+}
+
+/// Whether the right-click entries are on, of a copy that is portable or not, with the
+/// setting as it is kept and the entries on this PC or not. An ordinary copy goes by its
+/// setting (and writes the entries again at each start, so that they follow the program). A
+/// portable copy's settings travel with it, so it goes by this PC alone: carried to another
+/// PC it writes nothing there until the switch is clicked there.
+pub fn desktop_menu_wanted(portable: bool, setting: bool, here: bool) -> bool {
+    if portable { here } else { setting }
+}
+
+/// The same for this copy, as its switch shows it.
+pub fn desktop_menu_on() -> bool {
+    let portable = config::portable().is_some();
+    desktop_menu_wanted(portable, config::get().desktop_menu, portable && desktop_menu_here())
+}
+
+/// The switch of the right-click entries is clicked. (A portable copy keeps no word of it in
+/// its settings: see `desktop_menu_wanted`.)
+pub fn toggle_desktop_menu() {
+    let on = !desktop_menu_on();
+    if config::portable().is_none() {
+        config::update(|c| c.desktop_menu = on);
+    }
+    desktop_menu(on);
+}
+
 pub fn remove_run_entry() {
     unsafe {
         RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(RUN_KEY).as_ptr(), wide("Skyshot").as_ptr());
@@ -773,6 +810,11 @@ pub fn run() {
             setup::run_update();
             return;
         }
+        // (the same for a portable copy: it is replaced where it is, and nothing is installed)
+        if args.len() == 3 && args[1] == "--update-portable" && setup::is_setup_name() {
+            setup::run_update_portable(std::path::Path::new(&args[2]));
+            return;
+        }
         if args.len() == 3 && args[1] == "--selftest-setup" {
             setupwin::selftest(&args[2]);
             return;
@@ -1094,7 +1136,8 @@ End skyshot.exe in Task Manager, then start Skyshot again.").as_ptr(), wide("Sky
             // Earlier versions asked for autostart with a Run entry that Windows ignored: turn
             // (the right-click entries, of the desktop and of folders, follow this program,
             // wherever it now is; a PC that had only the desktop's gets the others here)
-            if config::get().desktop_menu {
+            // (a portable copy: only on a PC that already has them, see `desktop_menu_wanted`)
+            if desktop_menu_on() {
                 desktop_menu(true);
             }
             TASKBAR_CREATED.with(|t| t.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr())));
@@ -1136,6 +1179,17 @@ End skyshot.exe in Task Manager, then start Skyshot again.").as_ptr(), wide("Sky
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_portable_copy_never_writes_its_right_click_entries_by_itself() {
+        // (an ordinary copy goes by its setting, whatever this PC has)
+        assert!(desktop_menu_wanted(false, true, false) && desktop_menu_wanted(false, true, true));
+        assert!(!desktop_menu_wanted(false, false, true) && !desktop_menu_wanted(false, false, false));
+        // (a portable one by this PC alone: carried here with the setting on, it writes
+        // nothing; its entries are written again only where they already are)
+        assert!(!desktop_menu_wanted(true, true, false) && !desktop_menu_wanted(true, false, false));
+        assert!(desktop_menu_wanted(true, false, true) && desktop_menu_wanted(true, true, true));
+    }
 
     #[test]
     fn the_desktop_menus_capture_waits_out_the_fade_counted_from_its_start() {

@@ -9,7 +9,7 @@ use crate::draw::*;
 use crate::glass;
 use crate::history::{age, Entry};
 use crate::text::{self, Font};
-use tiny_skia::{FillRule, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Transform};
+use tiny_skia::{FillRule, LineCap, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Stroke, Transform};
 
 thread_local! {
     /// Thumbnails already read from disk, by picture.
@@ -56,6 +56,8 @@ pub fn opened() {
 /// The window was closed.
 pub fn closed() {
     MOTION.with(|m| *m.borrow_mut() = None);
+    // (the next window starts with an empty search field)
+    FIELD.with(|f| *f.borrow_mut() = Field::default());
 }
 
 /// True while something in the list is moving: its window draws it again for every frame.
@@ -78,15 +80,20 @@ fn thumb(e: &Entry) -> Option<Pixmap> {
 
 // Design units (multiplied by the display scaling).
 pub const W: f32 = 420.0;
-pub const H: f32 = 522.0;
+pub const H: f32 = 522.0 + FIELD_ROOM;
 /// Room around the window for its shadow.
 pub const M: f32 = 24.0;
 const P: f32 = 20.0;
-const CARD_Y: f32 = 128.0;
+const CARD_Y: f32 = 128.0 + FIELD_ROOM;
 /// The part at the top by which the window is moved (the × excepted).
 pub const HEAD: f32 = 84.0;
+/// The search field, under the header, as wide as the card; and how much higher the window is
+/// for it (where this system's window has none, nothing moves).
+const FIELD_Y: f32 = 86.0;
+const FIELD_H: f32 = 32.0;
+const FIELD_ROOM: f32 = if SEARCH { 40.0 } else { 0.0 };
 /// The row of pills that choose what the list shows: Text, Pictures.
-const PILLS_Y: f32 = 88.0;
+const PILLS_Y: f32 = 88.0 + FIELD_ROOM;
 const PILL_H: f32 = 28.0;
 pub const ROW_H: f32 = 40.0;
 /// How many entries show at once; the wheel and the arrow keys move through the rest.
@@ -103,8 +110,323 @@ pub const PINS: bool = true;
 /// no "Mark up" and a right click on a picture copies it, as on a text.
 pub const MARK_UP: bool = cfg!(windows);
 
+/// Whether this system's window has the search field, and reads the words on the pictures for
+/// it (src/history.rs `read_pictures`; the window's keys: src/win/history.rs). Where it does
+/// not yet, the window is as it was.
+pub const SEARCH: bool = cfg!(windows);
+
+/// What is typed in the search field cannot be longer than this many letters.
+pub const MAX_QUERY: usize = 80;
+
+/// The search field of the window on this thread: what is typed in it, whether it has the
+/// keyboard, and what the last search found (`Found::shown`): how many texts and pictures
+/// match, and how many pictures were not read yet.
+#[derive(Clone, Default)]
+struct Field {
+    query: String,
+    focus: bool,
+    counts: Option<(usize, usize)>,
+    unread: usize,
+}
+
+thread_local! {
+    static FIELD: std::cell::RefCell<Field> = std::cell::RefCell::new(Field::default());
+}
+
+/// What is typed in the search field.
+pub fn query() -> String {
+    FIELD.with(|f| f.borrow().query.clone())
+}
+
+/// Puts words in the search field (a render of made-up entries; the tests).
+#[allow(dead_code)]
+pub fn set_query(q: &str) {
+    FIELD.with(|f| f.borrow_mut().query = q.chars().filter(|c| !c.is_control()).take(MAX_QUERY).collect());
+}
+
+/// Whether the list is searched now: the field holds a word.
+pub fn searching() -> bool {
+    FIELD.with(|f| !f.borrow().query.trim().is_empty())
+}
+
+/// A letter was typed: it goes to the end of the field. False when it does not (the field is
+/// full, a space before any word, not a letter at all).
+pub fn type_char(c: char) -> bool {
+    FIELD.with(|f| {
+        let q = &mut f.borrow_mut().query;
+        if c.is_control() || q.chars().count() >= MAX_QUERY || (c.is_whitespace() && q.is_empty()) {
+            return false;
+        }
+        q.push(if c.is_whitespace() { ' ' } else { c });
+        true
+    })
+}
+
+/// Backspace: the last letter goes, or (`word`: with Ctrl) the last word. False when the
+/// field was empty.
+pub fn erase(word: bool) -> bool {
+    FIELD.with(|f| {
+        let q = &mut f.borrow_mut().query;
+        if q.pop().is_none() {
+            return false;
+        }
+        if word {
+            let kept = q.trim_end().rfind(' ').map(|i| i + 1).unwrap_or(0);
+            q.truncate(kept);
+        }
+        true
+    })
+}
+
+/// Esc: the field is emptied first (true: the window stays); with an empty field the window
+/// closes, as it always did (false).
+pub fn escape() -> bool {
+    FIELD.with(|f| {
+        let q = &mut f.borrow_mut().query;
+        let had = !q.is_empty();
+        q.clear();
+        had
+    })
+}
+
+/// The field has the keyboard (the window has it), or not: its ring and its caret show it.
+/// True when that changed.
+pub fn set_focus(on: bool) -> bool {
+    FIELD.with(|f| std::mem::replace(&mut f.borrow_mut().focus, on) != on)
+}
+
+/// A text as it is searched: small letters without their marks (č, ć, š, ž and đ are c, c, s,
+/// z and d), so that a search finds a word however it was typed.
+pub fn fold(t: &str) -> String {
+    let mut out = String::with_capacity(t.len());
+    for c in t.chars() {
+        fold_into(c, &mut out);
+    }
+    out
+}
+
+fn fold_into(c: char, out: &mut String) {
+    if c.is_ascii() {
+        out.push(c.to_ascii_lowercase());
+        return;
+    }
+    for l in c.to_lowercase() {
+        match l {
+            // (a mark that stands on the letter before it)
+            '\u{300}'..='\u{36f}' => {}
+            'ß' => out.push_str("ss"),
+            'æ' => out.push_str("ae"),
+            'œ' => out.push_str("oe"),
+            _ => out.push(plain(l)),
+        }
+    }
+}
+
+/// A small letter without its mark (the Latin letters of the European languages).
+fn plain(c: char) -> char {
+    match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
+        'ď' | 'đ' | 'ð' => 'd',
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
+        'ĥ' | 'ħ' => 'h',
+        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => 'i',
+        'ĵ' => 'j',
+        'ķ' => 'k',
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => 'l',
+        'ñ' | 'ń' | 'ņ' | 'ň' => 'n',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => 'o',
+        'ŕ' | 'ŗ' | 'ř' => 'r',
+        'ś' | 'ŝ' | 'ş' | 'š' | 'ș' => 's',
+        'ţ' | 'ť' | 'ŧ' | 'ț' => 't',
+        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
+        'ŵ' => 'w',
+        'ý' | 'ÿ' | 'ŷ' => 'y',
+        'ź' | 'ż' | 'ž' => 'z',
+        _ => c,
+    }
+}
+
+/// As `fold`, and for every byte of what it gives, where the letter it came from begins in `t`.
+fn fold_map(t: &str) -> (String, Vec<usize>) {
+    let mut out = String::with_capacity(t.len());
+    let mut map = Vec::with_capacity(t.len());
+    for (i, c) in t.char_indices() {
+        fold_into(c, &mut out);
+        map.resize(out.len(), i);
+    }
+    (out, map)
+}
+
+/// The words searched for: what was typed, as it is searched (`fold`), word by word.
+pub fn terms(query: &str) -> Vec<String> {
+    fold(query).split_whitespace().map(str::to_string).collect()
+}
+
+/// Whether a text (as it is searched: `fold`) has every one of the words, anywhere in it.
+pub fn matches(folded: &str, terms: &[String]) -> bool {
+    terms.iter().all(|t| folded.contains(t.as_str()))
+}
+
+/// The history as the window holds it while it is open: every entry, and each as it is
+/// searched (a text by its text, a picture by the words read on it), made at the first search
+/// and kept, so that a letter typed only looks through what is there.
+pub struct Found {
+    all: Vec<Entry>,
+    hay: std::cell::OnceCell<Vec<String>>,
+}
+
+impl Found {
+    /// The history as it is now.
+    pub fn load() -> Found {
+        Found::of(crate::history::entries())
+    }
+
+    pub fn of(all: Vec<Entry>) -> Found {
+        Found { all, hay: std::cell::OnceCell::new() }
+    }
+
+    /// The entries the list shows: those of the kinds whose pill is on that have every word
+    /// of the search field, newest first; all of those kinds while the field is empty. The
+    /// field remembers how many texts and pictures matched, for the pills.
+    pub fn shown(&self) -> Vec<Entry> {
+        let c = crate::config::get();
+        let (out, counts) = self.pick(&terms(&query()), c.history_text, c.history_pictures);
+        let unread = if counts.is_some() { crate::history::unread() } else { 0 };
+        FIELD.with(|f| {
+            let mut f = f.borrow_mut();
+            (f.counts, f.unread) = (counts, unread);
+        });
+        out
+    }
+
+    /// See `shown`: the entries, and with words to search for, how many texts and pictures
+    /// have them (whatever the pills show).
+    fn pick(&self, terms: &[String], text: bool, pictures: bool) -> (Vec<Entry>, Option<(usize, usize)>) {
+        let kind = |e: &Entry| if e.is_image() { pictures } else { text };
+        if terms.is_empty() {
+            return (self.all.iter().filter(|e| kind(e)).cloned().collect(), None);
+        }
+        let hay = self.hay.get_or_init(|| self.all.iter().map(|e| fold(if e.is_image() { e.words.as_deref().unwrap_or("") } else { &e.text })).collect());
+        let (mut out, mut counts) = (Vec::new(), (0, 0));
+        for (e, h) in self.all.iter().zip(hay) {
+            if !matches(h, terms) {
+                continue;
+            }
+            if e.is_image() {
+                counts.1 += 1;
+            } else {
+                counts.0 += 1;
+            }
+            if kind(e) {
+                out.push(e.clone());
+            }
+        }
+        (out, Some(counts))
+    }
+}
+
+/// How much of an entry is looked through for the line its row shows while the list is
+/// searched (the search itself looks through all of it): the row is drawn at every frame.
+const LOOK: usize = 16 * 1024;
+
+/// The line of an entry that has one of the words searched for, as its row shows it in `room`
+/// units, and the parts of it to mark (from byte, to byte): the line is shown from a little
+/// before the word when the word would not be in view otherwise. None when no line has one
+/// (within `LOOK`).
+fn found_line(t: &str, terms: &[String], room: f32, font: Font, s: f32) -> Option<(String, Vec<(usize, usize)>)> {
+    let mut end = t.len().min(LOOK);
+    while !t.is_char_boundary(end) {
+        end -= 1;
+    }
+    let wide = |t: &str| text::measure(t, font, s).0 as f32 / s;
+    for raw in t[..end].lines() {
+        let line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        let (folded, map) = fold_map(&line);
+        let Some((at, len)) = terms.iter().filter_map(|t| folded.find(t.as_str()).map(|p| (p, t.len()))).min() else { continue };
+        let (a, b) = (map[at], map_end(&line, &map, at + len));
+        // (in view as the line stands: the word ends within what fits)
+        let shown = if b <= 400 && wide(&line[..b]) + wide("…") <= room {
+            line
+        } else {
+            // (from the start of a word, up to some twenty letters before the one found)
+            let mut from = a;
+            for (n, (i, _)) in line[..a].char_indices().rev().enumerate() {
+                if n >= 20 {
+                    break;
+                }
+                from = i;
+            }
+            if from > 0 {
+                from = line[from..a].find(' ').map(|i| from + i + 1).unwrap_or(a);
+            }
+            // (a narrow row, as a picture's is: from the word itself)
+            if from < a && wide(&format!("…{}…", &line[from..b])) > room {
+                from = a;
+            }
+            if from > 0 { format!("…{}", &line[from..]) } else { line }
+        };
+        let shown = crate::ui::panel::fit_end(&shown, room, font, s);
+        let marks = marks_in(&shown, terms);
+        return Some((shown, marks));
+    }
+    None
+}
+
+/// Where the letter ends in `t` that gave the byte before `end` of what `fold_map` made of it.
+fn map_end(t: &str, map: &[usize], end: usize) -> usize {
+    let i = map[end - 1];
+    i + t[i..].chars().next().map_or(0, char::len_utf8)
+}
+
+/// Every place in `shown` where one of the words searched for stands, as (from byte, to byte),
+/// in order, those that touch made one.
+fn marks_in(shown: &str, terms: &[String]) -> Vec<(usize, usize)> {
+    let (folded, map) = fold_map(shown);
+    let mut all: Vec<(usize, usize)> = terms.iter().flat_map(|t| folded.match_indices(t.as_str()).map(|(p, m)| (map[p], map_end(shown, &map, p + m.len()))).collect::<Vec<_>>()).collect();
+    all.sort();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (a, b) in all {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// The end of the text that fits in `max` design units, with an ellipsis in front: the search
+/// field shows the last of what is typed in it.
+fn fit_start(t: &str, max: f32, font: Font, s: f32) -> String {
+    let wide = |t: &str| text::measure(t, font, s).0 as f32 / s;
+    if wide(t) <= max {
+        return t.to_string();
+    }
+    let starts: Vec<usize> = t.char_indices().map(|(i, _)| i).collect();
+    starts.iter().map(|&i| format!("…{}", &t[i..])).find(|c| wide(c) <= max).unwrap_or_default()
+}
+
+/// A magnifying glass, in lines as the other icons: the search field's sign.
+fn draw_glass(pm: &mut PixmapMut, cx: f32, cy: f32, size: f32, rgb: u32) {
+    let mut pb = PathBuilder::new();
+    let (r, c) = (size * 0.3, size * 0.08);
+    pb.push_circle(cx - c, cy - c, r);
+    let d = r * std::f32::consts::FRAC_1_SQRT_2;
+    pb.move_to(cx - c + d, cy - c + d);
+    pb.line_to(cx + size * 0.42, cy + size * 0.42);
+    if let Some(p) = pb.finish() {
+        let stroke = Stroke { width: (size * 0.1).max(1.0), line_cap: LineCap::Round, ..Default::default() };
+        pm.stroke_path(&p, &paint(rgb, 255), &stroke, Transform::identity(), None);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Item {
+    /// The search field: what is typed while the window has the keyboard goes into it.
+    Search,
+    /// The × at the right of the search field, while something is typed in it: empties it.
+    Erase,
     /// "Mark up", beside the pin of a picture (by its place in the whole list): opens the
     /// picture in the capture overlay, to draw on it again.
     RowEdit(usize),
@@ -135,7 +457,9 @@ pub fn showing(picture: bool) -> bool {
     if picture { c.history_pictures } else { c.history_text }
 }
 
-/// The entries the list shows: those of the kinds whose pill is on, newest first.
+/// The entries the list shows: those of the kinds whose pill is on, newest first. (A window
+/// with the search field asks `Found::shown`.)
+#[cfg_attr(windows, allow(dead_code))]
 pub fn shown() -> Vec<Entry> {
     crate::history::entries().into_iter().filter(|e| showing(e.is_image())).collect()
 }
@@ -257,7 +581,15 @@ pub fn items(v: &View) -> Vec<(Item, [f32; 4])> {
     for (picture, _, r) in pills() {
         out.push((Item::Show(picture), r));
     }
-    if v.entries.iter().any(|e| !e.pinned) {
+    if SEARCH {
+        // (the × first: it lies in the field and must win the hit test)
+        if !query().is_empty() {
+            out.push((Item::Erase, [W - P - 30.0, FIELD_Y + 3.0, 26.0, 26.0]));
+        }
+        out.push((Item::Search, [P, FIELD_Y, W - 2.0 * P, FIELD_H]));
+    }
+    // (not while the list is searched: "Clear all" clears the history, not what was found)
+    if v.entries.iter().any(|e| !e.pinned) && !searching() {
         out.push((Item::Clear, [W - P - 124.0, H - FOOT_H + 12.0, 124.0, 32.0]));
     }
     for (k, i) in (v.scroll..v.entries.len().min(v.scroll + ROWS)).enumerate() {
@@ -338,6 +670,8 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         CHROME.with(|c| *c.borrow_mut() = Some((key, buf.to_vec())));
     }
     let mut labels: Vec<(String, f32, f32, Font, u32)> = Vec::new();
+    let field = FIELD.with(|f| f.borrow().clone());
+    let words = terms(&field.query);
     let th = |f: Font| text::measure("Ag", f, s).1 as f32 / s;
     let tw = |t: &str, f: Font| text::measure(t, f, s).0 as f32 / s;
     {
@@ -364,6 +698,37 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             draw_icon(&mut pm, Icon::Pin, u(x + 14.0), u(y + 14.0), 15.0 * s, if hot { lit_ink(false) } else if v.pinned { tool_ink() } else { muted() });
         }
 
+        // The search field: a magnifying glass, what is typed (its end, when it is long), the
+        // caret and Settings' ring while the window has the keyboard, and a × that empties it.
+        if SEARCH {
+            let (x, y, w, h) = (P, FIELD_Y, W - 2.0 * P, FIELD_H);
+            let hot = v.hover == Some(Item::Search) || v.hover == Some(Item::Erase);
+            fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, layer(), la(if hot || field.focus { 18 } else { 11 }));
+            stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 1.0, layer(), la(if hot { 36 } else { 24 }));
+            if field.focus {
+                stroke_rrect(&mut pm, u(x - 2.0), u(y - 2.0), (w + 4.0) * s, (h + 4.0) * s, 10.0 * s, (2.0 * s).max(1.0), ACCENT, 230);
+            }
+            let typed = !field.query.is_empty();
+            draw_glass(&mut pm, u(x + 17.0), u(y + h / 2.0), 15.0 * s, if typed || field.focus { soft() } else { muted() });
+            let (tx, ty) = (x + 34.0, y + (h - th(Font::Body)) / 2.0);
+            let mut caret = tx;
+            if typed {
+                let shown = fit_start(&field.query, w - 34.0 - 40.0, Font::Body, s);
+                caret = tx + tw(&shown, Font::Body) + 1.0;
+                labels.push((shown, tx, ty, Font::Body, ink()));
+                let over = v.hover == Some(Item::Erase);
+                if over {
+                    hover_tile(&mut pm, u(x + w - 30.0), u(y + 3.0), 26.0 * s, 26.0 * s, 7.0 * s, 1.0, false, true, s);
+                }
+                draw_icon(&mut pm, Icon::Close, u(x + w - 17.0), u(y + h / 2.0), 11.0 * s, if over { lit_ink(false) } else { muted() });
+            } else {
+                labels.push(("Search text and pictures".into(), tx, ty, Font::Body, faint()));
+            }
+            if field.focus {
+                fill_rect(&mut pm, u(caret).round(), u(y + 8.0), (1.5 * s).round().max(1.0), (h - 16.0) * s, ink(), 235);
+            }
+        }
+
         // The pills: one that is on has a blue edge and a blue tint.
         // (each pill says how many of its kind the history holds: "Text 22", "Pictures 28")
         let (texts, pictures) = crate::history::counts();
@@ -373,6 +738,10 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         if COUNT_SHOWN.load(std::sync::atomic::Ordering::Relaxed) || crate::test_env("SKYSHOT_HISTORY_COUNTED").is_some() {
             let p = v.entries.iter().filter(|e| e.is_image()).count();
             counts = [v.entries.len() - p, p];
+        }
+        // (while the list is searched: how many of each kind have the words)
+        if let Some((t, p)) = field.counts.filter(|_| !words.is_empty()) {
+            counts = [t, p];
         }
         for (picture, label, [x, y, w, h]) in pills() {
             let on = showing(picture);
@@ -393,7 +762,19 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             labels.push((label.into(), x0 + iw + 6.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if on { ink() } else { muted() }));
             labels.push((count, x0 + iw + 6.0 + lw_ + 6.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if on { ACCENT } else { faint() }));
         }
-        if v.entries.is_empty() {
+        if v.entries.is_empty() && !words.is_empty() {
+            // (searched, and nothing has the words)
+            let mid = W / 2.0;
+            draw_glass(&mut pm, u(mid), u(CARD_Y + CARD_H / 2.0 - 22.0), 22.0 * s, faint());
+            let t = "No matches";
+            labels.push((t.into(), mid - tw(t, Font::Body) / 2.0, CARD_Y + CARD_H / 2.0, Font::Body, soft()));
+            let t = match field.unread {
+                0 => "Try fewer or other words".to_string(),
+                1 => "The words on 1 picture are still being read".to_string(),
+                n => format!("The words on {n} pictures are still being read"),
+            };
+            labels.push((t.clone(), mid - tw(&t, Font::Small) / 2.0, CARD_Y + CARD_H / 2.0 + 20.0, Font::Small, muted()));
+        } else if v.entries.is_empty() {
             let mid = W / 2.0;
             draw_icon(&mut pm, Icon::Copy, u(mid), u(CARD_Y + CARD_H / 2.0 - 22.0), 22.0 * s, faint());
             let t = match (showing(false), showing(true)) {
@@ -484,6 +865,8 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             // left: the text, up to them.
             let (meta, meta_rgb) = match flash {
                 Some((a, did)) if a > 0.25 => (did.word().to_string(), ACCENT),
+                // (a picture in a searched list: the room is for the words found on it)
+                _ if !words.is_empty() && e.is_image() => (String::new(), muted()),
                 _ => (came(if e.from.is_empty() { v.this } else { e.from.as_str() }, &age(e.at), meta_room(e), s), muted()),
             };
             let meta = crate::ui::panel::fit_end(&meta, meta_room(e), Font::Small, s);
@@ -509,17 +892,31 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 stroke_rrect(&mut pm, u(bx), u(by), bw * s, bh * s, 4.0 * s, 1.0, layer(), la(30));
                 left += bw + 10.0;
             }
-            let room = x + w - 10.0 - mw - 14.0 - left;
+            let room = x + w - 10.0 - mw - if mw > 0.0 { 14.0 } else { 0.0 } - left;
             // (a picture's size is said in full where there is room beside "Mark up", else
             // as the two numbers alone: they are never cut short)
-            let what = if e.is_image() {
-                let long = format!("Screenshot {} × {}", e.size.0, e.size.1);
-                if tw(&long, Font::Body) <= room { long } else { format!("{} × {}", e.size.0, e.size.1) }
+            // While the list is searched, the row shows the line that has the words, marked: of
+            // a text; and of a picture, in place of its size, the words read on it.
+            let found = if words.is_empty() {
+                None
             } else {
-                first_line(&e.text)
+                found_line(if e.is_image() { e.words.as_deref().unwrap_or("") } else { &e.text }, &words, room, Font::Body, s)
             };
-            let line = crate::ui::panel::fit_end(&what, room, Font::Body, s);
-            labels.push((line, left, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
+            let (line, marks) = found.unwrap_or_else(|| {
+                let what = if e.is_image() {
+                    let long = format!("Screenshot {} × {}", e.size.0, e.size.1);
+                    if tw(&long, Font::Body) <= room { long } else { format!("{} × {}", e.size.0, e.size.1) }
+                } else {
+                    first_line(&e.text)
+                };
+                (crate::ui::panel::fit_end(&what, room, Font::Body, s), Vec::new())
+            });
+            let ty = y + (h - th(Font::Body)) / 2.0;
+            for (a, b) in marks {
+                let (x0, x1) = (tw(&line[..a], Font::Body), tw(&line[..b], Font::Body));
+                fill_rrect(&mut pm, u(left + x0) - 0.5 * s, u(ty), (x1 - x0 + 1.0) * s, th(Font::Body) * s, 3.0 * s, ACCENT, 104);
+            }
+            labels.push((line, left, ty, Font::Body, soft()));
         }
         // A thin bar at the right when there is more than fits.
         if v.entries.len() > ROWS {
@@ -532,7 +929,18 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         // The footer: how much is kept, and "Clear all".
         let y_foot = H - FOOT_H;
         let pins = v.entries.iter().filter(|e| e.pinned).count();
-        let t = if pins > 0 {
+        let t = if !words.is_empty() {
+            // (searched: how many were found, and whether pictures are still being read)
+            let found = match v.entries.len() {
+                1 => "1 match".to_string(),
+                n => format!("{n} matches"),
+            };
+            match field.unread {
+                0 => found,
+                1 => format!("{found} · reading 1 picture"),
+                n => format!("{found} · reading {n} pictures"),
+            }
+        } else if pins > 0 {
             format!("{} of {} kept on this computer · {} pinned", v.entries.len() - pins, crate::history::max_items(), pins)
         } else {
             format!("{} of {} kept on this computer", v.entries.len(), crate::history::max_items())
@@ -783,6 +1191,261 @@ mod tests {
         assert_eq!(Did::Pasted.word(), "Pasted");
         assert_eq!(Did::Pinned.word(), "Pinned");
         assert_eq!(Did::Unpinned.word(), "Unpinned");
+    }
+
+    #[test]
+    fn a_search_finds_a_word_whatever_its_case_and_its_marks() {
+        assert_eq!(fold("Čćšžđ ČĆŠŽĐ"), "ccszd ccszd");
+        assert_eq!(fold("Straße ÉCOLE İstanbul Ærø"), "strasse ecole istanbul aero");
+        // (a mark that stands on its own after the letter)
+        assert_eq!(fold("e\u{301}te\u{301}"), "ete");
+        let hay = fold("Račun za šišanje, Đorđe Žižić\nUKUPNO 24,00 EUR");
+        for q in ["racun", "RAČUN", "Racun", "sisanje", "ŠIŠANJE", "dorde", "Đorđe", "zizic", "isan", "ukupno", "24,00"] {
+            assert!(matches(&hay, &terms(q)), "{q} was not found");
+        }
+        // (the other way round: marks typed, none in the text)
+        assert!(matches(&fold("racun za sisanje"), &terms("Račun ŠIŠANJE")));
+        // (several words: every one of them, in any order, anywhere)
+        assert!(matches(&hay, &terms("zizic  racun")));
+        assert!(matches(&hay, &terms("eur šiš đor")));
+        assert!(!matches(&hay, &terms("racun marko")));
+        assert!(!matches(&hay, &terms("racunx")));
+        // (nothing typed, or only spaces: no words, and everything has them)
+        assert!(terms("   ").is_empty());
+        assert!(matches(&hay, &terms("")));
+    }
+
+    /// Two texts and two pictures; the first of each has "plan" in it.
+    fn searched() -> Found {
+        Found::of(vec![
+            Entry { text: "The PLAN for Thursday".into(), at: 40, ..Default::default() },
+            Entry { image: "made-up-1".into(), size: (800, 600), words: Some("Budget plán 2026 Šišanje".into()), at: 30, ..Default::default() },
+            Entry { text: "cargo build --release".into(), at: 20, ..Default::default() },
+            // (not read yet: found by no word)
+            Entry { image: "made-up-3".into(), size: (640, 400), at: 10, ..Default::default() },
+        ])
+    }
+
+    #[test]
+    fn the_search_and_the_pills_work_together() {
+        let f = searched();
+        let ats = |l: &[Entry]| l.iter().map(|e| e.at).collect::<Vec<_>>();
+        // (an empty field: the list as it was, by the pills alone, and nothing counted)
+        let (all, counts) = f.pick(&[], true, true);
+        assert_eq!((ats(&all), counts), (vec![40, 30, 20, 10], None));
+        assert_eq!(ats(&f.pick(&[], true, false).0), vec![40, 20]);
+        assert_eq!(ats(&f.pick(&[], false, true).0), vec![30, 10]);
+        // (a word: texts by their text, pictures by the words on them; the pills still choose
+        // the kinds, and are told how many of each kind have the word)
+        let plan = terms("plan");
+        assert_eq!((ats(&f.pick(&plan, true, true).0), f.pick(&plan, true, true).1), (vec![40, 30], Some((1, 1))));
+        assert_eq!((ats(&f.pick(&plan, true, false).0), f.pick(&plan, true, false).1), (vec![40], Some((1, 1))));
+        assert_eq!((ats(&f.pick(&plan, false, true).0), f.pick(&plan, false, true).1), (vec![30], Some((1, 1))));
+        // (a word only a picture has; two words; a word nothing has)
+        assert_eq!(ats(&f.pick(&terms("sisanje"), true, true).0), vec![30]);
+        assert_eq!(ats(&f.pick(&terms("plan thursday"), true, true).0), vec![40]);
+        assert_eq!(f.pick(&terms("nowhere"), true, true).1, Some((0, 0)));
+        assert!(f.pick(&terms("nowhere"), true, true).0.is_empty());
+    }
+
+    #[test]
+    fn esc_empties_the_field_first_and_closes_the_window_second() {
+        set_query("plan");
+        assert!(searching());
+        // (the first Esc: the field is emptied and the window stays)
+        assert!(escape());
+        assert_eq!(query(), "");
+        assert!(!searching());
+        // (the second: nothing to empty, the window closes as it always did)
+        assert!(!escape());
+        // (a window that closes leaves nothing in the field for the next)
+        set_query("plan");
+        set_focus(true);
+        closed();
+        assert_eq!(query(), "");
+        assert!(!FIELD.with(|f| f.borrow().focus));
+    }
+
+    #[test]
+    fn typing_goes_to_the_end_of_the_field_and_backspace_takes_it_back() {
+        closed();
+        // (a space before any word, and what is not a letter, are not typed)
+        assert!(!type_char(' '));
+        assert!(!type_char('\r') && !type_char('\u{1b}') && !type_char('\t'));
+        for c in "Šiš plan".chars() {
+            assert!(type_char(c));
+        }
+        assert_eq!(query(), "Šiš plan");
+        assert!(erase(false));
+        assert_eq!(query(), "Šiš pla");
+        // (with Ctrl: the word)
+        assert!(erase(true));
+        assert_eq!(query(), "Šiš ");
+        assert!(erase(true));
+        assert_eq!(query(), "");
+        assert!(!erase(false) && !erase(true));
+        // (no more than fits a search)
+        for _ in 0..MAX_QUERY + 10 {
+            type_char('a');
+        }
+        assert_eq!(query().chars().count(), MAX_QUERY);
+        closed();
+    }
+
+    #[test]
+    fn the_row_shows_the_line_that_has_the_word_and_marks_it() {
+        for s in [1.0f32, 2.0] {
+            // (in the first line: the line as it is, the word marked with its own letters)
+            let (line, marks) = found_line("Račun za Šišanje i brijanje", &terms("sis"), 240.0, Font::Body, s).unwrap();
+            assert_eq!(line, "Račun za Šišanje i brijanje");
+            assert_eq!(marks.iter().map(|&(a, b)| &line[a..b]).collect::<Vec<_>>(), ["Šiš"]);
+            // (two words, one of them twice: each place, in order)
+            let (line, marks) = found_line("plan A, Plán B, budget", &terms("budget plan"), 300.0, Font::Body, s).unwrap();
+            assert_eq!(marks.iter().map(|&(a, b)| &line[a..b]).collect::<Vec<_>>(), ["plan", "Plán", "budget"]);
+            // (in a later line: that line shows)
+            let (line, marks) = found_line("Dear Ana,\nthanks for the   note.\nThe plan is attached.", &terms("NOTE"), 240.0, Font::Body, s).unwrap();
+            assert_eq!(line, "thanks for the note.");
+            assert_eq!(&line[marks[0].0..marks[0].1], "note");
+            // (far along a long line, as the words of a picture are: shown from a little
+            // before the word, which is in view and marked)
+            let long = format!("{} invoice total 240 EUR and more words after it", "word ".repeat(300));
+            let (line, marks) = found_line(&long, &terms("invoice"), 200.0, Font::Body, s).unwrap();
+            assert!(line.starts_with('…') && text::measure(&line, Font::Body, s).0 as f32 / s <= 200.0 + 1.0, "{line}");
+            assert_eq!(marks.iter().map(|&(a, b)| &line[a..b]).collect::<Vec<_>>(), ["invoice"], "{line}");
+            // (ß is searched as ss: a half of it found marks the whole letter)
+            let (line, marks) = found_line("Straße", &terms("stras"), 200.0, Font::Body, s).unwrap();
+            assert_eq!(&line[marks[0].0..marks[0].1], "Straß");
+            assert!(found_line("nothing here", &terms("plan"), 200.0, Font::Body, s).is_none());
+        }
+    }
+
+    #[test]
+    fn the_field_shows_the_end_of_a_long_search() {
+        for s in [1.0f32, 2.0] {
+            assert_eq!(fit_start("plan", 300.0, Font::Body, s), "plan");
+            let long = "the quick brown fox jumps over the lazy dog and runs on and on to Thursday";
+            let cut = fit_start(long, 200.0, Font::Body, s);
+            assert!(cut.starts_with('…') && cut.ends_with("Thursday"), "{cut}");
+            assert!(text::measure(&cut, Font::Body, s).0 as f32 / s <= 200.0);
+        }
+    }
+
+    #[test]
+    fn the_field_and_its_cross_are_there_to_click_and_clear_all_is_not_while_searching() {
+        closed();
+        let v = view(3);
+        assert_eq!(rect_of(&v, Item::Search).is_some(), SEARCH);
+        assert!(rect_of(&v, Item::Erase).is_none());
+        assert!(rect_of(&v, Item::Clear).is_some());
+        // (the window is as high as before but for the field, and nothing lies on anything)
+        assert_eq!(H, if SEARCH { 562.0 } else { 522.0 });
+        if !SEARCH {
+            return;
+        }
+        let (f, p) = (rect_of(&v, Item::Search).unwrap(), pills()[0].2);
+        assert!(f[1] >= HEAD && f[1] + f[3] < p[1] && p[1] + p[3] < CARD_Y);
+        assert_eq!(at(&v, f[0] + 40.0, f[1] + f[3] / 2.0), Some(Item::Search));
+        set_query("entry");
+        let x = rect_of(&v, Item::Erase).expect("the cross");
+        assert_eq!(at(&v, x[0] + x[2] / 2.0, x[1] + x[3] / 2.0), Some(Item::Erase));
+        assert_eq!(at(&v, f[0] + 40.0, f[1] + f[3] / 2.0), Some(Item::Search));
+        assert!(rect_of(&v, Item::Clear).is_none(), "Clear all shows while the list is searched");
+        closed();
+    }
+
+    #[test]
+    fn a_searched_list_marks_its_words_and_says_when_nothing_has_them() {
+        if !SEARCH {
+            return;
+        }
+        closed();
+        let mut v = view(3);
+        v.pinned = true;
+        let row = rect_of(&v, Item::Row(1)).unwrap();
+        let (field, card) = ([P - 4.0, FIELD_Y - 4.0, W - 2.0 * P + 8.0, FIELD_H + 8.0], [P, CARD_Y, W - 2.0 * P, CARD_H]);
+        // (other tests change the theme for a moment while this one draws: looked at again then)
+        let look = |v: &mut View, s: f32| -> Result<(), &'static str> {
+            closed();
+            let (plain_row, plain_field) = (drawn(v, s, row), drawn(v, s, field));
+            set_focus(true);
+            let ringed = drawn(v, s, field);
+            set_query("entry");
+            let (marked, typed) = (drawn(v, s, row), drawn(v, s, field));
+            // (nothing has the words: the list is empty, and says why)
+            let all = std::mem::take(&mut v.entries);
+            let none = drawn(v, s, card);
+            closed();
+            let empty = drawn(v, s, card);
+            v.entries = all;
+            if plain_field == ringed {
+                return Err("the field with the keyboard has no ring");
+            }
+            if ringed == typed {
+                return Err("what is typed does not show in the field");
+            }
+            if plain_row == marked {
+                return Err("the word found is not marked in its row");
+            }
+            if none == empty {
+                return Err("a search that finds nothing looks like an empty history");
+            }
+            Ok(())
+        };
+        for s in [1.0, 2.0] {
+            let mut last = Ok(());
+            for _ in 0..6 {
+                let before = theme();
+                last = look(&mut v, s);
+                if last.is_ok() && theme() == before {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            last.unwrap();
+        }
+        closed();
+    }
+
+    /// A letter typed into the search of a history of a thousand entries filters the list and
+    /// draws the window within a frame of a 120 Hz screen, at 200 % (a 4K screen).
+    #[test]
+    fn a_letter_typed_into_a_thousand_entries_is_drawn_within_a_frame() {
+        closed();
+        let all: Vec<Entry> = (0..1000u64)
+            .map(|i| match i % 4 {
+                3 => Entry { image: format!("made-up-{i}"), size: (1920, 1080), words: Some(format!("Screen {i}: meeting notes for Thursday, budget čćžšđ and the release plan")), at: 100_000 - i, ..Default::default() },
+                _ => Entry { text: format!("Entry number {i}: the meeting was moved to Thursday at {}\nsecond line of {i}", i % 12), at: 100_000 - i, ..Default::default() },
+            })
+            .collect();
+        // (what the search is to find, counted another way: the words are plain letters here)
+        let want = all.iter().filter(|e| ["thursday", "meeting", "11"].iter().all(|w| format!("{}{}", e.text, e.words.as_deref().unwrap_or("")).to_lowercase().contains(w))).count();
+        assert!(want > 5 && want < 300, "{want}");
+        let found = Found::of(all);
+        let s = 2.0;
+        let (lw, lh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
+        let mut buf = vec![0u8; (lw * lh * 4) as usize];
+        let mut v = view(0);
+        // (each letter's best of a few rounds: other tests run beside this one)
+        let typed = "thursday meeting 11";
+        let mut best = vec![f64::MAX; typed.chars().count()];
+        for _ in 0..6 {
+            set_query("");
+            for (k, c) in typed.chars().enumerate() {
+                let t0 = crate::ui::anim::now();
+                assert!(type_char(c));
+                let (list, counts) = found.pick(&terms(&query()), true, true);
+                FIELD.with(|f| f.borrow_mut().counts = counts);
+                v.entries = list;
+                draw(&mut buf, lw, lh, s, &v, None);
+                best[k] = best[k].min(crate::ui::anim::since(t0).as_secs_f64() * 1000.0);
+            }
+        }
+        // (the words narrow the list: all of them, then those of the eleventh hour)
+        assert_eq!(v.entries.len(), want, "what \"thursday meeting 11\" finds");
+        let worst = best.iter().copied().fold(0.0, f64::max);
+        println!("search of 1000 entries at scale {s}: {worst:.2} ms for the slowest letter");
+        assert!(worst < 8.3, "a letter took {worst:.2} ms");
+        closed();
     }
 
     #[test]

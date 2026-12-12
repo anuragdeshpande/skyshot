@@ -315,8 +315,10 @@ pub fn layout(s: f32) -> (Vec<(Item, [f32; 4])>, f32) {
     y += rows_below() as f32 * FOLD_H + P;
     v.push((Item::Quit, [W - P - 78.0, y + 10.0, 78.0, 32.0]));
     // (a Mac app is dragged into Applications: there is nothing to install or remove)
+    // (nor for a portable copy: it stays where it is, and its folder is the user's own)
     #[cfg(windows)]
-    if !crate::installed() {
+    if config::portable().is_some() {
+    } else if !crate::installed() {
         v.push((Item::Install, [W - P - 78.0 - 8.0 - 88.0, y + 10.0, 88.0, 32.0]));
     } else {
         v.push((Item::Uninstall, [W - P - 78.0 - 8.0 - 100.0, y + 10.0, 100.0, 32.0]));

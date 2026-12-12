@@ -451,10 +451,8 @@ fn perform(act: Act) {
                 }
                 Item::P(p) => flyout::click(p),
                 Item::Guides => config::update(|c| c.guides = !c.guides),
-                Item::DesktopMenu => {
-                    config::update(|c| c.desktop_menu = !c.desktop_menu);
-                    crate::desktop_menu(config::get().desktop_menu);
-                }
+                Item::WinShadow => crate::ui::settings::toggle_win_shadow(),
+                Item::DesktopMenu => crate::toggle_desktop_menu(),
                 Item::HistoryKeep => crate::ui::settings::toggle_history_keep(),
                 Item::Menu(_) | Item::Look(_) | Item::Focus(_) | Item::Far(_) | Item::Count(_) | Item::Grad | Item::Preset(_) => crate::ui::settings::pick_menu(item),
                 Item::MenuSw(i) => crate::ui::settings::toggle_menu_switch(i),

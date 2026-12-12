@@ -564,7 +564,12 @@ fn fetch_and_run(release: &Release) -> bool {
         }
         None => {}
     }
-    let ok = Command::new(&file).arg("--update").spawn().is_ok();
+    // (a portable copy is replaced where it is: the installer is told which file that is)
+    let ok = match (crate::config::portable(), std::env::current_exe()) {
+        (Some(_), Ok(exe)) => Command::new(&file).arg("--update-portable").arg(exe).spawn().is_ok(),
+        (Some(_), Err(_)) => false,
+        (None, _) => Command::new(&file).arg("--update").spawn().is_ok(),
+    };
     drop(held);
     ok
 }

@@ -103,6 +103,7 @@ pub fn use_name(b: Btn) -> Option<&'static str> {
         Btn::Scroll => "page",
         Btn::Record => "video",
         Btn::Gif => "gif",
+        Btn::Backdrop => "backdrop",
         Btn::Tool(Tool::None) => "markup",
         Btn::Tool(_) => "markup",
         _ => return None,
@@ -915,6 +916,7 @@ fn act_words(b: Btn, hidden_private: bool) -> (&'static str, &'static str) {
         Btn::Record => (names::RECORD, "Of an area"),
         Btn::Gif => (names::GIF, "Of an area"),
         Btn::Delay => (names::DELAY, "Seconds"),
+        Btn::Backdrop => (names::BACKDROP, "Background"),
         Btn::Close => (names::CLOSE, "Esc"),
         _ => ("", ""),
     }
@@ -995,11 +997,14 @@ pub fn hub_fit(name: &str, helper: &str, room: i32, sc: f32) -> (String, Font, S
 pub fn hub_says() -> Vec<(String, String)> {
     let mut v: Vec<(String, String)> = Vec::new();
     let own = |p: (&str, &str)| (p.0.to_string(), p.1.to_string());
-    for b in [Btn::Copy, Btn::Save, Btn::Pin, Btn::Pdf, Btn::Print, MARKUP, Btn::Undo, Btn::Ocr, Btn::Private, Btn::Scroll, Btn::Delay, Btn::Record, Btn::Gif, Btn::Close] {
+    for b in [Btn::Copy, Btn::Save, Btn::Pin, Btn::Pdf, Btn::Print, Btn::Backdrop, MARKUP, Btn::Undo, Btn::Ocr, Btn::Private, Btn::Scroll, Btn::Delay, Btn::Record, Btn::Gif, Btn::Close] {
         v.push(own(act_words(b, false)));
         v.push((act_words(b, false).0.to_string(), HUB_FAV.to_string()));
     }
-    for b in [Btn::Delay, Btn::Record, Btn::Gif, Btn::Scroll] {
+    for pad in backdrop::PADS {
+        v.push(("Margin".into(), pad.into()));
+    }
+    for b in [Btn::Delay, Btn::Record, Btn::Gif, Btn::Scroll, Btn::Backdrop] {
         for chip in chips(b) {
             v.push(secs_words(b, chip));
         }
@@ -1030,6 +1035,9 @@ const COLOR_NAMES: [&str; 5] = ["Red", "Yellow", "Green", "Blue", "Black"];
 /// What the hub says of a seconds chip of the red command `cmd`.
 fn secs_words(cmd: Btn, chip: Btn) -> (String, String) {
     let sub = match chip {
+        Btn::Back(k) => backdrop::NAMES[k.min(backdrop::KINDS - 1) as usize].to_string(),
+        // (the margin says what it is now; a click takes the next)
+        Btn::BackPad => return ("Margin".into(), backdrop::PADS[backdrop::Choice::last().pad as usize].into()),
         Btn::Secs(n) => format!("in {n} s"),
         Btn::Auto => "automatic".to_string(),
         Btn::ByHand => "you scroll".to_string(),
@@ -1112,7 +1120,7 @@ impl Overlay {
     /// The commands of the ring, clockwise from the top: what goes out first, then editing,
     /// text and privacy, capturing more, and Close last.
     pub(super) fn ring_acts(&self, kind: Kind) -> Vec<Btn> {
-        let mut v = vec![Btn::Copy, Btn::Save, Btn::Pin, Btn::Pdf, Btn::Print];
+        let mut v = vec![Btn::Copy, Btn::Save, Btn::Pin, Btn::Pdf, Btn::Print, Btn::Backdrop];
         if kind == Kind::Two {
             v.push(MARKUP);
         }
@@ -1121,6 +1129,7 @@ impl Overlay {
         v.retain(|b| match b {
             Btn::Scroll | Btn::Delay | Btn::Record | Btn::Gif if !self.live_ok() => false,
             Btn::Delay => DELAYS,
+            Btn::Backdrop => BACKDROPS,
             Btn::Print => PRINTS,
             Btn::Private => crate::ui::private::FINDS,
             Btn::Ocr | Btn::Pin => EXTRAS,
@@ -1416,8 +1425,9 @@ impl Overlay {
             o.sticky |= sticky;
         } else {
             let (c0, c1) = r.radii_of(true);
-            // (the two ways to scroll a whole page are words, not numbers: wider chips)
-            let st = (if cmd == Btn::Scroll { 50.0f32 } else { 36.0 } / ((c0 + c1) / 2.0)).to_degrees();
+            // (the two ways to scroll a whole page are words, not numbers: wider chips; a
+            // backdrop's grounds are small samples, its margin a word)
+            let deg = |b: Btn| (chip_units(b) / ((c0 + c1) / 2.0)).to_degrees();
             let (own, sec) = (r.act_angle(i), 360.0 / r.acts.len().max(1) as f32);
             let mut base = own;
             if r.kind == Kind::One && r.armed && !r.kb && r.dist > DEAD_OUT {
@@ -1427,10 +1437,20 @@ impl Overlay {
                 }
             }
             let chips = chips(cmd);
-            let segs = chips.iter().enumerate().map(|(k, b)| (*b, base + (k as f32 - 0.5) * st, base + (k as f32 + 0.5) * st)).collect();
+            // (the first choice's middle at `base`, the others after it, each as wide as it is)
+            let start = base - chips.first().map(|b| deg(*b)).unwrap_or(0.0) / 2.0;
+            let mut at = start;
+            let segs: Vec<(Btn, f32, f32)> = chips
+                .iter()
+                .map(|b| {
+                    let a0 = at;
+                    at += deg(*b);
+                    (*b, a0, at)
+                })
+                .collect();
             let wait = if r.kind == Kind::One { OPT_WAIT * (1.0 - r.push.val()).clamp(0.0, 1.0) } else { 0.0 };
-            let n = chips.len() as f32;
-            let opts = Opts { tool: Tool::None, style: 0, parent: None, cmd: Some(cmd), owner: i, sticky, segs, mid: base + (n - 1.0) / 2.0 * st, from: base, span: n * st + 1.0, since: anim.then(|| crate::ui::anim::now() + std::time::Duration::from_secs_f32(wait)) };
+            let all = at - start;
+            let opts = Opts { tool: Tool::None, style: 0, parent: None, cmd: Some(cmd), owner: i, sticky, segs, mid: start + all / 2.0, from: base, span: all + 1.0, since: anim.then(|| crate::ui::anim::now() + std::time::Duration::from_secs_f32(wait)) };
             r.open_arc(opts, anim);
         }
         r.dwell = None;
@@ -1790,6 +1810,15 @@ impl Overlay {
                     // (the stopwatch never captures: its seconds open and stay)
                     Btn::Delay => {
                         self.ring_secs(Btn::Delay, true);
+                        Action::None
+                    }
+                    // (Backdrop takes nothing: it goes on or off, the ring stays for what
+                    // is done with the picture next, and its choices open and stay)
+                    Btn::Backdrop => {
+                        self.click(b);
+                        if self.backdrop.is_some() {
+                            self.ring_secs(Btn::Backdrop, true);
+                        }
                         Action::None
                     }
                     _ => {
@@ -2205,6 +2234,9 @@ impl Overlay {
                 if let Some(cmd) = o.cmd {
                     if self.warned == Some(cmd) {
                         return (HUB_WARN.0.into(), HUB_WARN.1.into());
+                    }
+                    if o.segs.get(j).map(|s| s.0) == Some(Btn::BackPad) {
+                        return ("Margin".into(), self.back_pad_word().into());
                     }
                     return o.segs.get(j).map(|s| secs_words(cmd, s.0)).unwrap_or_default();
                 }
@@ -2756,6 +2788,33 @@ impl Overlay {
                             text::draw(pm.data_mut(), w, h, (x - tw as f32 / 2.0).round() as i32, (top + size * ts + 1.0 * sc).round() as i32, &word, Font::Small, if lit { lit_ink(red) } else { ink() }, (al * 255.0) as u8, ts);
                         }
                     }
+                    Btn::Back(k) => {
+                        // A ground: a small sample of it; the one in use on the blue tile of
+                        // what is in use.
+                        if self.backdrop.map(|c| c.kind) == Some(*k) && !lit {
+                            if let Some(path) = tile_path(cx, cy, (c0 + 3.0) * sc, (c1 - 3.0) * sc, *a0, *a1, 3.0 * sc, 8.0 * sc) {
+                                let (hl, edge, kk) = lit_colors(false);
+                                fill(pm, &path, hl, (64.0 * kk) as u8);
+                                stroke(pm, &path, edge, 90, 1.0);
+                            }
+                        }
+                        backdrop::swatch(pm, x, y, 14.0 * sc * s * if lit { 1.15 } else { 1.0 }, *k, (l * 3.2).min(1.0));
+                    }
+                    Btn::BackPad => {
+                        // The margin: its sign over the word of the one in use.
+                        let (icon, _, size) = chip_face(*b, o.cmd);
+                        let word = self.back_pad_word().to_string();
+                        let al = (l * 3.2).min(1.0);
+                        let rgb = if lit { lit_ink(false) } else { ink() };
+                        let ts = (sc * os).max(CHIP_LEAST * self.scale);
+                        let (tw, th) = text::measure(&word, Font::Small, ts);
+                        let isz = size * ts * (s / os) * if lit { 1.12 } else { 1.0 };
+                        let top = y - (size * ts + 1.0 * sc + th as f32) / 2.0;
+                        icon_alpha(pm, icon, x, top + size * ts / 2.0, isz, rgb, al, -90.0);
+                        if al > 0.3 {
+                            text::draw(pm.data_mut(), w, h, (x - tw as f32 / 2.0).round() as i32, (top + size * ts + 1.0 * sc).round() as i32, &word, Font::Small, rgb, (al * 255.0) as u8, ts);
+                        }
+                    }
                     Btn::Var(v) => {
                         let cur = self.vars[o.tool.idx()] == *v;
                         // (the variant in use: the blue tile of what is in use, as on the toolbar)
@@ -2950,6 +3009,7 @@ impl Overlay {
             Btn::Private => Some(if self.private_hidden() { Icon::Eye } else { Icon::Private }),
             Btn::Record => Some(Icon::Video),
             Btn::Delay => Some(Icon::Stopwatch),
+            Btn::Backdrop => Some(Icon::Backdrop),
             _ => None,
         };
         let fg = match b {
@@ -2960,6 +3020,8 @@ impl Overlay {
             // (what cannot be used: the ink at `GLYPH_OFF`, lit or not, near or far)
             Btn::Undo if !self.can_undo() => ink(),
             _ if lit => hot,
+            // (a backdrop is on: in the ink of what is in use)
+            Btn::Backdrop if self.backdrop.is_some() => tool_ink(),
             _ => ink(),
         };
         let alpha = if b == Btn::Undo && !self.can_undo() { alpha.min(GLYPH_OFF) } else { alpha };
@@ -2991,6 +3053,7 @@ pub fn shortcut(b: Btn) -> Option<&'static str> {
         Btn::Pin => "Ctrl+F",
         Btn::Scroll => "Ctrl+L",
         Btn::Delay if DELAYS => "Ctrl+D",
+        Btn::Backdrop if BACKDROPS => "Ctrl+B",
         Btn::Record => "Ctrl+R",
         Btn::Gif => "Ctrl+G",
         Btn::Undo => "Ctrl+Z",
@@ -3169,7 +3232,7 @@ fn tool_name(t: Tool) -> &'static str {
 /// Every name the ring can wear, for the test that they are all different.
 #[cfg(test)]
 pub fn ring_names() -> Vec<&'static str> {
-    let acts = [Btn::Copy, Btn::Save, Btn::Pin, Btn::Pdf, Btn::Print, MARKUP, Btn::Undo, Btn::Ocr, Btn::Private, Btn::Scroll, Btn::Delay, Btn::Record, Btn::Gif, Btn::Close];
+    let acts = [Btn::Copy, Btn::Save, Btn::Pin, Btn::Pdf, Btn::Print, Btn::Backdrop, MARKUP, Btn::Undo, Btn::Ocr, Btn::Private, Btn::Scroll, Btn::Delay, Btn::Record, Btn::Gif, Btn::Close];
     acts.into_iter().filter_map(short_name).chain(Tool::ALL.into_iter().map(tool_name)).collect()
 }
 
@@ -3187,6 +3250,7 @@ fn short_name(b: Btn) -> Option<&'static str> {
         Btn::Private => "Hide",
         Btn::Scroll => "Page",
         Btn::Delay => "Delay",
+        Btn::Backdrop => "Backdrop",
         Btn::Record => "Video",
         Btn::Gif => "GIF",
         Btn::Close => "Close",

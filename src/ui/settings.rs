@@ -87,7 +87,14 @@ pub const HISTORY_KEEP: usize = 9;
 pub const SHARE_PINS: usize = 10;
 /// The four switches of the menu on the Appearance tab (`MENU_SWITCHES`), after the rest.
 pub const MENU_SW: usize = 11;
-pub const SWITCHES: usize = 17;
+pub const SWITCHES: usize = 18;
+/// "Window captures with shadow", on the Capture tab.
+pub const WIN_SHADOW_SW: usize = 17;
+/// What that switch says.
+pub const WIN_SHADOW: (&str, &str) = ("Window captures with shadow", "Rounded corners and a soft shadow, on a transparent background");
+/// How many rows of switches the Capture tab's first card has before the desktop's entry:
+/// guide lines and the panel's three, and the window's shadow where this system gives one.
+pub const CAPTURE_ROWS: f32 = if crate::ui::overlay::backdrop::WIN_SHADOW { 5.0 } else { 4.0 };
 /// "Graduated sizes", the last of them.
 pub const GRAD_SW: usize = 16;
 /// What that switch says.
@@ -159,7 +166,27 @@ pub enum Item {
     /// "Skyshot" (capture an area) in the right-click menu of the desktop and of the background of
     /// folders (Windows, not the Store copy).
     DesktopMenu,
+    /// "Window captures with shadow" on the Capture tab (`config.window_shadow`).
+    WinShadow,
 }
+
+/// The switch of the window's shadow is clicked.
+pub fn toggle_win_shadow() {
+    crate::config::update(|c| c.window_shadow = !c.window_shadow);
+}
+
+/// Which of the panel's switches is "Start with Windows".
+pub const AUTOSTART: usize = 5;
+/// What a portable copy says under the two switches that are not kept in its folder: starting
+/// with Windows and the right-click entries are entries in this PC's registry.
+pub const THIS_PC: &str = "Writes to this PC, not to the Skyshot data folder";
+
+/// What Settings > About says of a portable copy: that it is one, and where everything is
+/// kept. None for any other copy.
+pub fn portable_line() -> Option<String> {
+    crate::config::portable().map(|d| format!("{PORTABLE_SAYS}{}", d.display()))
+}
+const PORTABLE_SAYS: &str = "Portable · settings in ";
 
 /// Whether Settings offers the right-click entry of the desktop and folders (Windows, and not
 /// from the Store: a Store copy's registry is its own, and Explorer would not see the entry).
@@ -181,11 +208,13 @@ pub fn desktop_lines(s: f32) -> (Vec<String>, f32) {
     let one = format!("{} · {}", DESKTOP_SUB[0], DESKTOP_SUB[1]);
     // (the row's own 12 at the left, the switch with 12 on both its sides at the right)
     let room = content().1 - 12.0 - (12.0 + 36.0 + 12.0);
-    if text::measure(&one, Font::Small, s).0 as f32 / s <= room {
-        (vec![one], ROW)
-    } else {
-        (DESKTOP_SUB.iter().map(|l| l.to_string()).collect(), ROW + 18.0)
+    let mut lines: Vec<String> = if text::measure(&one, Font::Small, s).0 as f32 / s <= room { vec![one] } else { DESKTOP_SUB.iter().map(|l| l.to_string()).collect() };
+    // (a portable copy: these entries are written to this PC, and the row says so first)
+    if crate::config::portable().is_some() {
+        lines.insert(0, THIS_PC.to_string());
     }
+    let h = ROW + 18.0 * (lines.len() - 1) as f32;
+    (lines, h)
 }
 
 pub const LOOKS: [&str; 2] = ["Glass", "Halo"];
@@ -721,7 +750,12 @@ pub fn shown_height(v: &View, s: f32) -> f32 {
 pub fn switches() -> [bool; SWITCHES] {
     let t = panel::toggles();
     let c = crate::config::get();
-    [t[0], t[1], t[2], t[3], t[4], t[5], c.guides, c.share_clip, c.share_pictures, c.history_keep, c.share_pins, c.menu_labels, c.menu_keys, c.menu_fav, c.menu_order, c.desktop_menu, c.menu_grad]
+    // (the right-click entries: a portable copy goes by this PC, not by its settings)
+    #[cfg(windows)]
+    let desk = crate::desktop_menu_on();
+    #[cfg(not(windows))]
+    let desk = c.desktop_menu;
+    [t[0], t[1], t[2], t[3], t[4], t[5], c.guides, c.share_clip, c.share_pictures, c.history_keep, c.share_pins, c.menu_labels, c.menu_keys, c.menu_fav, c.menu_order, desk, c.menu_grad, c.window_shadow]
 }
 
 /// A switch of the Menu tab is clicked.
@@ -854,15 +888,18 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             // (with the desktop's right-click entry on offer, one row more)
             // (and that row grows when its second line needs two)
             let desk = if offers_desktop_menu() { desktop_lines(s).1 } else { 0.0 };
-            cards.push([TOP, 4.0 * ROW + desk]);
+            cards.push([TOP, CAPTURE_ROWS * ROW + desk]);
             it.push((Item::Guides, [cx, TOP, cw, ROW]));
             for (k, i) in [0usize, 2, 3].into_iter().enumerate() {
                 it.push((Item::P(PItem::Toggle(i)), [cx, TOP + (k + 1) as f32 * ROW, cw, ROW]));
             }
-            if offers_desktop_menu() {
-                it.push((Item::DesktopMenu, [cx, TOP + 4.0 * ROW, cw, desk]));
+            if crate::ui::overlay::backdrop::WIN_SHADOW {
+                it.push((Item::WinShadow, [cx, TOP + 4.0 * ROW, cw, ROW]));
             }
-            let y = TOP + 4.0 * ROW + desk + GAP;
+            if offers_desktop_menu() {
+                it.push((Item::DesktopMenu, [cx, TOP + CAPTURE_ROWS * ROW, cw, desk]));
+            }
+            let y = TOP + CAPTURE_ROWS * ROW + desk + GAP;
             cards.push([y, 2.0 * FOLD]);
             for i in 0..2 {
                 it.push((Item::P(PItem::Change(i)), [cx + cw - 12.0 - 72.0, y + i as f32 * FOLD + 12.0, 72.0, 26.0]));
@@ -938,8 +975,9 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             it.push((Item::Link(FEEDBACK), [cx, feed, cw, ABOUT_FEED]));
             let y = feed + ABOUT_FEED + 22.0;
             let mut row: Vec<(Item, f32)> = Vec::new();
+            // (a portable copy is neither installed nor removed: it is a folder of the user's)
             #[cfg(windows)]
-            {
+            if crate::config::portable().is_none() {
                 let (item, label) = if crate::installed() { (PItem::Uninstall, "Uninstall") } else { (PItem::Install, "Install") };
                 row.push((Item::P(item), chip(label) + 22.0));
             }
@@ -1241,6 +1279,12 @@ fn draw_all(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             draw_logo(&mut pm, u(cx + dx + 4.0), u(TOP + 4.0), 72.0 * s);
             big.push(("Skyshot".into(), cx + dx + 94.0, TOP + 12.0, 26.0, ink()));
             labels.push((concat!("Version ", env!("CARGO_PKG_VERSION"), " · free and open source (GPL-3.0)").into(), cx + dx + 94.0, TOP + 50.0, Font::Small, muted()));
+            // (a portable copy says so, and where it keeps everything)
+            // (a long path keeps its end, the folder's own name, and the words before it stay)
+            if let Some(path) = portable_line().as_deref().and_then(|l| l.strip_prefix(PORTABLE_SAYS)) {
+                let said = tw(PORTABLE_SAYS, Font::Small);
+                labels.push((format!("{PORTABLE_SAYS}{}", fit(path, cw - 94.0 - 12.0 - said, s)), cx + dx + 94.0, TOP + 68.0, Font::Small, muted()));
+            }
             let [up, net, done] = about_cards();
             if crate::ui::store_copy() {
                 labels.push(("Updates".into(), cx + dx + 12.0, up + 6.0, Font::Body, soft()));
@@ -1295,6 +1339,10 @@ fn draw_all(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                         labels.push((TOGGLES[*i].into(), x + 12.0, y + 6.0, Font::Body, soft()));
                         let room = its.iter().find(|(it, _)| *it == Item::P(PItem::CheckNow)).map(|(_, r)| r[0] + dx - 8.0 - (x + 12.0)).unwrap_or(w);
                         labels.push((fit_end(&crate::update::status(), room, Font::Small, s), x + 12.0, y + 25.0, Font::Small, if crate::update::checking() { ACCENT } else { muted() }));
+                    } else if *i == AUTOSTART && crate::config::portable().is_some() {
+                        // (a portable copy: the one thing here that is not kept in its folder)
+                        labels.push((TOGGLES[*i].into(), x + 12.0, y + 5.0, Font::Body, soft()));
+                        labels.push((THIS_PC.into(), x + 12.0, y + 24.0, Font::Small, muted()));
                     } else {
                         labels.push((TOGGLES[*i].into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
                     }
@@ -1358,6 +1406,13 @@ fn draw_all(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     row_light(&mut pm);
                     labels.push(("Guide lines and a magnifier while selecting".into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
                     switch(&mut pm, x, y, w, h, v.knobs[GUIDES]);
+                }
+                Item::WinShadow => {
+                    line(&mut pm, y);
+                    row_light(&mut pm);
+                    labels.push((WIN_SHADOW.0.into(), x + 12.0, y + 5.0, Font::Body, soft()));
+                    labels.push((WIN_SHADOW.1.into(), x + 12.0, y + 24.0, Font::Small, muted()));
+                    switch(&mut pm, x, y, w, h, v.knobs[WIN_SHADOW_SW]);
                 }
                 Item::DesktopMenu => {
                     line(&mut pm, y);
@@ -1600,6 +1655,9 @@ mod tests {
                 old_capture.extend((0..2).flat_map(|i| [Item::P(PItem::Folder(i)), Item::P(PItem::Change(i))]));
                 if offers_desktop_menu() {
                     old_capture.push(Item::DesktopMenu);
+                }
+                if crate::ui::overlay::backdrop::WIN_SHADOW {
+                    old_capture.push(Item::WinShadow);
                 }
                 for i in old_capture {
                     assert!(has(1, i), "{i:?} is gone from the Capture tab");
@@ -2046,12 +2104,12 @@ mod tests {
             match its.iter().find(|(i, _)| *i == Item::DesktopMenu) {
                 Some((_, r)) => {
                     assert!(offers_desktop_menu());
-                    assert_eq!((r[1], r[3]), (TOP + 4.0 * ROW, h));
-                    assert_eq!(cards[0], [TOP, 4.0 * ROW + h]);
-                    assert_eq!(cards[1][0], TOP + 4.0 * ROW + h + GAP);
+                    assert_eq!((r[1], r[3]), (TOP + CAPTURE_ROWS * ROW, h));
+                    assert_eq!(cards[0], [TOP, CAPTURE_ROWS * ROW + h]);
+                    assert_eq!(cards[1][0], TOP + CAPTURE_ROWS * ROW + h + GAP);
                 }
                 // (a Store copy, and a Mac: no such switch, and no room left for one)
-                None => assert!(!offers_desktop_menu() && cards[0] == [TOP, 4.0 * ROW]),
+                None => assert!(!offers_desktop_menu() && cards[0] == [TOP, CAPTURE_ROWS * ROW]),
             }
         }
     }
@@ -2071,6 +2129,46 @@ mod tests {
             let v = View { tab, ..v.clone() };
             assert!(!items(&v, 1.0).iter().any(|(i, _)| matches!(i, Item::HistoryKeep | Item::HistoryMax)));
         }
+    }
+
+    #[test]
+    fn a_portable_copy_says_so_and_offers_neither_to_install_nor_to_remove() {
+        let about = || build(&View { tab: ABOUT_TAB, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None }, 1.0).1;
+        let offers = |its: &[(Item, [f32; 4])]| its.iter().any(|(i, _)| matches!(i, Item::P(PItem::Install) | Item::P(PItem::Uninstall)));
+        // (any other copy: no such line; on Windows one of the two buttons)
+        assert_eq!(portable_line(), None);
+        assert_eq!(offers(&about()), cfg!(windows));
+        let plain = desktop_lines(1.0);
+        assert!(!plain.0.iter().any(|l| l.contains("this PC")));
+        let folder = std::path::PathBuf::from(r"E:\Tools\Skyshot\Skyshot data");
+        crate::config::PORTABLE_MADE_UP.with(|p| *p.borrow_mut() = Some(folder));
+        assert_eq!(portable_line().as_deref(), Some(r"Portable · settings in E:\Tools\Skyshot\Skyshot data"));
+        // (neither button, in Settings or in the tray's panel; the other buttons still share
+        // the row out to the cards' right edge)
+        let its = about();
+        assert!(!offers(&its));
+        assert!(!panel::layout(1.0).0.iter().any(|(i, _)| matches!(i, PItem::Install | PItem::Uninstall)));
+        let (cx, cw) = content();
+        let last = its.iter().filter(|(i, _)| matches!(i, Item::Link(_) | Item::Welcome) && *i != Item::Link(FEEDBACK)).map(|(_, r)| r[0] + r[2]).fold(0.0f32, f32::max);
+        assert!((last - (cx + cw)).abs() < 0.5, "{last} {}", cx + cw);
+        // (the two switches that are not kept in its folder say that they write to this PC;
+        // the row of the right-click entries is a line higher for it)
+        assert!(THIS_PC.contains("this PC"));
+        let (lines, h) = desktop_lines(1.0);
+        assert_eq!((lines[0].as_str(), lines.len(), h), (THIS_PC, plain.0.len() + 1, plain.1 + 18.0));
+        let room = content().1 - 12.0 - (12.0 + 36.0 + 12.0);
+        for s in [1.0f32, 1.25, 1.5, 2.0] {
+            assert!(text::measure(THIS_PC, Font::Small, s).0 as f32 / s <= room);
+            // (the line of the About tab fits beside the icon, the folder's own name kept)
+            let said = format!("{PORTABLE_SAYS}{}", fit(r"E:\A long folder\Another long folder name\And a third\Tools\Skyshot\Skyshot data", cw - 94.0 - 12.0 - text::measure(PORTABLE_SAYS, Font::Small, s).0 as f32 / s, s));
+            assert!(said.starts_with("Portable · settings in ") && said.ends_with(r"Skyshot data") && text::measure(&said, Font::Small, s).0 as f32 / s <= cw - 94.0 - 12.0 + 0.5, "{said}");
+        }
+        // (it draws, on every tab)
+        for tab in 0..TABS.len() {
+            let v = View { tab, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
+            assert!(tab_height(&v, 1.0) <= H);
+        }
+        crate::config::PORTABLE_MADE_UP.with(|p| *p.borrow_mut() = None);
     }
 
     #[test]
