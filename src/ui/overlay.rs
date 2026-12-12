@@ -4589,8 +4589,9 @@ impl Overlay {
     /// command says): its words and where its pill stands. Always one line: the pill is as
     /// wide as its words measure, wider than a button where it must be, centred on the button
     /// and kept on the screen. It stands clear of the toolbar and of the place of its row,
-    /// also before a row has opened there: the name of a tool used to stand right under the
-    /// toolbar and drop a line lower a moment later, when the tool's row slid out.
+    /// also before a row has opened there: a toolbar button's name stands on the toolbar's
+    /// other side, towards the picture, so it never moves when the row slides out (it used to
+    /// stand under the toolbar, and then under the place of the row, far from its button).
     pub fn bar_tip(&self) -> Option<(String, R)> {
         let bar = self.layout().filter(|_| self.count.is_none())?;
         let r = bar.rect;
@@ -4649,17 +4650,40 @@ impl Overlay {
             _ => r,
         };
         let m = self.monitor_of(r);
+        // A button of the toolbar itself has its name on the side away from its row (towards
+        // the picture), right beside the toolbar, where the row never comes; a button of the
+        // row has it beyond the row. Where the screen has no room there, the other side.
+        let gap = self.px(8.0);
+        // (where a row opens, for every button alike, so that all names stand on one side)
+        let rb = self.row_band(&bar);
+        let row_after = Some(if bar.vertical { rb.l > r.l } else { rb.t > r.t });
+        let near = in_row.is_none();
         if bar.vertical {
-            let mut tx = u.r + self.px(8.0);
-            if tx + pw > m.r - self.px(4.0) {
-                tx = u.l - self.px(8.0) - pw;
+            let ty = ((br.t + br.b) / 2 - ph / 2).min(m.b - ph - self.px(4.0)).max(m.t + self.px(4.0));
+            let before = r.l - gap - pw;
+            if near && row_after != Some(false) && before >= m.l + self.px(4.0) {
+                return at(before, ty);
             }
-            at(tx, ((br.t + br.b) / 2 - ph / 2).min(m.b - ph - self.px(4.0)).max(m.t + self.px(4.0)))
+            if near && row_after == Some(false) && r.r + gap + pw <= m.r - self.px(4.0) {
+                return at(r.r + gap, ty);
+            }
+            let mut tx = u.r + gap;
+            if tx + pw > m.r - self.px(4.0) {
+                tx = u.l - gap - pw;
+            }
+            at(tx, ty)
         } else {
             let tx = ((br.l + br.r) / 2 - pw / 2).min(m.r - pw - self.px(4.0)).max(m.l + self.px(4.0));
-            let mut ty = u.b + self.px(8.0);
+            let above = r.t - gap - ph;
+            if near && row_after != Some(false) && above >= m.t + self.px(4.0) {
+                return at(tx, above);
+            }
+            if near && row_after == Some(false) && r.b + gap + ph <= m.b - self.px(4.0) {
+                return at(tx, r.b + gap);
+            }
+            let mut ty = u.b + gap;
             if ty + ph > m.b - self.px(4.0) {
-                ty = u.t - self.px(8.0) - ph;
+                ty = u.t - gap - ph;
             }
             at(tx, ty)
         }

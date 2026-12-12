@@ -179,7 +179,7 @@ pub fn panel_kept(pm: &mut PixmapMut, kept: &[u8], x: f32, y: f32, w: f32, h: f3
 /// height glides, asks for a new size every frame and still draws no new shadow.
 fn shadow(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, sc: f32) {
     thread_local! {
-        static KEPT: std::cell::RefCell<Vec<([i32; 6], usize, Vec<u8>)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static KEPT: std::cell::RefCell<Vec<([i32; 8], usize, Vec<u8>)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let reach = 28.0 * sc;
     let (ox, oy) = ((x - reach).floor(), (y - reach).floor());
@@ -195,7 +195,10 @@ fn shadow(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, sc: f32) {
     let size = |w: f32, h: f32| ((w + 2.0 * reach + 2.0).ceil().max(1.0) as usize, (h + 2.0 * reach + 8.0 * sc + 2.0).ceil().max(1.0) as usize);
     let ((sw, sh), (cw, ch)) = (size(w, h), size(kw, kh));
     let q = |v: f32| (v * 64.0).round() as i32;
-    let key = [q(kw), q(kh), q(r), q(sc), q(fx), q(fy)];
+    // (the kept picture's own size is in the key too: two widths a hair apart round to one
+    // key and still fill a different number of pixels, and the rows of the one would be read
+    // with the other's width, past the end of the picture)
+    let key = [q(kw), q(kh), q(r), q(sc), q(fx), q(fy), cw as i32, ch as i32];
     KEPT.with(|k| {
         let mut k = k.borrow_mut();
         if let Some(i) = k.iter().position(|(kk, _, _)| *kk == key) {
