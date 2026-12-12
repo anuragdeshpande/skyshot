@@ -1161,6 +1161,11 @@ pub fn read_pictures(reader: Reader, first: std::time::Duration, pause: std::tim
                     if let Some(t) = tried().as_mut() {
                         t.insert(e.image.clone());
                     }
+                    // (one picture fewer to read all the same: the window that says how many
+                    // are still being read looks again, as after a picture that was read. Told
+                    // once the lock is let go, so that its look finds the picture counted out.
+                    // It is asked again at the next run)
+                    CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
             }
             rest(pause, &stop);
@@ -1637,6 +1642,58 @@ mod tests {
         assert_eq!(asked.lock().unwrap().get(&names[0]), Some(&1));
         stop_reading();
         pass.join().unwrap();
+        let _ = clear();
+        cleared().store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn a_picture_that_cannot_be_read_still_ends_what_the_window_says_is_being_read() {
+        let _one = one();
+        start();
+        keep(true);
+        limit(MAX_ITEMS);
+        let _ = clear();
+        cleared().store(0, std::sync::atomic::Ordering::SeqCst);
+        // (several pictures in a row that cannot be read, the last of them too: no reader for
+        // the languages, a lost file)
+        for seed in 70..73u8 {
+            let (img, png) = picture(seed);
+            add_image(&img, &png, None);
+        }
+        let (has, got) = std::sync::mpsc::channel::<()>();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let pass = read_pictures(
+            Box::new(move |_| {
+                let _ = has.send(());
+                let _ = wait.lock().unwrap().recv();
+                None
+            }),
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+        )
+        .expect("the pass");
+        got.recv().unwrap();
+        // (the window, as it looks: it counts again only when the list's revision moves)
+        let mut seen = changes();
+        let mut said = unread();
+        assert_eq!(said, 3);
+        for _ in 0..3 {
+            go.send(()).unwrap();
+        }
+        let t0 = crate::ui::anim::now();
+        while said > 0 && crate::ui::anim::since(t0) < std::time::Duration::from_secs(2) {
+            if changes() != seen {
+                seen = changes();
+                said = unread();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(said, 0, "the window still says pictures are being read");
+        stop_reading();
+        pass.join().unwrap();
+        // (not read, and not given words: asked again at the next run)
+        assert_eq!(entries().iter().filter(|e| e.is_image() && e.words.is_none()).count(), 3);
         let _ = clear();
         cleared().store(0, std::sync::atomic::Ordering::SeqCst);
     }

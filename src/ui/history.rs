@@ -11,9 +11,21 @@ use crate::history::{age, Entry};
 use crate::text::{self, Font};
 use tiny_skia::{FillRule, LineCap, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Stroke, Transform};
 
+/// The thumbnails already read from disk, by picture, and the order they were last drawn in
+/// (the oldest first): past `THUMBS_KEPT`, the one drawn longest ago goes, one at a time. (All
+/// of them went at once, and the rows in view were read from disk again.) Their pixels are
+/// shared with each frame that draws them, not copied.
+#[derive(Default)]
+struct Thumbs {
+    map: std::collections::HashMap<String, Option<std::rc::Rc<Pixmap>>>,
+    order: std::collections::VecDeque<String>,
+}
+
+/// How many thumbnails are kept read (a few screens of the list).
+const THUMBS_KEPT: usize = 64;
+
 thread_local! {
-    /// Thumbnails already read from disk, by picture.
-    static THUMBS: std::cell::RefCell<std::collections::HashMap<String, Option<Pixmap>>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    static THUMBS: std::cell::RefCell<Thumbs> = std::cell::RefCell::new(Thumbs::default());
 }
 
 thread_local! {
@@ -65,16 +77,32 @@ pub fn animating() -> bool {
     !crate::ui::anim::reduced() && MOTION.with(|m| m.borrow().as_ref().map(|m| m.y.busy() || m.on.busy() || crate::ui::anim::since(m.opened).as_secs_f32() < ARRIVE).unwrap_or(false))
 }
 
-/// A picture entry's thumbnail, ready to draw (read once, then kept).
-fn thumb(e: &Entry) -> Option<Pixmap> {
+/// A picture entry's thumbnail, ready to draw (read once, then kept: see `Thumbs`).
+fn thumb(e: &Entry) -> Option<std::rc::Rc<Pixmap>> {
+    thumb_with(e, |e| crate::history::thumb(e).and_then(|(w, h, px)| Pixmap::from_vec(px, tiny_skia::IntSize::from_wh(w, h)?)))
+}
+
+/// See `thumb`: `load` reads one from disk.
+fn thumb_with(e: &Entry, load: impl FnOnce(&Entry) -> Option<Pixmap>) -> Option<std::rc::Rc<Pixmap>> {
     THUMBS.with(|t| {
-        let mut t = t.borrow_mut();
-        if t.len() > 64 {
-            t.clear();
+        let t = &mut *t.borrow_mut();
+        if let Some(kept) = t.map.get(&e.image) {
+            // (drawn now: the last to go)
+            if let Some(i) = t.order.iter().position(|k| *k == e.image) {
+                if let Some(k) = t.order.remove(i) {
+                    t.order.push_back(k);
+                }
+            }
+            return kept.clone();
         }
-        t.entry(e.image.clone())
-            .or_insert_with(|| crate::history::thumb(e).and_then(|(w, h, px)| Pixmap::from_vec(px, tiny_skia::IntSize::from_wh(w, h)?)))
-            .clone()
+        let got = load(e).map(std::rc::Rc::new);
+        while t.order.len() >= THUMBS_KEPT {
+            let Some(old) = t.order.pop_front() else { break };
+            t.map.remove(&old);
+        }
+        t.order.push_back(e.image.clone());
+        t.map.insert(e.image.clone(), got.clone());
+        got
     })
 }
 
@@ -114,6 +142,10 @@ pub const MARK_UP: bool = cfg!(windows);
 /// it (src/history.rs `read_pictures`; the window's keys: src/win/history.rs). Where it does
 /// not yet, the window is as it was.
 pub const SEARCH: bool = cfg!(windows);
+
+/// What the empty search field says it finds. Not "pictures": one too large to read (see
+/// src/history.rs `MAX_READ_PIXELS`) has no words, and so has one whose words could not be read.
+const PLACEHOLDER: &str = "Find copied text and words read from pictures";
 
 /// What is typed in the search field cannot be longer than this many letters.
 pub const MAX_QUERY: usize = 80;
@@ -196,7 +228,7 @@ pub fn set_focus(on: bool) -> bool {
 }
 
 /// A text as it is searched: small letters without their marks (č, ć, š, ž and đ are c, c, s,
-/// z and d), so that a search finds a word however it was typed.
+/// z and d; a final ς is σ), so that a search finds a word however it was typed.
 pub fn fold(t: &str) -> String {
     let mut out = String::with_capacity(t.len());
     for c in t.chars() {
@@ -214,6 +246,9 @@ fn fold_into(c: char, out: &mut String) {
         match l {
             // (a mark that stands on the letter before it)
             '\u{300}'..='\u{36f}' => {}
+            // (the sigma at the end of a Greek word is the same letter: a capital Σ is σ when
+            // it is made small, wherever it stands)
+            'ς' => out.push('σ'),
             'ß' => out.push_str("ss"),
             'æ' => out.push_str("ae"),
             'œ' => out.push_str("oe"),
@@ -278,9 +313,18 @@ pub struct Found {
 }
 
 impl Found {
-    /// The history as it is now.
-    pub fn load() -> Found {
-        Found::of(crate::history::entries())
+    /// The history as it is now, and the list's change count it is at least as new as: the
+    /// window shows it, and loads it again when the count moves on. The count is read first,
+    /// so that words read on a picture while the list is loaded move it past what was read
+    /// (the next look loads them), and are never taken as shown already.
+    pub fn snapshot() -> (u64, Found) {
+        Found::snapshot_with(crate::history::changes, crate::history::entries)
+    }
+
+    /// See `snapshot`: `changes` reads the count, `load` the list.
+    fn snapshot_with(changes: impl FnOnce() -> u64, load: impl FnOnce() -> Vec<Entry>) -> (u64, Found) {
+        let seen = changes();
+        (seen, Found::of(load()))
     }
 
     pub fn of(all: Vec<Entry>) -> Found {
@@ -566,7 +610,7 @@ pub fn marks_up(e: &Entry) -> bool {
 /// What the header says under the title.
 fn hint(pictures: bool) -> &'static str {
     match (PINS, MARK_UP && pictures) {
-        (true, true) => "Click pastes; right click copies, or marks up a picture",
+        (true, true) => "Right-click text to copy it, or a picture to mark it up",
         (true, false) => "A click pastes it; a right click only copies",
         _ => "What you copied lately; a click copies it again",
     }
@@ -722,7 +766,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 }
                 draw_icon(&mut pm, Icon::Close, u(x + w - 17.0), u(y + h / 2.0), 11.0 * s, if over { lit_ink(false) } else { muted() });
             } else {
-                labels.push(("Search text and pictures".into(), tx, ty, Font::Body, faint()));
+                labels.push((PLACEHOLDER.into(), tx, ty, Font::Body, faint()));
             }
             if field.focus {
                 fill_rect(&mut pm, u(caret).round(), u(y + 8.0), (1.5 * s).round().max(1.0), (h - 16.0) * s, ink(), 235);
@@ -887,7 +931,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     let (tw_, th_) = (t.width() as f32 * k, t.height() as f32 * k);
                     let (tx, ty) = (u(bx) + (bw * s - tw_) / 2.0, u(by) + (bh * s - th_) / 2.0);
                     let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..PixmapPaint::default() };
-                    pm.draw_pixmap(0, 0, t.as_ref(), &paint, Transform::from_scale(k, k).post_translate(tx, ty), None);
+                    pm.draw_pixmap(0, 0, Pixmap::as_ref(&t), &paint, Transform::from_scale(k, k).post_translate(tx, ty), None);
                 }
                 stroke_rrect(&mut pm, u(bx), u(by), bw * s, bh * s, 4.0 * s, 1.0, layer(), la(30));
                 left += bw + 10.0;
@@ -1173,10 +1217,123 @@ mod tests {
     fn the_header_says_what_a_right_click_does() {
         assert_eq!(hint(false), if PINS { "A click pastes it; a right click only copies" } else { "What you copied lately; a click copies it again" });
         if MARK_UP {
-            assert!(hint(true).contains("marks up"));
-            let wide = text::measure(hint(true), Font::Small, 1.0).0 as f32;
-            assert!(wide <= W - P - 62.0 - P, "the hint is {wide} wide");
+            // (a mixed history: what a right click does on each kind of row)
+            assert_eq!(hint(true), "Right-click text to copy it, or a picture to mark it up");
+            for s in [1.0f32, 1.25, 1.5, 2.0] {
+                let wide = text::measure(hint(true), Font::Small, s).0 as f32 / s;
+                assert!(wide <= W - P - 62.0 - P, "the hint is {wide} wide at {s}");
+            }
         }
+    }
+
+    #[test]
+    fn the_empty_field_does_not_promise_every_picture_and_fits() {
+        assert!(!PLACEHOLDER.to_lowercase().contains("search text and pictures"));
+        assert!(PLACEHOLDER.contains("words read from pictures"));
+        // (in the field, beside its magnifying glass, at every scaling)
+        for s in [1.0f32, 1.25, 1.5, 2.0] {
+            let wide = text::measure(PLACEHOLDER, Font::Body, s).0 as f32 / s;
+            assert!(wide <= W - 2.0 * P - 34.0 - 10.0, "the field's words are {wide} wide at {s}");
+        }
+    }
+
+    #[test]
+    fn a_greek_word_is_found_whatever_its_final_sigma() {
+        // (final ς, medial σ and the capital Σ, which is both)
+        assert_eq!(fold("ΚΟΣΜΟΣ"), fold("κοσμος"));
+        assert_eq!(fold("κοσμος"), fold("κοσμοσ"));
+        assert_eq!(fold("κοσμος"), "κοσμοσ");
+        let hay = fold("Ο ΚΟΣΜΟΣ ΜΑΣ");
+        for q in ["κοσμος", "κοσμοσ", "ΚΟΣΜΟΣ", "Κοσμος", "κοσ", "μας", "ΜΑΣ"] {
+            assert!(matches(&hay, &terms(q)), "{q} was not found");
+        }
+        assert!(matches(&fold("ο κοσμος μας"), &terms("ΚΟΣΜΟΣ ΜΑΣ")));
+        // (the list finds it: a text with capitals, searched with the final sigma)
+        let f = Found::of(vec![Entry { text: "ΚΟΣΜΟΣ".into(), at: 1, ..Default::default() }]);
+        assert_eq!(f.pick(&terms("κοσμος"), true, true).1, Some((1, 0)));
+        // (and its row marks the whole word, every letter of it)
+        for s in [1.0f32, 2.0] {
+            let (line, marks) = found_line("ο ΚΟΣΜΟΣ μας", &terms("κοσμος"), 240.0, Font::Body, s).unwrap();
+            assert_eq!(marks.iter().map(|&(a, b)| &line[a..b]).collect::<Vec<_>>(), ["ΚΟΣΜΟΣ"]);
+            let (line, marks) = found_line("ΚΟΣΜΟΣ", &terms("κοσμοσ"), 240.0, Font::Body, s).unwrap();
+            assert_eq!(&line[marks[0].0..marks[0].1], "ΚΟΣΜΟΣ");
+            let (line, marks) = found_line("ο κόσμος", &terms("ΣΜΟΣ"), 240.0, Font::Body, s).unwrap();
+            assert_eq!(&line[marks[0].0..marks[0].1], "σμος");
+        }
+        // (the marks on the Latin letters are still folded away, as before)
+        assert_eq!(fold("Račun Straße"), "racun strasse");
+    }
+
+    #[test]
+    fn the_opening_list_is_never_newer_than_the_count_it_is_shown_with() {
+        // (words read on a picture land between the window's two reads, held there by a
+        // barrier: the count the window keeps is then older than the list's, and its next
+        // look loads the list again, with the new words)
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(7));
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let (c, g) = (count.clone(), gate.clone());
+        let worker = std::thread::spawn(move || {
+            g.wait();
+            // (the reader stores its words and moves the count on)
+            c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            g.wait();
+        });
+        let (seen, found) = Found::snapshot_with(
+            || count.load(std::sync::atomic::Ordering::SeqCst),
+            || {
+                let old = vec![Entry { image: "made-up-1".into(), size: (8, 8), at: 1, ..Default::default() }];
+                gate.wait();
+                gate.wait();
+                old
+            },
+        );
+        worker.join().unwrap();
+        assert_eq!(seen, 7, "the count was read after the list");
+        assert_ne!(seen, count.load(std::sync::atomic::Ordering::SeqCst), "the next look would not load the new words");
+        assert_eq!(found.pick(&[], true, true).0.len(), 1);
+        // (nothing in between: the count is the list's, and nothing is loaded again)
+        let (seen, _) = Found::snapshot_with(|| count.load(std::sync::atomic::Ordering::SeqCst), Vec::new);
+        assert_eq!(seen, count.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn thumbnails_go_one_at_a_time_and_are_shared_not_copied() {
+        // (on a thread of its own: the cache is the thread's)
+        std::thread::spawn(|| {
+            let loads = std::cell::Cell::new(0usize);
+            let pic = |i: usize| Entry { image: format!("made-up-thumb-{i}"), size: (8, 8), ..Default::default() };
+            let get = |i: usize| {
+                thumb_with(&pic(i), |_| {
+                    loads.set(loads.get() + 1);
+                    Pixmap::new(8, 8)
+                })
+            };
+            // (a hit is the same pixels, not a copy of them)
+            let a = get(0).unwrap();
+            let b = get(0).unwrap();
+            assert!(std::rc::Rc::ptr_eq(&a, &b));
+            assert_eq!(loads.get(), 1);
+            // (a list longer than what is kept, down and back up: only what went is read again)
+            let n = THUMBS_KEPT + 16;
+            loads.set(0);
+            for i in 0..n {
+                get(i);
+            }
+            assert_eq!(loads.get(), n - 1, "down the list");
+            loads.set(0);
+            for i in (0..n).rev() {
+                get(i);
+            }
+            assert_eq!(loads.get(), n - THUMBS_KEPT, "back up the list");
+            assert!(THUMBS.with(|t| t.borrow().map.len()) <= THUMBS_KEPT);
+            assert_eq!(THUMBS.with(|t| t.borrow().order.len()), THUMBS.with(|t| t.borrow().map.len()));
+            // (the one drawn last is kept; the one drawn longest ago went first)
+            loads.set(0);
+            get(0);
+            assert_eq!(loads.get(), 0);
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
