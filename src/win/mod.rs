@@ -24,6 +24,7 @@ pub mod secret;
 pub mod settings;
 pub mod setup;
 pub mod setupwin;
+pub mod sound;
 pub mod text;
 pub mod thumb;
 pub mod toast;
