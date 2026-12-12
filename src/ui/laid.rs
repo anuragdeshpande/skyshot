@@ -13,6 +13,10 @@
 //! What the screen is now has no part in it, so the commands that take the screen again
 //! (Whole page, Delay capture, Record, GIF) are not offered (`Overlay::live_ok`).
 //!
+//! A picture with see-through pixels (a freeform area, a see-through backdrop, a window with its
+//! shadow) keeps them: it is shown laid on white, and what goes out is made from its own pixels,
+//! alpha and all, so that a picture marked up with nothing new is the picture it was.
+//!
 //! This is a part of the overlay (a child module: it reaches the overlay's own fields).
 
 use super::*;
@@ -20,8 +24,79 @@ use crate::output::Image;
 
 /// The picture being marked up: all of it, and where it lies in the overlay's picture.
 pub struct Laid {
+    /// As it came, its see-through pixels kept.
     pub full: Image,
     pub rect: R,
+    /// It has see-through pixels.
+    pub clear: bool,
+    /// A see-through picture shown smaller: as it is shown, its alpha kept (the backdrop shown
+    /// smaller is made of it). None for any other.
+    pub seen: Option<Image>,
+}
+
+/// Whether a picture has see-through pixels.
+pub fn see_through(img: &Image) -> bool {
+    img.px.chunks_exact(4).any(|p| p[3] < 255)
+}
+
+/// A pixel with its colour multiplied by its alpha (as tiny-skia draws), and back.
+#[inline]
+fn premul(p: &[u8]) -> [u8; 4] {
+    let a = p[3] as u32;
+    [((p[0] as u32 * a + 127) / 255) as u8, ((p[1] as u32 * a + 127) / 255) as u8, ((p[2] as u32 * a + 127) / 255) as u8, p[3]]
+}
+
+#[inline]
+fn unpremul(p: &[u8]) -> [u8; 4] {
+    let a = p[3] as u32;
+    if a == 0 {
+        // (see-through pixels are white, as `output::cut_out` leaves them)
+        return [255, 255, 255, 0];
+    }
+    let c = |v: u8| ((v as u32 * 255 + a / 2) / a).min(255) as u8;
+    [c(p[0]), c(p[1]), c(p[2]), p[3]]
+}
+
+/// A see-through picture made smaller to w x h, its alpha kept (averaged as light is: a pixel
+/// half see-through counts half).
+fn smaller_clear(img: &Image, w: u32, h: u32) -> Image {
+    let pre = Image { w: img.w, h: img.h, px: img.px.chunks_exact(4).flat_map(premul).collect() };
+    let mut out = backdrop::smaller(&pre, w, h);
+    for p in out.px.chunks_exact_mut(4) {
+        let q = unpremul(p);
+        p.copy_from_slice(&q);
+    }
+    out
+}
+
+/// Draws the marks `on` (in the picture's own pixels) on `img`. A see-through picture keeps
+/// its alpha: the marks are drawn on it with its colours multiplied by their alpha, as tiny-skia
+/// draws, and only the pixels they changed are taken back from that; every other pixel stays
+/// as it was, byte for byte.
+pub(super) fn draw_marks(img: &mut Image, on: &[Mark], clear: bool) {
+    if on.is_empty() {
+        return;
+    }
+    let (w, h) = (img.w, img.h);
+    let draw = |px: &mut [u8]| {
+        if let Some(mut pm) = tiny_skia::PixmapMut::from_bytes(px, w, h) {
+            crate::draw::draw_spots(&mut pm, on, (0.0, 0.0, w as f32, h as f32), 0.0, 0.0, 1.0);
+            for m in on {
+                crate::draw::draw_mark_in(&mut pm, m, 0.0, 0.0, 1.0, None);
+            }
+        }
+    };
+    if !clear {
+        draw(&mut img.px);
+        return;
+    }
+    let mut px: Vec<u8> = img.px.chunks_exact(4).flat_map(premul).collect();
+    draw(&mut px);
+    for (o, n) in img.px.chunks_exact_mut(4).zip(px.chunks_exact(4)) {
+        if premul(o) != [n[0], n[1], n[2], n[3]] {
+            o.copy_from_slice(&unpremul(n));
+        }
+    }
 }
 
 /// Where a picture of w x h lies in `area` (the part of a screen that is free): in its middle,
@@ -41,12 +116,20 @@ pub fn place(w: u32, h: u32, area: R) -> R {
 }
 
 /// Lays the picture over the shot, in the middle of `area` (in the shot's coordinates; kept to
-/// the shot), and says where it lies. A see-through picture (a freeform area) lies on white.
+/// the shot), and says where it lies. A see-through picture (a freeform area) is shown on white
+/// (the picture itself keeps its alpha: `Laid`).
 pub fn lay(shot: &mut Shot, img: &Image, area: R) -> R {
     let whole = R { l: 0, t: 0, r: shot.w, b: shot.h };
     let area = R { l: area.l.max(0), t: area.t.max(0), r: area.r.min(shot.w), b: area.b.min(shot.h) };
     let area = if area.w() > 0 && area.h() > 0 { area } else { whole };
     let rect = place(img.w, img.h, area);
+    let flat;
+    let img = if see_through(img) {
+        flat = crate::output::on_white(img);
+        &flat
+    } else {
+        img
+    };
     let small;
     let src = if rect.w() as u32 == img.w && rect.h() as u32 == img.h {
         img
@@ -69,12 +152,14 @@ impl Overlay {
     /// An overlay over `shot` with the picture `img` laid on it, in the free part `area` of
     /// the screen the pointer is on: the picture is the selection, and the menu is open on it.
     pub fn with_picture(mut shot: Shot, img: Image, area: R, scale: f32, wins: Vec<R>, monitors: Vec<R>, color: u32, width: f32) -> Overlay {
-        let img = crate::output::on_white(&img);
         let rect = lay(&mut shot, &img, area);
+        let clear = see_through(&img);
+        let smaller = (rect.w() as u32, rect.h() as u32) != (img.w, img.h);
+        let seen = (clear && smaller).then(|| smaller_clear(&img, rect.w() as u32, rect.h() as u32));
         let mut o = Overlay::bare(shot, scale, false, Some(rect), wins, monitors, color, width);
         // ("Copy text" or "Freeform area" asked for the next capture are not for this one)
         (o.text, o.free) = (false, false);
-        o.laid = Some(Laid { full: img, rect });
+        o.laid = Some(Laid { full: img, rect, clear, seen });
         o.open_ring((rect.l + rect.r) / 2, (rect.t + rect.b) / 2);
         o
     }
@@ -100,26 +185,66 @@ impl Overlay {
         (whole && smaller).then(|| (p, p.full.w as f32 / p.rect.w() as f32, p.full.h as f32 / p.rect.h() as f32))
     }
 
+    /// The picture being marked up, whole, when what goes out is made from its own pixels: it
+    /// was shown smaller, or it has see-through pixels (the overlay's picture shows it on
+    /// white); and the selection is still all of it. (the picture, how much larger it is than
+    /// shown, across and down)
+    fn laid_own(&self) -> Option<(&Laid, f32, f32)> {
+        if let Some(w) = self.laid_whole() {
+            return Some(w);
+        }
+        let p = self.laid.as_ref().filter(|p| p.clear)?;
+        (self.sel == Some(p.rect) && self.shape.is_none()).then_some((p, 1.0, 1.0))
+    }
+
+    /// Whether the picture marked up again has see-through pixels, kept in what goes out.
+    pub(super) fn laid_clear(&self) -> bool {
+        self.laid_own().is_some_and(|(p, _, _)| p.clear)
+    }
+
+    /// The alpha of a see-through picture marked up again at its own size: its shape, for the
+    /// backdrop's shadow around it.
+    pub(super) fn laid_alpha(&self) -> Option<Vec<u8>> {
+        let (p, _, _) = self.laid_own().filter(|(p, _, _)| p.clear && self.laid_whole().is_none())?;
+        Some(p.full.px.chunks_exact(4).map(|q| q[3]).collect())
+    }
+
     /// The size of what is copied when that is not the selection's: a picture marked up again
     /// that is shown smaller.
     pub(super) fn out_size(&self) -> Option<(i32, i32)> {
         self.laid_whole().map(|(p, _, _)| (p.full.w as i32, p.full.h as i32))
     }
 
-    /// The whole of a picture that was shown smaller, with the marks at its own size; None
-    /// when the selection is an area of the overlay's picture as in any capture.
+    /// The whole of a picture marked up again, from its own pixels (`laid_own`), with the marks
+    /// at its own size; None when the selection is an area of the overlay's picture as in any
+    /// capture.
     pub(super) fn laid_picture(&self, marks: bool) -> Option<Image> {
-        let (p, kx, ky) = self.laid_whole()?;
+        let (p, kx, ky) = self.laid_own()?;
         let mut img = p.full.clone();
         if marks && !self.marks.is_empty() {
             let on: Vec<Mark> = self.marks.iter().map(|m| m.scaled(p.rect.l as f32, p.rect.t as f32, kx, ky)).collect();
-            let mut pm = tiny_skia::PixmapMut::from_bytes(&mut img.px, p.full.w, p.full.h)?;
-            crate::draw::draw_spots(&mut pm, &on, (0.0, 0.0, p.full.w as f32, p.full.h as f32), 0.0, 0.0, 1.0);
-            for m in &on {
-                crate::draw::draw_mark_in(&mut pm, m, 0.0, 0.0, 1.0, None);
-            }
+            draw_marks(&mut img, &on, p.clear);
         }
         Some(img)
+    }
+
+    /// A picture marked up again that is shown smaller, with its marks, as it is seen (the
+    /// size it is shown at, its see-through pixels kept), and how much smaller than the
+    /// picture that is: for the backdrop shown smaller, made at the size it is seen.
+    pub(super) fn laid_seen(&self) -> Option<(Image, f32)> {
+        let (p, kx, _) = self.laid_whole()?;
+        let r = p.rect;
+        let img = match &p.seen {
+            Some(seen) => {
+                let mut img = seen.clone();
+                let on: Vec<Mark> = self.marks.iter().map(|m| m.scaled(r.l as f32, r.t as f32, 1.0, 1.0)).collect();
+                draw_marks(&mut img, &on, true);
+                img
+            }
+            // (what the screen shows of it, the marks as they are drawn there)
+            None => crate::output::crop(&self.shot, r.l, r.t, r.r, r.b, &self.marks)?,
+        };
+        Some((img, 1.0 / kx))
     }
 }
 
@@ -431,6 +556,78 @@ mod tests {
         let plain = Overlay::new(shot(), 1.0, false, Some(R { l: 200, t: 150, r: 1200, b: 650 }), Vec::new(), vec![SCREEN], COLORS[0], 5.0);
         assert!(plain.groups_all().iter().flatten().any(|b| *b == Btn::Record));
         assert!(plain.menu_enabled(Mi::Record));
+    }
+
+    /// A see-through picture (a freeform area, a see-through backdrop) with a soft edge: an
+    /// orange middle, a margin that is see-through but for a soft shadow.
+    fn clear_pic(w: u32, h: u32) -> Image {
+        let m = 24;
+        let px = (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                let d = x.min(y).min(w - 1 - x).min(h - 1 - y);
+                if d >= m {
+                    [40, 140, 250, 255]
+                } else if d >= m - 6 {
+                    [0, 0, 0, (d - (m - 6)) as u8 * 30 + 20]
+                } else {
+                    [255, 255, 255, 0]
+                }
+            })
+            .collect();
+        Image { w, h, px }
+    }
+
+    /// Mark up keeps a picture's see-through pixels: with nothing new drawn, what goes out is
+    /// the picture as it came, byte for byte, at its own size and shown smaller; it is shown on
+    /// white; a mark drawn over the see-through part is solid there, and nothing else changes.
+    #[test]
+    fn a_see_through_picture_keeps_its_alpha() {
+        let img = clear_pic(448, 318);
+        // (as it comes back from a PNG, the way the card and the history give it)
+        let (img, clear) = crate::output::decode_png_clear(&crate::output::encode_png_clear(&img).unwrap()).unwrap();
+        assert!(clear);
+        for big in [false, true] {
+            let img = if big { clear_pic(3200, 1904) } else { img.clone() };
+            let mut o = open(&img);
+            let r = o.sel.unwrap();
+            assert_eq!(big, (r.w() as u32, r.h() as u32) != (img.w, img.h));
+            assert!(o.clear(), "it is not copied with its alpha");
+            let out = o.picture(true).unwrap();
+            assert!((out.w, out.h) == (img.w, img.h) && out.px == img.px, "big {big}: the picture changed");
+            assert_eq!(out.px[3], 0, "its corner is see-through");
+            // (shown on white)
+            let i = ((r.t * 1600 + r.l) * 4) as usize;
+            assert_eq!(o.shot.px[i..i + 4], [255, 255, 255, 255]);
+            // (a mark across the corner: solid where drawn, the rest as it was)
+            o.marks.push(Mark::Rect { l: (r.l + 2) as f32, t: (r.t + 2) as f32, r: (r.l + 120) as f32, b: (r.t + 90) as f32, color: 0x00ff00, width: 6.0 });
+            let out = o.picture(true).unwrap();
+            let k = img.w as f32 / r.w() as f32;
+            let at = |x: f32, y: f32| {
+                let j = ((y.round() as u32 * img.w + x.round() as u32) * 4) as usize;
+                (out.px[j..j + 4].to_vec(), img.px[j..j + 4].to_vec())
+            };
+            let (mark, _) = at(60.0 * k, 2.0 * k);
+            assert_eq!(mark, [0, 255, 0, 255], "big {big}");
+            for (x, y) in [(img.w as f32 - 2.0, img.h as f32 - 2.0), (img.w as f32 / 2.0, img.h as f32 / 2.0), (5.0, img.h as f32 - 5.0)] {
+                let (now, was) = at(x, y);
+                assert_eq!(now, was, "big {big}: ({x}, {y}) changed");
+            }
+            // (on a backdrop, its see-through margin shows the ground, not white)
+            o.marks.clear();
+            o.backdrop = Some(backdrop::Choice { kind: 0, pad: 1 });
+            assert!(!o.clear());
+            let out = o.picture(true).unwrap();
+            let p = (out.w - img.w) / 2;
+            let j = (((p + img.h / 2) * out.w + p + 2) * 4) as usize;
+            assert!(out.px[j..j + 3] != [255, 255, 255] && out.px[j + 3] == 255, "big {big}: {:?}", &out.px[j..j + 4]);
+            o.backdrop = Some(backdrop::Choice { kind: backdrop::CLEAR, pad: 1 });
+            let out = o.picture(true).unwrap();
+            assert!(o.clear() && out.px[(((p + 2) * out.w + p + 2) * 4 + 3) as usize] < 255);
+        }
+        // (an opaque picture is as it always was: not see-through, from the screen it lies on)
+        let o = open(&pic(640, 400));
+        assert!(!o.clear() && o.laid.as_ref().is_some_and(|p| !p.clear && p.seen.is_none()));
     }
 
     #[test]

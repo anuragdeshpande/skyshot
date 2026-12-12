@@ -94,17 +94,85 @@ pub struct Spec {
 
 /// The margin of a picture of w x h at `scale`: a part of its shorter side (4, 8, 14 per cent),
 /// and never less than 12, 24 or 40 units, so that a small picture has a margin to speak of.
+/// That least margin grows with the screen's scaling only as far as the picture's shorter side
+/// (or the least at 100 %): a sliver of a picture is not lost in a sea of margin.
 pub fn pad_px(pad: u8, w: u32, h: u32, scale: f32) -> u32 {
     let (part, least) = [(0.04, 12.0), (0.08, 24.0), (0.14, 40.0)][pad.min(2) as usize];
-    (w.min(h) as f32 * part).max(least * scale).round().max(1.0) as u32
+    let short = w.min(h) as f32;
+    let least = (least * scale).min(short.max(least));
+    (short * part).max(least).round().max(1.0) as u32
 }
 
 /// How a picture of w x h lies on a backdrop with the margin `pad`, at `scale`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn spec(pad: u8, w: u32, h: u32, scale: f32) -> Spec {
+    spec_at(pad, w, h, scale, scale)
+}
+
+/// The same with the margin at `scale` and the corners and the shadow at `look`: a picture
+/// marked up again that is shown smaller has them as they look on the screen, and its margin
+/// as any picture of its size has it (a long page shown at a fiftieth of its size would
+/// otherwise get a margin fifty times as wide, and gigabytes for it).
+pub fn spec_at(pad: u8, w: u32, h: u32, scale: f32, look: f32) -> Spec {
     let p = pad_px(pad, w, h, scale);
     // (the shadow ends inside the margin: three and a half times its softness, with its drop)
-    let sigma = (p as f32 / 3.6).min(18.0 * scale).max(1.0);
-    Spec { pad: p, radius: (10.0 * scale).min(w.min(h) as f32 / 6.0), sigma, drop: sigma * 0.45, dark: 0.34 }
+    let sigma = (p as f32 / 3.6).min(18.0 * look).max(1.0);
+    Spec { pad: p, radius: (10.0 * look).min(w.min(h) as f32 / 6.0), sigma, drop: sigma * 0.45, dark: 0.34 }
+}
+
+/// The same spec for the picture made `d` times as large (smaller, for d < 1): for the result
+/// shown smaller, made at the size it is seen.
+pub fn spec_scaled(s: &Spec, d: f32) -> Spec {
+    if d == 1.0 {
+        return *s;
+    }
+    Spec { pad: (s.pad as f32 * d).round() as u32, radius: s.radius * d, sigma: (s.sigma * d).max(0.25), drop: s.drop * d, dark: s.dark }
+}
+
+/// The most bytes a backdrop may take while it is made (the picture on it, and for a shape the
+/// two sheets of its shadow): a gigabyte. Past it, the picture is not made, and stays open.
+pub const BUDGET: u64 = 1 << 30;
+
+/// What is said when it is not made.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const TOO_LARGE: (&str, &str) = ("Picture too large for that backdrop", "It is still open: choose a smaller margin, or no backdrop.");
+
+#[cfg(test)]
+thread_local! {
+    /// For the tests: a smaller budget, to see a picture refused without gigabytes.
+    pub static BUDGET_MADE_UP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn budget() -> u64 {
+    #[cfg(test)]
+    if let Some(b) = BUDGET_MADE_UP.with(|b| b.get()) {
+        return b;
+    }
+    BUDGET
+}
+
+/// The bytes that a picture of w x h on a backdrop `s` takes while it is made: the result
+/// (four bytes a pixel), and for a shape (`shaped`) the two sheets of its shadow. None when it
+/// cannot even be counted, or a side is longer than a picture can be.
+pub fn bytes(w: u32, h: u32, s: &Spec, shaped: bool) -> Option<u64> {
+    let (gw, gh) = ((w as u64).checked_add(2 * s.pad as u64)?, (h as u64).checked_add(2 * s.pad as u64)?);
+    if gw > i32::MAX as u64 || gh > i32::MAX as u64 {
+        return None;
+    }
+    gw.checked_mul(gh)?.checked_mul(if shaped { 6 } else { 4 })
+}
+
+/// Whether a picture of w x h on the backdrop `s` may be made: within the budget.
+pub fn fits(w: u32, h: u32, s: &Spec, shaped: bool) -> bool {
+    bytes(w, h, s, shaped).is_some_and(|b| b <= budget())
+}
+
+/// A sheet of `n` bytes, all 0; None (and nothing taken) when there is not that much memory.
+fn sheet(n: usize) -> Option<Vec<u8>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    v.resize(n, 0);
+    Some(v)
 }
 
 /// How a window lies on nothing: its own corners (`radius` pixels, 0 for square ones) and a
@@ -141,13 +209,13 @@ fn soft_bar(n: u32, a: f32, b: f32, sigma: f32) -> Vec<u32> {
 }
 
 /// Blurs a sheet of w x h bytes with a box of `r` pixels to each side, three times over: as
-/// good as a bell curve.
-fn blur(a: &mut Vec<u8>, w: usize, h: usize, r: usize) {
+/// good as a bell curve. None when there is no memory for it.
+fn blur(a: &mut [u8], w: usize, h: usize, r: usize) -> Option<()> {
     if r == 0 || w == 0 || h == 0 {
-        return;
+        return Some(());
     }
     let n = (2 * r + 1) as u32;
-    let mut b = vec![0u8; a.len()];
+    let mut b = sheet(a.len())?;
     for _ in 0..3 {
         // (along the rows)
         for y in 0..h {
@@ -187,6 +255,7 @@ fn blur(a: &mut Vec<u8>, w: usize, h: usize, r: usize) {
             }
         }
     }
+    Some(())
 }
 
 const BAYER: [[u16; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
@@ -194,12 +263,16 @@ const BAYER: [[u16; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15,
 /// The ground for a picture of w x h, with the picture's shadow on it and the picture itself
 /// not yet: (w + 2 pad) x (h + 2 pad). `mask` is the picture's own shape (a freeform area's
 /// alpha, w x h); without it the picture is the whole rounded rectangle, and what it will
-/// cover is left unshaded.
-pub fn ground(w: u32, h: u32, mask: Option<&[u8]>, s: &Spec, fill: Fill) -> Image {
+/// cover is left unshaded. None, before anything is taken, when it would not fit the budget
+/// (`fits`), and when the memory is not there.
+pub fn ground(w: u32, h: u32, mask: Option<&[u8]>, s: &Spec, fill: Fill) -> Option<Image> {
+    if !fits(w, h, s, mask.is_some()) {
+        return None;
+    }
     let p = s.pad as usize;
     let (pw, ph) = (w as usize, h as usize);
     let (gw, gh) = (pw + 2 * p, ph + 2 * p);
-    let mut px = vec![0u8; gw * gh * 4];
+    let mut px = sheet(gw * gh * 4)?;
     let bgr = |c: u32| [c as u8, (c >> 8) as u8, (c >> 16) as u8, 255];
     match fill {
         Fill::Grad(c0, c1) => {
@@ -253,7 +326,7 @@ pub fn ground(w: u32, h: u32, mask: Option<&[u8]>, s: &Spec, fill: Fill) -> Imag
         Some(m) if m.len() == pw * ph => {
             // The shadow of the shape itself: its alpha, moved down and blurred.
             let drop = s.drop.round() as usize;
-            let mut a = vec![0u8; gw * gh];
+            let mut a = sheet(gw * gh)?;
             for y in 0..ph {
                 let ty = y + p + drop;
                 if ty < gh {
@@ -262,7 +335,7 @@ pub fn ground(w: u32, h: u32, mask: Option<&[u8]>, s: &Spec, fill: Fill) -> Imag
             }
             // (three boxes of this reach are as soft as a bell curve of `sigma`)
             let r = (((4.0 * s.sigma * s.sigma + 1.0).sqrt() - 1.0) / 2.0).round().max(1.0) as usize;
-            blur(&mut a, gw, gh, r);
+            blur(&mut a, gw, gh, r)?;
             for (q, v) in px.chunks_exact_mut(4).zip(&a) {
                 shade(q, (*v as u32 * dark + 127) / 255);
             }
@@ -297,7 +370,7 @@ pub fn ground(w: u32, h: u32, mask: Option<&[u8]>, s: &Spec, fill: Fill) -> Imag
             }
         }
     }
-    Image { w: gw as u32, h: gh as u32, px }
+    Some(Image { w: gw as u32, h: gh as u32, px })
 }
 
 /// One pixel of the picture laid over one of the ground: `a` of it (0 to 255).
@@ -360,16 +433,19 @@ fn alpha_of(img: &Image) -> Vec<u8> {
 /// The picture on its backdrop: larger by the margin on every side, the picture inside it
 /// pixel for pixel, its corners rounded and its shadow under it. `shaped`: a freeform area,
 /// whose shadow follows its outline. With `Fill::Clear` everything around the picture is
-/// see-through but the shadow.
-pub fn frame(img: &Image, shaped: bool, s: &Spec, fill: Fill) -> Image {
+/// see-through but the shadow. None when it would take more than the budget (`fits`).
+pub fn frame(img: &Image, shaped: bool, s: &Spec, fill: Fill) -> Option<Image> {
+    if !fits(img.w, img.h, s, shaped) {
+        return None;
+    }
     let mask = shaped.then(|| alpha_of(img));
-    let mut out = ground(img.w, img.h, mask.as_deref(), s, fill);
+    let mut out = ground(img.w, img.h, mask.as_deref(), s, fill)?;
     put(&mut out, img, s, shaped);
-    out
+    Some(out)
 }
 
 /// A window with its corners rounded by `radius` pixels and a soft shadow, on nothing.
-pub fn window(img: &Image, radius: f32, scale: f32) -> Image {
+pub fn window(img: &Image, radius: f32, scale: f32) -> Option<Image> {
     frame(img, false, &window_spec(radius.min(img.w.min(img.h) as f32 / 2.0), scale), Fill::Clear)
 }
 
@@ -493,9 +569,22 @@ pub struct Kept {
 
 impl Overlay {
     /// How many pixels of what goes out make one unit: the screen's scaling, times how much
-    /// larger than shown a picture marked up again is.
+    /// larger than shown a picture marked up again is (for the corners and the shadow: they
+    /// look on the screen as on any capture).
     fn back_scale(&self) -> f32 {
         self.scale * self.laid_whole().map(|(_, kx, _)| kx).unwrap_or(1.0)
+    }
+
+    /// How a picture of w x h that goes out lies on the backdrop `c`: its margin by the
+    /// screen's scaling alone (`spec_at`), its corners and shadow as they look.
+    fn back_spec(&self, c: Choice, w: u32, h: u32) -> Spec {
+        spec_at(c.pad, w, h, self.scale, self.back_scale())
+    }
+
+    /// Whether what goes out has see-through pixels of its own, that a backdrop lays by their
+    /// alpha: a freeform area, a see-through picture marked up again.
+    fn see_through(&self) -> bool {
+        self.shaped() || self.laid_clear()
     }
 
     /// The selection is a window that was picked by a click on it while it was lit, and such
@@ -513,24 +602,42 @@ impl Overlay {
     /// area without a backdrop, a see-through backdrop, a window with its shadow. Such a
     /// picture is copied and saved as a PNG with alpha, and laid on white for whatever has no
     /// use for see-through pixels (`output::on_white`).
+    /// A picture marked up again that has see-through pixels keeps them (laid.rs).
     pub fn clear(&self) -> bool {
         match self.backdrop {
             Some(c) => c.kind == CLEAR,
-            None => self.shaped() || self.win_shadow().is_some(),
+            None => self.see_through() || self.win_shadow().is_some(),
         }
     }
 
     /// The picture as it goes out: on its backdrop when one is chosen, with its shadow when it
-    /// is a window that gets one, else as it is.
+    /// is a window that gets one, else as it is. (One that would take more than the budget is
+    /// given back plain: what goes out from a host is made by `picture_out`, which says so.)
     pub(super) fn dressed(&self, img: Image) -> Image {
-        if let Some(c) = self.backdrop {
-            let s = spec(c.pad, img.w, img.h, self.back_scale());
-            return frame(&img, self.shaped(), &s, fill_of(c.kind, theme() == 1));
-        }
-        match self.win_shadow() {
-            Some(r) => window(&img, r, self.scale),
-            None => img,
-        }
+        self.dress(img).unwrap_or_else(|img| img)
+    }
+
+    /// The same, or the plain picture back when its backdrop (or shadow) would take more than
+    /// the budget (`fits`) or the memory is not there.
+    fn dress(&self, img: Image) -> Result<Image, Image> {
+        let made = if let Some(c) = self.backdrop {
+            let s = self.back_spec(c, img.w, img.h);
+            frame(&img, self.see_through(), &s, fill_of(c.kind, theme() == 1))
+        } else {
+            match self.win_shadow() {
+                Some(r) => window(&img, r, self.scale),
+                None => return Ok(img),
+            }
+        };
+        made.ok_or(img)
+    }
+
+    /// What goes out (copied, saved, pinned, printed): `picture(true)`, made once. None when
+    /// there is no picture, or its backdrop would take more than the budget: then nothing goes
+    /// out and the picture stays open, to be told so (`TOO_LARGE`) and given a smaller margin.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn picture_out(&self) -> Option<Image> {
+        self.dress(self.picture_bare(true)?).ok()
     }
 
     /// How much larger than the area the picture that goes out is on every side, in pixels:
@@ -595,7 +702,7 @@ impl Overlay {
     /// Opens Backdrop's choices and keeps them open (its key): on the ring, opened first if it
     /// is away, or in the toolbar's row; the keys are on the choice in use.
     pub fn backdrop_open(&mut self) {
-        if !BACKDROPS || self.sel.is_none() || self.count.is_some() {
+        if !BACKDROPS || self.back_area().is_none() || self.count.is_some() {
             return;
         }
         if self.ring_mode() {
@@ -617,11 +724,13 @@ impl Overlay {
     }
 
     /// The part of the selection that is a picture (kept to the screen), and the size of what
-    /// goes out before its backdrop.
+    /// goes out before its backdrop. Any area of a pixel or more has one: the choices, the
+    /// result shown and what goes out all go by this (a sliver 3 pixels wide shows the backdrop
+    /// it goes out with).
     fn back_area(&self) -> Option<(R, u32, u32)> {
         let s = self.sel?;
         let s = R { l: s.l.clamp(0, self.shot.w), t: s.t.clamp(0, self.shot.h), r: s.r.clamp(0, self.shot.w), b: s.b.clamp(0, self.shot.h) };
-        if s.w() < 4 || s.h() < 4 {
+        if s.w() < 1 || s.h() < 1 {
             return None;
         }
         let (w, h) = self.laid_whole().map(|(p, _, _)| (p.full.w, p.full.h)).unwrap_or((s.w() as u32, s.h() as u32));
@@ -631,21 +740,28 @@ impl Overlay {
     /// How the backdrop shows now; None while it does not: none chosen, the area still being
     /// drawn or resized, or (where it would be shown smaller) something being drawn.
     pub fn back_view(&self) -> Option<(Choice, View)> {
-        let c = self.backdrop?;
         if self.words.is_some() || self.text || self.video || self.count.is_some() || matches!(self.drag, Drag::New { .. } | Drag::Lasso | Drag::Resize { .. }) {
             return None;
         }
+        let (c, v) = self.back_geom()?;
+        // (shown smaller, the marks are part of the picture shown: while one is being made or
+        // changed the plain picture is there, at its own size, under the pointer)
+        if matches!(v, View::Whole(_)) && (self.tool != Tool::None || !matches!(self.drag, Drag::None) || self.typing.is_some() || self.selected.is_some() || self.cur.is_some() || self.cur_blur.is_some() || self.cur_pen.is_some() || self.dropper) {
+            return None;
+        }
+        Some((c, v))
+    }
+
+    /// Where the backdrop chosen shows, whatever is being done: around the selection, or all of
+    /// it smaller, in a rectangle.
+    fn back_geom(&self) -> Option<(Choice, View)> {
+        let c = self.backdrop?;
         let (s, w, h) = self.back_area()?;
-        let p = pad_px(c.pad, w, h, self.back_scale()) as i32;
+        let p = self.back_spec(c, w, h).pad as i32;
         let m = self.monitor_of(s);
         let same = (w as i32, h as i32) == (s.w(), s.h());
         if same && s.l - p >= m.l && s.t - p >= m.t && s.r + p <= m.r && s.b + p <= m.b {
             return Some((c, View::Around));
-        }
-        // (shown smaller, the marks are part of the picture shown: while one is being made or
-        // changed the plain picture is there, at its own size, under the pointer)
-        if self.tool != Tool::None || !matches!(self.drag, Drag::None) || self.typing.is_some() || self.selected.is_some() || self.cur.is_some() || self.cur_blur.is_some() || self.cur_pen.is_some() || self.dropper {
-            return None;
         }
         // (as large as it is shown: by how much the picture is, times what makes it fit)
         let d = s.w() as f64 / w as f64;
@@ -665,10 +781,22 @@ impl Overlay {
             View::Whole(r) => Some(r),
             View::Around => {
                 let (s, w, h) = self.back_area()?;
-                let p = pad_px(c.pad, w, h, self.back_scale()) as i32;
+                let p = self.back_spec(c, w, h).pad as i32;
                 Some(R { l: s.l - p, t: s.t - p, r: s.r + p, b: s.b + p })
             }
         }
+    }
+
+    /// Where what goes out shows on the overlay, when that is not at its own size where it
+    /// lies: the result shown smaller, or a picture marked up again that is shown smaller. The
+    /// card's flight starts there, from what was seen (what goes out keeps its full size).
+    /// None where it shows at its own size.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn shown_out(&self) -> Option<R> {
+        if let Some((_, View::Whole(r))) = self.back_geom() {
+            return Some(r);
+        }
+        self.laid_whole().map(|(p, _, _)| p.rect)
     }
 
     /// The ground as the overlay shows it: see-through is shown as light squares.
@@ -699,15 +827,23 @@ impl Overlay {
         if let Some(k) = self.back_kept.borrow().as_ref().filter(|k| k.key == key) {
             return Some(k.clone());
         }
-        let sp = spec(c.pad, w, h, self.back_scale());
+        let sp = self.back_spec(c, w, h);
         let fill = self.back_fill(c);
         let kept = match v {
             View::Around => {
-                let mask = self.outline().and_then(|pts| outline_cover(&pts, -(s.l as f32), -(s.t as f32), w, h));
-                Kept { key, img: ground(w, h, mask.as_deref(), &sp, fill), spec: sp, mask }
+                // (the shape of a freeform area; a see-through picture marked up again has its
+                // own alpha for one)
+                let mask = self.outline().and_then(|pts| outline_cover(&pts, -(s.l as f32), -(s.t as f32), w, h)).or_else(|| self.laid_alpha());
+                Kept { key, img: ground(w, h, mask.as_deref(), &sp, fill)?, spec: sp, mask }
             }
             View::Whole(r) => {
-                let whole = frame(&self.picture_bare(true)?, self.shaped(), &sp, fill);
+                // (made at the size the picture is seen, not at the size it goes out: a long
+                // page shown smaller costs what the screen shows of it)
+                let (bare, d) = match self.laid_seen() {
+                    Some(seen) => seen,
+                    None => (self.picture_bare(true)?, 1.0),
+                };
+                let whole = frame(&bare, self.see_through(), &spec_scaled(&sp, d), fill)?;
                 Kept { key, img: smaller(&whole, r.w() as u32, r.h() as u32), spec: sp, mask: None }
             }
         };
@@ -841,7 +977,7 @@ mod tests {
         let img = pic(800, 600);
         for (pad, p) in [(0u8, 24u32), (1, 48), (2, 84)] {
             for kind in 0..KINDS {
-                let out = frame(&img, false, &spec(pad, 800, 600, 1.0), fill_of(kind, false));
+                let out = frame(&img, false, &spec(pad, 800, 600, 1.0), fill_of(kind, false)).unwrap();
                 assert_eq!((out.w, out.h), (800 + 2 * p, 600 + 2 * p), "{} {}", NAMES[kind as usize], PADS[pad as usize]);
             }
         }
@@ -852,8 +988,8 @@ mod tests {
         let img = pic(800, 600);
         let s = spec(1, 800, 600, 1.0);
         let p = s.pad;
-        let plain = ground(800, 600, None, &s, fill_of(0, false));
-        let out = frame(&img, false, &s, fill_of(0, false));
+        let plain = ground(800, 600, None, &s, fill_of(0, false)).unwrap();
+        let out = frame(&img, false, &s, fill_of(0, false)).unwrap();
         // (solid everywhere on a gradient)
         assert!(out.px.chunks_exact(4).all(|q| q[3] == 255));
         // (inside the rounding: the picture's own pixels, at their place)
@@ -876,7 +1012,7 @@ mod tests {
         for pad in 0..3u8 {
             let s = spec(pad, 800, 600, 1.0);
             let p = s.pad;
-            let out = frame(&img, false, &s, Fill::Clear);
+            let out = frame(&img, false, &s, Fill::Clear).unwrap();
             // (the picture is solid, its corner see-through but for the shadow under it)
             assert_eq!(at(&out, p + 400, p + 300)[3], 255);
             assert!(at(&out, p, p)[3] < 120, "{:?}", at(&out, p, p));
@@ -906,7 +1042,7 @@ mod tests {
         }
         let s = spec(1, 400, 300, 1.0);
         let p = s.pad;
-        let out = frame(&img, true, &s, Fill::Clear);
+        let out = frame(&img, true, &s, Fill::Clear).unwrap();
         assert_eq!(at(&out, p + 100, p + 150)[3], 255);
         // (just right of the shape's edge: its shadow; far right, where the rectangle would
         // still be: nothing)
@@ -914,13 +1050,13 @@ mod tests {
         assert!(near > 10 && near < 128, "{near}");
         assert_eq!(at(&out, p + 380, p + 150)[3], 0);
         // (on a gradient the same picture is solid all over)
-        assert!(frame(&img, true, &s, fill_of(2, false)).px.chunks_exact(4).all(|q| q[3] == 255));
+        assert!(frame(&img, true, &s, fill_of(2, false)).unwrap().px.chunks_exact(4).all(|q| q[3] == 255));
     }
 
     #[test]
     fn a_window_gets_its_own_corners_and_a_shadow_on_nothing() {
         let img = pic(640, 480);
-        let out = window(&img, 8.0, 1.0);
+        let out = window(&img, 8.0, 1.0).unwrap();
         let p = window_spec(8.0, 1.0).pad;
         assert_eq!((out.w, out.h), (640 + 2 * p, 480 + 2 * p));
         assert_eq!(at(&out, p + 320, p + 240), at(&img, 320, 240));
@@ -929,7 +1065,7 @@ mod tests {
         assert!(at(&out, p + 320, p + 480 + 2)[3] > 20);
         assert!(at(&out, 0, 0)[3] <= 3 && at(&out, out.w / 2, out.h - 1)[3] <= 3);
         // (a square window, as on Windows 10: every pixel of it, to the corner)
-        let sq = window(&img, 0.0, 1.0);
+        let sq = window(&img, 0.0, 1.0).unwrap();
         assert_eq!(at(&sq, p, p), at(&img, 0, 0));
     }
 
@@ -1058,7 +1194,7 @@ mod tests {
             }
             assert!(same > 600 * 400 - 400);
             // (and the mark that reaches the corner is cut by the rounding, as the picture is)
-            let ground = ground(600, 400, None, &spec(pad, 600, 400, 1.0), fill_of(1, false));
+            let ground = ground(600, 400, None, &spec(pad, 600, 400, 1.0), fill_of(1, false)).unwrap();
             assert_eq!(at(&out, p, p), at(&ground, p, p));
             // (what is read, the text of the area, never wears it)
             assert!(o.picture(false).unwrap().px == plain.px);
@@ -1203,6 +1339,150 @@ mod tests {
         o.rbutton_up(500, 400);
         assert_eq!(o.win_shadow(), Some(0.0));
         crate::config::update(|c| c.window_shadow = false);
+    }
+
+    /// A long page marked up again is shown at a sliver of its size: its margin is that of a
+    /// picture of its own size, not grown by how much smaller it shows (480 x 60,000 shown 80
+    /// times smaller asked for 3,200 pixels on every side, 1.7 GB). And what would still pass
+    /// the budget is refused before anything is taken.
+    #[test]
+    fn a_long_page_gets_a_margin_of_its_size_within_a_budget() {
+        // (the audit's pages: Large, at 100 % and at 200 %)
+        assert_eq!(pad_px(2, 480, 60_000, 1.0), 67);
+        assert_eq!(pad_px(2, 480, 120_000, 2.0), 80);
+        assert!(fits(480, 60_000, &spec(2, 480, 60_000, 1.0), false));
+        assert!(bytes(480, 120_000, &spec(2, 480, 120_000, 2.0), false).unwrap() < 400 << 20);
+        // (the old margin of 3,200 pixels: over the budget, refused before it is made)
+        let old = Spec { pad: 3200, ..spec(2, 480, 60_000, 1.0) };
+        assert!(!fits(480, 60_000, &old, false));
+        assert!(bytes(u32::MAX, u32::MAX, &old, true).is_none());
+        // (the least margin grows with the scaling, but not past the picture's shorter side)
+        assert_eq!(pad_px(1, 3, 100, 2.0), 24);
+        assert_eq!(pad_px(1, 100, 100, 2.0), 48);
+        assert_eq!(pad_px(1, 3, 100, 1.0), 24);
+        // A page shown about eight times smaller: its margin is its own, and the result shown
+        // is made at the size it is seen.
+        let img = pic(200, 8000);
+        let mut o = Overlay::with_picture(shot(), img.clone(), R { l: 0, t: 0, r: 1600, b: 952 }, 1.0, Vec::new(), vec![SCREEN], COLORS[0], 5.0);
+        o.ring = None;
+        o.backdrop = Some(Choice { kind: 0, pad: 2 });
+        assert!(o.back_scale() > 8.0);
+        let out = o.picture_out().expect("what goes out");
+        assert_eq!((out.w, out.h), (200 + 80, 8000 + 80));
+        assert_eq!(at(&out, 40 + 100, 40 + 4000)[..3], at(&img, 100, 4000)[..3]);
+        let Some((c, View::Whole(r))) = o.back_view() else { panic!("{:?}", o.back_view()) };
+        let kept = o.back_picture(c, View::Whole(r)).unwrap();
+        assert!(kept.img.w <= r.w() as u32 && kept.img.h <= r.h() as u32 && kept.img.h + 2 >= r.h() as u32, "{r:?} {} x {}", kept.img.w, kept.img.h);
+    }
+
+    /// A backdrop that would take more than the budget is not made: nothing goes out, and the
+    /// picture stays as it was, to be given a smaller margin.
+    #[test]
+    fn a_backdrop_over_the_budget_leaves_the_picture_open() {
+        let img = pic(640, 400);
+        let mut o = Overlay::with_picture(shot(), img.clone(), SCREEN, 1.0, Vec::new(), vec![SCREEN], COLORS[0], 5.0);
+        let rect = o.sel.unwrap();
+        o.backdrop = Some(Choice { kind: 1, pad: 2 });
+        assert!(o.picture_out().is_some());
+        BUDGET_MADE_UP.with(|b| b.set(Some(1 << 20)));
+        assert!(frame(&img, false, &spec(2, 640, 400, 1.0), Fill::Clear).is_none());
+        assert!(o.picture_out().is_none(), "made past the budget");
+        assert!(o.sel == Some(rect) && o.laid.is_some() && o.backdrop.is_some());
+        assert!(o.picture(false).unwrap().px == img.px, "the picture itself is still there");
+        // (a smaller margin, or none, goes out again)
+        o.backdrop = None;
+        assert!(o.picture_out().unwrap().px == img.px);
+        BUDGET_MADE_UP.with(|b| b.set(None));
+    }
+
+    /// A sliver of a selection (1 to 4 pixels wide) shows the backdrop it goes out with, and so
+    /// does a picture shown so much smaller that it is a sliver on the screen.
+    #[test]
+    fn a_sliver_shows_the_backdrop_it_goes_out_with() {
+        for w in [1, 2, 3, 4, 5, 10] {
+            let mut o = ov(Vec::new());
+            o.animate = false;
+            o.ring = None;
+            let sel = R { l: 700, t: 400, r: 700 + w, b: 500 };
+            o.sel = Some(sel);
+            o.key_down(Key::Letter(b'B'), true, false);
+            assert!(o.backdrop.is_some() || o.chips_of() == Some(Btn::Backdrop) || o.row_cmd == Some(Btn::Backdrop), "{w}: the choices did not open");
+            o.backdrop = Some(Choice { kind: 0, pad: 1 });
+            assert_eq!(o.back_view().map(|v| v.1), Some(View::Around), "{w}: not shown");
+            let out = o.picture(true).unwrap();
+            assert_eq!((out.w, out.h), (w as u32 + 48, 148), "{w}");
+            let mut frame = vec![0u8; 1600 * 1000 * 4];
+            o.compose(&mut frame, o.bounds());
+            // (the margin on the overlay is the margin that goes out)
+            for (x, y) in [(700 - 20, 450), (700 + w + 10, 430), (700 - 5, 470), (700 + w + 3, 410)] {
+                let i = ((y * 1600 + x) * 4) as usize;
+                assert_eq!(frame[i..i + 3], at(&out, (x - 700 + 24) as u32, (y - 400 + 24) as u32)[..3], "{w}: ({x}, {y})");
+            }
+        }
+        // (a picture shown two pixels wide)
+        let o = {
+            let mut o = Overlay::with_picture(shot(), pic(10, 4000), R { l: 0, t: 0, r: 1600, b: 952 }, 1.0, Vec::new(), vec![SCREEN], COLORS[0], 5.0);
+            o.ring = None;
+            o.backdrop = Some(Choice { kind: 0, pad: 1 });
+            o
+        };
+        assert!(o.sel.unwrap().w() < 4);
+        let Some((c, v @ View::Whole(r))) = o.back_view() else { panic!("{:?}", o.back_view()) };
+        assert!(r.w() > o.sel.unwrap().w() && r.h() > 500 && r.l >= 0 && r.t >= 0 && r.r <= 1600 && r.b <= 1000, "{r:?}");
+        assert!(o.back_picture(c, v).is_some());
+        assert_eq!(o.picture(true).map(|i| (i.w, i.h)), Some((10 + 48, 4000 + 2 * pad_px(1, 10, 4000, 1.0))));
+    }
+
+    /// What goes out from the host is made once (`picture_out`), and is what `picture(true)`
+    /// gives, byte for byte: a freeform area, a see-through backdrop, a window with its shadow.
+    #[test]
+    fn what_goes_out_is_made_once_and_is_the_same_picture() {
+        let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut o = ov(Vec::new());
+        drag(&mut o, SEL);
+        o.marks.push(Mark::Arrow(Arrow::new(450.0, 300.0, 700.0, 500.0, COLORS[0], 5.0)));
+        o.backdrop = Some(Choice { kind: CLEAR, pad: 1 });
+        let (a, b) = (o.picture_out().unwrap(), o.picture(true).unwrap());
+        assert!(o.clear() && a.px == b.px && (a.w, a.h) == (b.w, b.h));
+        o.backdrop = Some(Choice { kind: 3, pad: 0 });
+        assert!(o.picture_out().unwrap().px == o.picture(true).unwrap().px);
+        let win = R { l: 300, t: 200, r: 900, b: 700 };
+        let mut o = ov(vec![win]);
+        o.win_round = vec![(win, 8.0)];
+        crate::config::update(|c| c.window_shadow = true);
+        o.mouse_move(500, 400);
+        o.rbutton_up(500, 400);
+        let (a, b) = (o.picture_out().unwrap(), o.picture(true).unwrap());
+        crate::config::update(|c| c.window_shadow = false);
+        assert!(a.px == b.px && a.w == 600 + 2 * window_spec(8.0, 1.0).pad);
+    }
+
+    /// A picture marked up again that is shown smaller flies to its card from where it is seen,
+    /// at the size it is seen (2400 x 1200 shown at 1200 x 600 started at 2400 x 1200).
+    #[test]
+    fn a_picture_shown_smaller_flies_from_where_it_is_seen() {
+        let area = R { l: 0, t: 0, r: 1200, b: 800 };
+        let mut o = Overlay::with_picture(shot(), pic(2400, 1200), area, 1.0, Vec::new(), vec![SCREEN], COLORS[0], 5.0);
+        let rect = o.sel.unwrap();
+        assert_eq!(rect, R { l: 0, t: 100, r: 1200, b: 700 });
+        assert_eq!(o.shown_out(), Some(rect));
+        let to = [1300.0, 820.0, 230.0, 115.0];
+        let f = crate::ui::thumb::flight(o.shown_out().map(|r| [r.l as f32, r.t as f32, r.w() as f32, r.h() as f32]), (2400, 1200), to, false).unwrap();
+        assert_eq!(f.from, [0.0, 100.0, 1200.0, 600.0]);
+        assert_eq!(f.at(crate::ui::thumb::FLY_MS as f32), to);
+        assert_eq!(o.picture(true).map(|i| (i.w, i.h)), Some((2400, 1200)), "what goes out keeps its size");
+        // (with a backdrop: from the result shown smaller, about the picture's middle)
+        o.backdrop = Some(Choice { kind: 0, pad: 1 });
+        let r = o.shown_out().unwrap();
+        assert_eq!(o.back_view().map(|v| v.1), Some(View::Whole(r)));
+        assert!(r.l >= rect.l && r.r <= rect.r && r.t >= rect.t && r.b <= rect.b && r.w() > 1000, "{r:?}");
+        assert!(((r.l + r.r) / 2 - 600).abs() <= 1 && ((r.t + r.b) / 2 - 400).abs() <= 1, "{r:?}");
+        // (an area at its own size flies from where it lies: the host's own place for it)
+        let mut plain = ov(Vec::new());
+        drag(&mut plain, SEL);
+        assert_eq!(plain.shown_out(), None);
+        plain.backdrop = Some(Choice { kind: 0, pad: 1 });
+        assert_eq!(plain.shown_out(), None);
     }
 
     /// How long the backdrop takes at 200 % on a 4K screen: a frame of the overlay with it

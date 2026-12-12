@@ -911,44 +911,93 @@ pub fn open_text() {
 }
 
 pub fn open(video: bool) {
-    open_with(video, false, None, None);
+    let _ = open_with(video, false, None, None);
+}
+
+/// Why the overlay did not open on a picture (`try_open_picture`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refused {
+    /// The picture has no pixels.
+    Empty,
+    /// The overlay is open already, or a recording or a page is being taken.
+    Busy,
+    /// The screen could not be captured.
+    Screen,
+    /// Its window could not be made.
+    Window,
+}
+
+impl Refused {
+    /// What is said when Mark up did not open (one note, from whoever asked: the overlay
+    /// itself says nothing for a picture).
+    pub fn words(self) -> &'static str {
+        match self {
+            Refused::Busy => "Finish the capture in progress first, then try again.",
+            _ => "That screenshot could not be opened. Try again.",
+        }
+    }
 }
 
 /// Opens the overlay on a picture captured earlier, to mark it up again (ui/laid.rs): it lies
 /// over the screen, in the middle of the free part of the monitor the pointer is on, selected,
 /// with the menu open on it. False when the overlay did not open (one is open already, or the
-/// screen could not be captured).
+/// screen could not be captured); nothing is said then (`try_open_picture` says why).
 pub fn open_picture(img: output::Image) -> bool {
-    if img.w == 0 || img.h == 0 || is_open() {
-        return false;
+    try_open_picture(img).is_ok()
+}
+
+/// The same, and when it did not open: why, and the picture back, untouched, for whatever it
+/// came from to keep (a card, the history: they stay for another try). Says nothing itself:
+/// the one who asked says it, once (`Refused::words`). Ok once the overlay is open on it.
+pub fn try_open_picture(img: output::Image) -> Result<(), (Refused, output::Image)> {
+    if img.w == 0 || img.h == 0 {
+        return Err((Refused::Empty, img));
     }
-    open_with(false, false, None, Some(img));
-    is_open()
+    if !can_open() {
+        return Err((Refused::Busy, img));
+    }
+    open_with(false, false, None, Some(img)).map_err(|(why, img)| (why, img.unwrap_or(output::Image { w: 0, h: 0, px: Vec::new() })))
+}
+
+/// Whether the overlay can open now: not while it is open, nor while a recording or a page is
+/// being taken (asked before what opens it steps aside, so that a refusal changes nothing).
+pub fn can_open() -> bool {
+    !(is_open() || crate::rec::active() || crate::scroll::active())
 }
 
 /// Opens the overlay from the right-click menu of the desktop or a folder, once that menu is off
 /// the screen (menucap.rs). `press`: what the left button did meanwhile, in screen pixels; the
 /// overlay goes on with it, so that an area begun too early is still the area dragged.
 pub fn open_from_menu(press: Option<Carried>) {
-    open_with(false, true, press, None);
+    let _ = open_with(false, true, press, None);
 }
 
-fn open_with(video: bool, menu: bool, press: Option<Carried>, picture: Option<output::Image>) {
-    if is_open() || crate::rec::active() || crate::scroll::active() {
-        return;
+/// Opens the overlay; on a picture marked up again when `picture` is given. When it does not
+/// open: why, and the picture back.
+fn open_with(video: bool, menu: bool, press: Option<Carried>, picture: Option<output::Image>) -> Result<(), (Refused, Option<output::Image>)> {
+    if !can_open() {
+        return Err((Refused::Busy, picture));
     }
     let cfg = config::get();
     let t0 = std::time::Instant::now();
+    // (a capture card that could not be kept out of captures steps aside while the screen is
+    // taken: thumb.rs)
+    let aside = super::thumb::step_aside();
     // (from the menu, the pointer is not drawn into the picture: while waiting it was the
     // selection cross of the window that listened, not the pointer the user had)
     // (nor over a picture that is marked up again: the pointer was on the history's window)
-    let Some(shot) = capture::capture(cfg.capture_cursor && !video && !menu && picture.is_none()) else {
+    let shot = capture::capture(cfg.capture_cursor && !video && !menu && picture.is_none());
+    if aside {
+        super::thumb::step_back();
+    }
+    let Some(shot) = shot else {
         // (said, as the Mac says it: the shortcut used to do nothing at all. Not in a test,
-        // where a made-up screen that cannot be read only means no picture)
-        if crate::test_env("SKYSHOT_SELFTEST_SCREEN").is_none() {
+        // where a made-up screen that cannot be read only means no picture; nor for a picture
+        // marked up again, whose card or history says it)
+        if crate::test_env("SKYSHOT_SELFTEST_SCREEN").is_none() && picture.is_none() {
             crate::notify("Skyshot", "The screen could not be captured.");
         }
-        return;
+        return Err((Refused::Screen, picture));
     };
     let t_capture = t0.elapsed();
     unsafe {
@@ -981,7 +1030,7 @@ fn open_with(video: bool, menu: bool, press: Option<Carried>, picture: Option<ou
             null_mut(),
         );
         if hwnd.is_null() {
-            return;
+            return Err((Refused::Window, picture));
         }
 
         let screen = GetDC(null_mut());
@@ -998,7 +1047,7 @@ fn open_with(video: bool, menu: bool, press: Option<Carried>, picture: Option<ou
         if dib.is_null() || bits.is_null() {
             DeleteDC(memdc);
             DestroyWindow(hwnd);
-            return;
+            return Err((Refused::Window, picture));
         }
         let old_bmp = SelectObject(memdc, dib);
         // Sized for the monitor the mouse is on (the tests render at the system's scaling).
@@ -1089,6 +1138,7 @@ fn open_with(video: bool, menu: bool, press: Option<Carried>, picture: Option<ou
             }
         }
     }
+    Ok(())
 }
 
 /// How round Windows draws the corners of a window, in pixels of its screen: 8 units from
@@ -1266,7 +1316,12 @@ fn perform(hwnd: HWND, act: Action) {
                 windows_sys::Win32::Graphics::Dwm::DwmFlush();
                 windows_sys::Win32::Graphics::Dwm::DwmFlush();
             }
+            // (and a capture card that could not be kept out of captures steps aside: thumb.rs)
+            let aside = super::thumb::step_aside();
             let shot = capture::capture(config::get().capture_cursor);
+            if aside {
+                super::thumb::step_back();
+            }
             OV.with(|o| {
                 if let Some(h) = o.borrow_mut().as_mut() {
                     if shot.map(|s| h.ov.retake(s)).unwrap_or(false) {
@@ -1307,29 +1362,47 @@ fn perform(hwnd: HWND, act: Action) {
         }
         _ => {}
     }
-    // The selection as a picture, with its marks or without them, and where it is on the screen.
-    // A freeform area comes laid on white: reading its text, pinning and printing it have no
-    // use for see-through pixels (copying and saving it keep them: `clear_cut`).
-    let cut = |marks: bool| {
+    // The selection as a picture without its marks, for its text to be read: a freeform area
+    // (and a see-through backdrop, a window with its shadow, a see-through picture marked up
+    // again: `clear`) comes laid on white, as reading has no use for see-through pixels.
+    let bare = || {
+        OV.with(|o| {
+            o.borrow().as_ref().map(|h| &h.ov).and_then(|ov| {
+                let img = ov.picture(false)?;
+                Some(if ov.clear() { output::on_white(&img) } else { img })
+            })
+        })
+    };
+    // What goes out, made once (`picture_out`): the picture with its marks, wearing its
+    // backdrop or a window's shadow, its see-through pixels kept (`clear`: copied and saved
+    // as a PNG with alpha, pinned so, laid on white only for what has no use for them); where
+    // it lies on the screen; and where it shows there, for its card to fly in from.
+    let made = || {
         OV.with(|o| {
             o.borrow().as_ref().map(|h| &h.ov).and_then(|ov| {
                 let s = ov.sel?;
-                let img = ov.picture(marks)?;
-                // (so does a see-through backdrop, and a window with its shadow: `clear`)
-                let img = if ov.clear() { output::on_white(&img) } else { img };
+                let img = ov.picture_out()?;
                 // (a freeform edge makes the picture larger on every side: it stands that much
                 // further out)
                 // (only that: a picture marked up again may be larger than it is shown)
                 // (a backdrop's margin and the room for a window's shadow do the same)
                 let pad = if ov.backdrop.is_none() && ov.shaped() { ((img.w as i32 - (s.r.min(ov.shot.w) - s.l.max(0))) / 2).max(0) } else { ov.outset() };
-                Some((img, s.l.max(0) + ov.shot.x - pad, s.t.max(0) + ov.shot.y - pad))
+                let (x, y) = (s.l.max(0) + ov.shot.x - pad, s.t.max(0) + ov.shot.y - pad);
+                // (a picture shown smaller flies from where it was seen, at the size it was
+                // seen; what goes out keeps its full size)
+                let from = ov.shown_out().map(|r| (r.l + ov.shot.x, r.t + ov.shot.y, r.w(), r.h())).unwrap_or((x, y, img.w as i32, img.h as i32));
+                Some(Made { clear: ov.clear(), img, x, y, from })
             })
         })
     };
-    // A freeform area with its see-through pixels, for copying and saving; None for a rectangle.
-    // (and whatever else goes out with see-through pixels: a see-through backdrop, a window
-    // with its shadow)
-    let clear_cut = || OV.with(|o| o.borrow().as_ref().map(|h| &h.ov).filter(|ov| ov.clear()).and_then(|ov| ov.picture(true)));
+    // Nothing made: there is no picture, or its backdrop is too large to be made. Then the
+    // picture stays open as it is, and the second is said.
+    let not_made = || {
+        if OV.with(|o| o.borrow().as_ref().is_some_and(|h| h.ov.backdrop.is_some() && h.ov.sel.is_some())) {
+            let (t, l) = crate::ui::overlay::backdrop::TOO_LARGE;
+            crate::notify(t, l);
+        }
+    };
     // The area of a capture that was completed (copied, saved, pinned): what "Repeat last
     // area" takes again. An area that was only selected and then closed is not one.
     let completed = || {
@@ -1343,7 +1416,7 @@ fn perform(hwnd: HWND, act: Action) {
         Action::Ocr => {
             // The text is read from the screen as it was, without the marks drawn over it; the
             // words found are shown on the picture, to be picked with the mouse.
-            let Some((img, _, _)) = cut(false) else { return };
+            let Some(img) = bare() else { return };
             unsafe {
                 SetCursor(LoadCursorW(null_mut(), IDC_WAIT));
             }
@@ -1370,7 +1443,7 @@ fn perform(hwnd: HWND, act: Action) {
         Action::Private => {
             // The text is read from the screen as it was (as for copying text); the private
             // details found get a blur each, and the overlay stays open to be checked.
-            let Some((img, _, _)) = cut(false) else { return };
+            let Some(img) = bare() else { return };
             unsafe {
                 SetCursor(LoadCursorW(null_mut(), IDC_WAIT));
             }
@@ -1430,17 +1503,14 @@ fn perform(hwnd: HWND, act: Action) {
             return;
         }
         Action::Pin => {
-            let Some((img, x, y)) = cut(true) else { return };
-            // (a freeform area is pinned with its outside see-through)
-            let clear = clear_cut();
-            let img = clear.clone().unwrap_or(img);
+            let Some(Made { img, clear, x, y, .. }) = made() else { return not_made() };
             if crate::pin::count() >= crate::ui::pin::MAX {
                 crate::notify("Skyshot", "Pin limit reached. Close a pinned picture and try again.");
                 return;
             }
             // (pinned first, then the overlay goes: a picture that could not be pinned is
-            // still open)
-            if !crate::pin::open_with(img, x, y, clear.is_some()) {
+            // still open) (a freeform area is pinned with its outside see-through)
+            if !crate::pin::open_with(img, x, y, clear) {
                 crate::notify("Skyshot", "The picture could not be pinned. It is still open.");
                 return;
             }
@@ -1450,8 +1520,10 @@ fn perform(hwnd: HWND, act: Action) {
         }
         Action::Print => {
             // The selection as it would be copied, with its marks; the overlay goes and
-            // Skyshot's print window opens on it (print.rs).
-            let Some((img, _, _)) = cut(true) else { return };
+            // Skyshot's print window opens on it (print.rs). (laid on white: paper has no
+            // see-through pixels)
+            let Some(Made { img, clear, .. }) = made() else { return not_made() };
+            let img = if clear { output::on_white(&img) } else { img };
             completed();
             close(hwnd);
             config::count(config::Counted::Shot);
@@ -1462,19 +1534,19 @@ fn perform(hwnd: HWND, act: Action) {
         }
         _ => {}
     }
-    let clear = clear_cut();
-    let Some((img, ax, ay)) = cut(true) else { return };
-    // (where the picture lies on the screen: its card flies in from there, thumb.rs)
-    let from = (ax, ay, img.w as i32, img.h as i32);
+    let Some(Made { img, clear, from, .. }) = made() else { return not_made() };
     match act {
         Action::Copy => {
             // (the picture stays open until it is on the clipboard: a copy that fails loses
             // nothing, and can be tried again)
-            // (kept for the thumbnail that says it was copied)
-            let shown = notify.then(|| clear.clone().unwrap_or_else(|| img.clone()));
-            let copied = match &clear {
-                Some(c) => copy_clear(c),
-                None => copy_out(img),
+            // (the same picture is the thumbnail's that says it was copied: a see-through one
+            // is copied from where it is, and then goes to the card)
+            let (copied, card) = if clear {
+                let ok = copy_clear(&img);
+                (ok, notify.then_some(img))
+            } else {
+                let card = notify.then(|| img.clone());
+                (copy_out(img), card)
             };
             if !copied {
                 crate::notify("Skyshot", "The screenshot could not be copied. It is still open: try again.");
@@ -1483,10 +1555,10 @@ fn perform(hwnd: HWND, act: Action) {
                 close(hwnd);
                 config::count(config::Counted::Shot);
                 super::thumb::fly_from(from.0, from.1, from.2, from.3);
-                match (shown, clear.is_some()) {
-                    (Some(img), true) => super::thumb::show_clear("Copied", img),
-                    (Some(img), false) => crate::shot_done("Copied", img),
-                    _ => {}
+                match card {
+                    Some(img) if clear => super::thumb::show_clear("Copied", img),
+                    Some(img) => crate::shot_done("Copied", img),
+                    None => {}
                 }
             }
         }
@@ -1498,12 +1570,7 @@ fn perform(hwnd: HWND, act: Action) {
             // Written beside its place and put there whole (a write that fails halfway leaves
             // no half file); and the picture stays open until it is saved, so that a save that
             // fails loses nothing.
-            let ok = match &clear {
-                Some(c) => output::encode_cut(c, ext, true),
-                None => output::encode_as(&img, ext),
-            }
-            .map(|d| config::write_safely(&path, &d))
-            .unwrap_or(false);
+            let ok = if clear { output::encode_cut(&img, ext, true) } else { output::encode_as(&img, ext) }.map(|d| config::write_safely(&path, &d)).unwrap_or(false);
             if !ok {
                 // (the empty file that held the name, if this save made it)
                 if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
@@ -1516,17 +1583,29 @@ fn perform(hwnd: HWND, act: Action) {
             close(hwnd);
             config::count(config::Counted::Shot);
             super::thumb::fly_from(from.0, from.1, from.2, from.3);
-            if notify && ext == "png" && clear.is_some() {
-                super::thumb::show_clear("Saved", clear.unwrap_or(img));
+            if notify && ext == "png" && clear {
+                super::thumb::show_clear("Saved", img);
             } else if notify && ext == "png" {
                 crate::shot_done("Saved", img);
             } else if notify {
-                // (a PDF: the same card in the corner, its buttons for the file)
-                super::thumb::show_pdf(img, &path);
+                // (a PDF: the same card in the corner, its buttons for the file; laid on white,
+                // as the PDF has it)
+                super::thumb::show_pdf(if clear { output::on_white(&img) } else { img }, &path);
             }
         }
         _ => {}
     }
+}
+
+/// What goes out of the overlay, made once (`perform`): the picture, whether it keeps
+/// see-through pixels, where it lies on the screen, and where its card flies in from (x, y,
+/// w, h).
+struct Made {
+    img: output::Image,
+    clear: bool,
+    x: i32,
+    y: i32,
+    from: (i32, i32, i32, i32),
 }
 
 /// Puts a picture on the clipboard; and, when that worked, into the clipboard history and out
@@ -1778,6 +1857,23 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::corner_radius;
+
+    /// Mark up while the overlay is busy: refused before the screen is taken, the picture
+    /// given back as it was, and nothing said (the card or the history says it, once).
+    #[test]
+    fn a_picture_that_cannot_open_comes_back() {
+        use super::*;
+        let img = output::Image { w: 30, h: 20, px: [9u8, 80, 160, 255].repeat(600) };
+        let back = OV.with(|o| {
+            let _held = o.borrow_mut();
+            assert!(!can_open());
+            try_open_picture(img.clone())
+        });
+        let Err((why, back)) = back else { panic!("it opened") };
+        assert!(why == Refused::Busy && back.px == img.px && (back.w, back.h) == (30, 20));
+        let Err((why, back)) = try_open_picture(output::Image { w: 0, h: 0, px: Vec::new() }) else { panic!() };
+        assert!(why == Refused::Empty && back.w == 0);
+    }
 
     #[test]
     fn a_windows_corners_are_as_round_as_windows_draws_them() {
