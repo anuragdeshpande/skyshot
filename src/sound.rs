@@ -169,59 +169,85 @@ pub fn wav_of(pcm: &[i16]) -> Vec<u8> {
 /// thing sound soft instead of electronic.
 type Partials = [(f32, f32, f32)];
 
-/// A small struck bar of glass or metal: the chimes.
-const CHIME: &Partials = &[(1.0, 1.0, 75.0), (2.0, 0.34, 42.0), (3.0, 0.12, 24.0), (4.2, 0.05, 12.0)];
+/// A small struck bar, between a bell and a marimba: the chimes. The upper overtones sit a
+/// little off the whole multiples, as a real bar's do, and are gone long before the note.
+const CHIME: &Partials = &[(1.0, 1.0, 80.0), (2.0, 0.42, 50.0), (3.01, 0.22, 30.0), (4.07, 0.12, 18.0), (5.43, 0.055, 10.0)];
 /// The same, duller and rounder: the error.
-const DULL: &Partials = &[(1.0, 1.0, 48.0), (2.0, 0.36, 32.0), (3.0, 0.10, 18.0)];
+const DULL: &Partials = &[(1.0, 1.0, 50.0), (2.0, 0.45, 34.0), (3.01, 0.2, 22.0), (4.1, 0.09, 13.0)];
 /// A small block of wood (a bar's second way of swinging is 2.76 times its first).
-const WOOD: &Partials = &[(1.0, 1.0, 10.0), (2.76, 0.25, 4.0), (5.4, 0.06, 2.0)];
+const WOOD: &Partials = &[(1.0, 1.0, 10.0), (2.76, 0.28, 4.5), (5.4, 0.07, 2.0)];
 /// The same block, struck so that it rings a little longer and clearer.
-const WOOD_BRIGHT: &Partials = &[(1.0, 1.0, 18.0), (2.0, 0.3, 9.0), (2.76, 0.2, 5.0), (5.4, 0.06, 2.0)];
+const WOOD_BRIGHT: &Partials = &[(1.0, 1.0, 18.0), (2.0, 0.3, 9.0), (2.76, 0.22, 5.5), (5.4, 0.07, 2.0)];
+/// The note alone, long: the quiet voice an octave under a note.
+const UNDER: &Partials = &[(1.0, 1.0, 70.0)];
+
+/// A full note: the struck bar, the same again a hair sharp and quieter (the two drift apart
+/// slowly, which is what makes one voice sound like more), and a quiet voice an octave under.
+fn note(v: &mut [f32], start: f32, pitch: f32, partials: &Partials, attack: f32, level: f32) {
+    tone(v, start, pitch, partials, attack, level);
+    tone(v, start, pitch * 1.004, partials, attack * 1.3, level * 0.3);
+    tone(v, start, pitch * 0.5, UNDER, attack * 1.6, level * 0.13);
+}
 
 /// The sound's samples.
 pub fn samples(s: Sound) -> Vec<i16> {
+    // (how long, and how much of the small room is mixed in)
     let (ms, room) = match s {
-        Sound::Shutter => (150.0, true),
-        Sound::Tick => (70.0, true),
-        Sound::LastTick => (110.0, true),
-        Sound::RecordStart | Sound::RecordStop => (340.0, false),
-        Sound::TextCopied => (95.0, false),
-        Sound::Error => (300.0, false),
+        Sound::Shutter => (175.0, 0.9),
+        Sound::Tick => (84.0, 0.8),
+        Sound::LastTick => (128.0, 0.8),
+        Sound::RecordStart | Sound::RecordStop => (348.0, 1.0),
+        Sound::TextCopied => (112.0, 1.0),
+        Sound::Error => (340.0, 0.9),
     };
     let mut v = vec![0.0f32; at(ms)];
     match s {
         // Two soft parts, as a shutter opens and closes: each a short breath of noise around
-        // one pitch, with a low thump under it that gives it a body.
+        // one pitch with a lower, warmer one under it, and a thump that drops in pitch and
+        // gives it a body.
         Sound::Shutter => {
-            burst(&mut v, 2.0, 2400.0, 0.9, 5.0, 0.7, 0x51A7);
-            glide(&mut v, 2.0, 340.0, 250.0, 12.0, 2.0, 0.08);
+            burst(&mut v, 2.0, 2400.0, 0.9, 5.0, 0.85, 0x51A7);
+            burst(&mut v, 2.0, 800.0, 0.8, 7.0, 0.3, 0x2C91);
+            glide(&mut v, 2.0, 320.0, 190.0, 13.0, 2.0, 0.13);
             burst(&mut v, 62.0, 1500.0, 0.8, 9.0, 1.0, 0x0B5E);
-            glide(&mut v, 62.0, 270.0, 190.0, 20.0, 2.0, 0.12);
+            burst(&mut v, 62.0, 600.0, 0.8, 12.0, 0.4, 0x6D03);
+            glide(&mut v, 62.0, 250.0, 140.0, 22.0, 2.0, 0.2);
         }
+        // (the block, the knock of what struck it, and the low of the hand behind it)
         Sound::Tick => {
             tone(&mut v, 1.0, 1000.0, WOOD, 0.6, 1.0);
             burst(&mut v, 1.0, 3000.0, 0.7, 1.5, 0.25, 0x71C4);
+            glide(&mut v, 1.0, 430.0, 300.0, 8.0, 1.2, 0.3);
         }
         // (a fourth higher, and it rings a little longer)
         Sound::LastTick => {
             tone(&mut v, 1.0, 1333.0, WOOD_BRIGHT, 0.6, 1.0);
+            tone(&mut v, 1.0, 1333.0 * 1.005, WOOD_BRIGHT, 0.8, 0.25);
             burst(&mut v, 1.0, 3400.0, 0.7, 1.5, 0.25, 0x71C5);
+            glide(&mut v, 1.0, 520.0, 380.0, 9.0, 1.2, 0.28);
         }
         // Two notes a fifth apart (D and A): up to begin, down to end.
         Sound::RecordStart => {
-            tone(&mut v, 0.0, 587.33, CHIME, 5.0, 1.0);
-            tone(&mut v, 105.0, 880.0, CHIME, 5.0, 0.9);
+            note(&mut v, 0.0, 587.33, CHIME, 5.0, 1.0);
+            note(&mut v, 105.0, 880.0, CHIME, 5.0, 0.88);
         }
         Sound::RecordStop => {
-            tone(&mut v, 0.0, 880.0, CHIME, 5.0, 0.9);
-            tone(&mut v, 105.0, 587.33, CHIME, 5.0, 1.0);
+            note(&mut v, 0.0, 880.0, CHIME, 5.0, 0.88);
+            note(&mut v, 105.0, 587.33, CHIME, 5.0, 1.0);
         }
-        // One round drop that rises a little.
-        Sound::TextCopied => glide(&mut v, 0.0, 520.0, 700.0, 22.0, 4.0, 1.0),
+        // One round drop that rises a little, with its own octave above (quiet, gone sooner)
+        // and below.
+        Sound::TextCopied => {
+            glide(&mut v, 0.0, 520.0, 700.0, 22.0, 4.0, 1.0);
+            glide(&mut v, 0.0, 523.0, 704.0, 22.0, 5.0, 0.3);
+            glide(&mut v, 0.0, 1040.0, 1400.0, 12.0, 4.0, 0.3);
+            glide(&mut v, 0.0, 1565.0, 2110.0, 7.0, 4.0, 0.1);
+            glide(&mut v, 0.0, 260.0, 350.0, 26.0, 6.0, 0.14);
+        }
         // Two low, round notes, the second lower: "hm-hm", not an alarm.
         Sound::Error => {
-            tone(&mut v, 0.0, 392.0, DULL, 8.0, 1.0);
-            tone(&mut v, 125.0, 311.13, DULL, 8.0, 0.95);
+            note(&mut v, 0.0, 392.0, DULL, 8.0, 1.0);
+            note(&mut v, 125.0, 311.13, DULL, 8.0, 0.92);
         }
     }
     finish(v, s.peak_db(), room)
@@ -299,19 +325,34 @@ fn burst(v: &mut [f32], start: f32, pitch: f32, width: f32, fall: f32, level: f3
     }
 }
 
-/// What every sound gets at the end: a hint of a room, the harsh top taken off, no standing
-/// offset, silence at both ends, and its loudness.
-fn finish(mut v: Vec<f32>, peak_db: f32, room: bool) -> Vec<i16> {
-    // A very small room: three early echoes within 20 ms, each duller than the sound (they
-    // are added before the top is taken off, and are much quieter).
-    if room {
+/// What every sound gets at the end: a little air from a small room, the harsh top taken off,
+/// no standing offset, silence at both ends, and its loudness.
+fn finish(mut v: Vec<f32>, peak_db: f32, room: f32) -> Vec<i16> {
+    // A small, soft room. First what comes back from its walls within 30 ms: eight echoes at
+    // uneven times, some turned over, each duller than the sound and much quieter. Then a
+    // very short tail: three loops of uneven length that feed themselves, duller each time
+    // round, and fall by 60 dB in about 0.15 s. Both are far under the sound itself: air
+    // around it, nothing that smears.
+    if room > 0.0 {
         let dry = v.clone();
-        for (ms, loud) in [(7.3, 0.13f32), (12.9, 0.09), (19.1, 0.05)] {
+        for (ms, loud) in [(4.7, 0.10f32), (7.3, -0.09), (10.9, 0.08), (13.3, 0.07), (17.9, -0.06), (21.1, 0.05), (25.7, -0.04), (29.9, 0.035)] {
             let d = at(ms);
             let mut low = 0.0f32;
             for i in d..v.len() {
-                low += 0.35 * (dry[i - d] - low);
-                v[i] += loud * low;
+                low += 0.32 * (dry[i - d] - low);
+                v[i] += room * loud * low;
+            }
+        }
+        for (ms, loud) in [(19.3, 0.05f32), (24.1, -0.045), (30.7, 0.04)] {
+            let d = at(ms);
+            // (so that each time round is quieter by the same share of the 60 dB)
+            let back = 10f32.powf(-3.0 * ms / 150.0);
+            let mut line = vec![0.0f32; v.len()];
+            let mut low = 0.0f32;
+            for i in d..v.len() {
+                low += 0.3 * (dry[i - d] + back * line[i - d] - low);
+                line[i] = low;
+                v[i] += room * loud * low;
             }
         }
     }
