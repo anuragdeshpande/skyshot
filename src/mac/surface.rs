@@ -39,6 +39,8 @@ pub enum Kind {
     Print,
     /// The control of a whole page scrolled by hand.
     Hand,
+    /// The test's own page under Whole page (wholetest.rs).
+    TestPage,
 }
 
 /// What happened in a window. Positions are in pixels of its buffer, from the top-left.

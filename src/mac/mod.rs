@@ -504,6 +504,7 @@ pub fn dispatch(kind: Kind, ev: Ev) {
         Kind::Pick => pick::event(ev),
         Kind::Print => print::event(ev),
         Kind::Hand => byhand::event(ev),
+        Kind::TestPage => wholetest::event(ev),
     }
 }
 

@@ -225,6 +225,13 @@ impl Lens {
     }
 }
 
+/// For the tests: whether the system lists a window among those it can capture now (None:
+/// it could not say).
+pub fn listed(window: u32) -> Option<bool> {
+    let content = shareable()?;
+    Some(windows_of(&content, &[window]).count() > 0)
+}
+
 /// Whether a window is left out of every capture (`keep_out`).
 pub fn kept_out_of_captures(window: u32) -> bool {
     kept_out().contains(&window)

@@ -20,13 +20,10 @@
 use super::capture::{self, Lens};
 use super::ffi::*;
 use super::scroll::{self, ACTIVE, CUT, PART, STOPPED};
-use super::surface::LEVEL_FLOAT;
+use super::surface::{Kind, Surface, LEVEL_FLOAT};
 use crate::output::Image;
 use crate::ui::hand::{self, End};
-use objc2::rc::{Allocated, Retained};
-use objc2::runtime::AnyObject;
-use objc2::{class, msg_send};
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2::msg_send;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -39,8 +36,10 @@ const SPEED: f64 = 200.0;
 
 /// The test's own page: its window, and what it shows.
 struct Page {
-    win: Retained<AnyObject>,
-    view: Retained<AnyObject>,
+    /// A window of Skyshot's own kind, drawn as all of them are (in the first live run the
+    /// plain window with an image view used before was not in a single picture of the area),
+    /// and never kept out of captures.
+    surface: Surface,
     /// The area (points) and its screen's pixels to the point.
     area: (f64, f64, f64, f64),
     k: f64,
@@ -105,39 +104,38 @@ pub fn run() {
     let (pw, ph) = ((w * k).round() as usize, (h * k).round() as usize);
     // (tall enough for Auto's steps and for all the test scrolls by hand, with room to spare)
     let rows = ph * 3 + (SPEED * 3.0 * k) as usize;
-    let Some((win, view)) = (unsafe { window(x, y, w, h) }) else {
+    let Some(surface) = Surface::new(Kind::TestPage, x, y, w, h, k, LEVEL_FLOAT - 1, false, true) else {
         super::log("whole page test: the page's window could not be made");
         return super::quit();
     };
-    PAGE.with(|p| *p.borrow_mut() = Some(Page { win, view, area: (x, y, w, h), k, w: pw, h: ph, rows, drawn: usize::MAX }));
+    // (the test never clicks: the mouse goes through it; and it is shared with captures, as
+    // any other app's window is)
+    surface.click_through();
+    unsafe {
+        let _: () = msg_send![&*surface.win, setSharingType: 1usize];
+    }
+    surface.show(false);
+    PAGE.with(|p| *p.borrow_mut() = Some(Page { surface, area: (x, y, w, h), k, w: pw, h: ph, rows, drawn: usize::MAX }));
     AT.store(0, Ordering::SeqCst);
     tick();
     super::log(&format!("whole page test: the page {pw} x {rows} px, the area {w} x {h} points at ({x}, {y}), {k} px to the point"));
-    super::later(0.5, auto);
+    super::later(0.5, look);
 }
 
-/// A plain window over everything but Skyshot's own, showing a picture, the mouse going
-/// through it (the test never clicks).
-unsafe fn window(x: f64, y: f64, w: f64, h: f64) -> Option<(Retained<AnyObject>, Retained<AnyObject>)> {
-    let main_h = capture::screens().first().map(|s| s.h)?;
-    let frame = NSRect::new(NSPoint::new(x, main_h - (y + h)), NSSize::new(w, h));
-    let a: Allocated<AnyObject> = msg_send![class!(NSWindow), alloc];
-    let win: Option<Retained<AnyObject>> = msg_send![a, initWithContentRect: frame, styleMask: 0usize, backing: 2usize, defer: false];
-    let win = win?;
-    let _: () = msg_send![&*win, setReleasedWhenClosed: false];
-    let _: () = msg_send![&*win, setLevel: LEVEL_FLOAT - 1];
-    let _: () = msg_send![&*win, setOpaque: true];
-    let _: () = msg_send![&*win, setHasShadow: false];
-    let _: () = msg_send![&*win, setIgnoresMouseEvents: true];
-    let _: () = msg_send![&*win, setAnimationBehavior: 2isize];
-    let a: Allocated<AnyObject> = msg_send![class!(NSImageView), alloc];
-    let view: Option<Retained<AnyObject>> = msg_send![a, initWithFrame: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, h))];
-    let view = view?;
-    // (NSImageScaleAxesIndependently: the picture fills the view, pixel for pixel)
-    let _: () = msg_send![&*view, setImageScaling: 1usize];
-    let _: () = msg_send![&*win, setContentView: &*view];
-    let _: () = msg_send![&*win, orderFrontRegardless];
-    Some((win, view))
+/// Before anything is joined: whether the area shows the page at all, and what the system
+/// says of its window. (No row the page's: the page is not in what is captured, and nothing
+/// after this can be right.)
+fn look() {
+    let Some((n, (x, y, w, h), ph)) = PAGE.with(|p| p.borrow().as_ref().map(|pg| (pg.surface.number() as u32, pg.area, pg.h))) else { return finish() };
+    let (visible, sharing): (bool, usize) = PAGE.with(|p| p.borrow().as_ref().map(|pg| unsafe { (msg_send![&*pg.surface.win, isVisible], msg_send![&*pg.surface.win, sharingType]) }).unwrap_or((false, 9)));
+    let listed = capture::listed(n);
+    let seen = Lens::new(x, y, w, h).shoot().map(|(pw, rh, px)| like_page(&Image { w: pw as u32, h: rh as u32, px }));
+    super::log(&format!(
+        "whole page test: first look: {} of {ph} rows are the page's; its window {n}: visible {visible}, sharing type {sharing}, kept out of Skyshot's captures {}, among the windows the system can capture {listed:?}",
+        seen.map(|r| r.to_string()).unwrap_or("none (no picture)".into()),
+        capture::kept_out_of_captures(n)
+    ));
+    auto();
 }
 
 /// The page's frame: drawn again when it was moved.
@@ -148,12 +146,11 @@ fn tick() {
         let at = AT.load(Ordering::SeqCst).min(pg.rows - pg.h);
         if at != pg.drawn {
             pg.drawn = at;
-            if let Some(img) = super::surface::image(&view_of(pg.w, pg.h, at), pg.w, pg.h, pg.k) {
-                unsafe {
-                    let _: () = msg_send![&*pg.view, setImage: &*img];
-                    let _: () = msg_send![&*pg.view, display];
-                }
-            }
+            let px = view_of(pg.w, pg.h, at);
+            // (the window's buffer may be a pixel larger or smaller than the area: rounding)
+            let n = px.len().min(pg.surface.buf.len());
+            pg.surface.buf[..n].copy_from_slice(&px[..n]);
+            pg.surface.invalidate(None);
         }
         true
     });
@@ -236,6 +233,19 @@ fn auto() {
         card("auto");
         by_hand();
     });
+}
+
+/// What the page's window asks: only to be drawn.
+pub fn event(ev: super::surface::Ev) {
+    if let super::surface::Ev::Draw(dirty) = ev {
+        PAGE.with(|p| {
+            if let Ok(g) = p.try_borrow() {
+                if let Some(pg) = g.as_ref() {
+                    pg.surface.blit(dirty);
+                }
+            }
+        });
+    }
 }
 
 /// Runs `then` once no capture is under way.
@@ -323,10 +333,7 @@ fn script(began: Instant, at: impl Fn(f64) -> Option<usize> + 'static) {
 /// The page's window goes, and Skyshot quits.
 fn finish() {
     if let Some(pg) = PAGE.with(|p| p.borrow_mut().take()) {
-        unsafe {
-            let _: () = msg_send![&*pg.win, orderOut: std::ptr::null::<AnyObject>()];
-            let _: () = msg_send![&*pg.win, close];
-        }
+        pg.surface.close();
     }
     super::log("whole page test: done");
     super::later(0.5, super::quit);
