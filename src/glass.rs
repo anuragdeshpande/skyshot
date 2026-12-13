@@ -144,7 +144,13 @@ pub fn panel_kept(pm: &mut PixmapMut, kept: &[u8], x: f32, y: f32, w: f32, h: f3
         // (the lower corners: how much of each pixel of this row the panel covers)
         let dy = (yy as f32 + 0.5) - (y + h - r);
         let cut = if dy > 0.0 { (r - (r * r - dy * dy).max(0.0).sqrt()).ceil() as i32 + 2 } else { 0 }.min((x1 - x0) / 2);
-        let edge = soft.max(cut);
+        // (the upper corners: the kept glass is already cut there, see-through outside its
+        // round; it is laid over the shadow as the edges are, not copied onto it, or the
+        // shadow outside the round is wiped and what lies behind the window shows through,
+        // which only a light page makes plain)
+        let up = (y + r) - (yy as f32 + 0.5);
+        let cut_up = if up > 0.0 { (r - (r * r - up * up).max(0.0).sqrt()).ceil() as i32 + 2 } else { 0 }.min((x1 - x0) / 2);
+        let edge = soft.max(cut).max(cut_up);
         let (a, b) = (row + (x0 + edge) as usize * 4, row + (x1 - edge) as usize * 4);
         if b > a {
             data[a..b].copy_from_slice(&kept[a..b]);
