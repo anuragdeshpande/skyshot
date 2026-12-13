@@ -137,6 +137,11 @@ fn windows_of(content: &AnyObject, ids: &[u32]) -> Retained<NSArray<AnyObject>> 
 
 /// Takes a picture through a filter and a configuration (waits up to three seconds).
 fn shoot(filter: &AnyObject, cfg: &AnyObject) -> Option<(i32, i32, Vec<u8>)> {
+    to_bgra(shoot_image(filter, cfg)?)
+}
+
+/// The same, as the system's image.
+fn shoot_image(filter: &AnyObject, cfg: &AnyObject) -> Option<Owned> {
     let (tx, rx) = mpsc::channel::<Option<Owned>>();
     let done = RcBlock::new(move |image: *mut c_void, _err: *mut AnyObject| {
         let _ = tx.send(Owned::retain(image as Ref));
@@ -146,8 +151,7 @@ fn shoot(filter: &AnyObject, cfg: &AnyObject) -> Option<(i32, i32, Vec<u8>)> {
         let _: () = msg_send![&*cfg, setColorSpaceName: kCGColorSpaceSRGB as *const CFString];
         let _: () = msg_send![class!(SCScreenshotManager), captureImageWithFilter: filter, configuration: cfg, completionHandler: &*done];
     }
-    let held = rx.recv_timeout(Duration::from_secs(3)).ok()??;
-    to_bgra(held)
+    rx.recv_timeout(Duration::from_secs(3)).ok()?
 }
 
 /// A rectangle of one screen (points) without the windows kept out of captures.
@@ -175,6 +179,30 @@ fn capture_points_without(x: f64, y: f64, w: f64, h: f64, out: &[u32]) -> Option
 /// One window, whole, wherever it lies (across screens, or under others), at `scale` pixels
 /// to the point, with the pointer in it when `cursor`. `window` is its number.
 pub fn capture_window(window: u32, scale: f64, cursor: bool) -> Option<(i32, i32, Vec<u8>)> {
+    to_bgra(window_image(window, scale, cursor)?)
+}
+
+/// How much of each pixel of one window is the window itself (its alpha, one byte to the
+/// pixel, row by row from the top), alone and without its shadow, at `scale` pixels to the
+/// point: where its corners are round they are see-through. `window` is its number.
+pub fn window_alpha(window: u32, scale: f64) -> Option<(usize, usize, Vec<u8>)> {
+    let held = window_image(window, scale, false)?;
+    unsafe {
+        let (pw, ph) = (CGImageGetWidth(held.0), CGImageGetHeight(held.0));
+        let mut a = vec![0u8; pw * ph];
+        let ctx = CGBitmapContextCreate(a.as_mut_ptr() as *mut c_void, pw, ph, 8, pw, std::ptr::null(), ALPHA_ONLY);
+        if ctx.is_null() {
+            return None;
+        }
+        CGContextSetBlendMode(ctx, 17 /* copy */);
+        CGContextDrawImage(ctx, NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(pw as f64, ph as f64)), held.0);
+        CGContextRelease(ctx);
+        Some((pw, ph, a))
+    }
+}
+
+/// One window, whole, as the system's image (see `capture_window`).
+fn window_image(window: u32, scale: f64, cursor: bool) -> Option<Owned> {
     let content = shareable()?;
     let list = windows_of(&content, &[window]);
     let win = list.iter().next()?;
@@ -187,7 +215,7 @@ pub fn capture_window(window: u32, scale: f64, cursor: bool) -> Option<(i32, i32
         let _: () = msg_send![&*cfg, setHeight: (frame.size.height * scale).round() as usize];
         let _: () = msg_send![&*cfg, setShowsCursor: cursor];
         let _: () = msg_send![&*cfg, setIgnoreShadowsSingleWindow: true];
-        shoot(&filter, &cfg)
+        shoot_image(&filter, &cfg)
     }
 }
 

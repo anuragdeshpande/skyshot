@@ -315,6 +315,28 @@ fn overlay(path: &str, sc: f32) {
                     ov.open_menu(cx, cy);
                     ov.mouse_move(cx + u(40.0), cy + ov.px(55.0));
                 }
+                // (`backdrop k pad`: that ground with that margin on; `backdrop-open`: its
+                // choices open; `cmd b`: Cmd and that letter, as the keyboard gives them;
+                // `shadow`: "Window captures with shadow" on; `win l t r b round`: a made-up
+                // window there (points from the middle), its corners that round (points), to
+                // be lit and picked by a click)
+                Some("backdrop") => {
+                    use crate::ui::overlay::backdrop::{Choice, KINDS};
+                    ov.backdrop = Some(Choice { kind: (n(1) as u8).min(KINDS - 1), pad: (n(2) as u8).min(2) });
+                }
+                Some("backdrop-open") => ov.backdrop_open(),
+                Some("cmd") => {
+                    let c = w.get(1).and_then(|v| v.bytes().next()).unwrap_or(b'B').to_ascii_uppercase();
+                    let _ = ov.key_down(Key::Letter(c), true, false);
+                }
+                Some("shadow") => crate::config::update(|c| c.window_shadow = true),
+                // (`unselect`: no area chosen, as the overlay opens without one)
+                Some("unselect") => ov.sel = None,
+                Some("win") => {
+                    let r = R { l: cx + u(n(1)), t: cy + u(n(2)), r: cx + u(n(3)), b: cy + u(n(4)) };
+                    ov.wins.push(r);
+                    ov.win_round.push((r, n(5) * sc));
+                }
                 Some("key") => {
                     let k = match w.get(1).copied() {
                         Some("esc") => Key::Esc,
@@ -341,6 +363,12 @@ fn overlay(path: &str, sc: f32) {
             let r = ov.ring.as_ref();
             let _ = std::fs::write(f, format!("ring {} opts {} tool {:?} peek {:?} more {} palette {} marks {} extent {:?}\n", r.is_some(), r.map(|r| r.opts.is_some()).unwrap_or(false), ov.tool, ov.row_peek, ov.layout().map(|b| b.items.iter().any(|(x, _)| *x == crate::ui::overlay::Btn::More)).unwrap_or(false), ov.palette, ov.marks.len(), ov.ring_extent().map(|e| (e.l, e.t, e.r, e.b))));
         }
+    }
+    // (`SKYSHOT_SELFTEST_COPY=file`: what Copy would give, written there: `picture_out`, with
+    // its see-through pixels where it has them)
+    if let Some(f) = super::test_env("SKYSHOT_SELFTEST_COPY") {
+        let png = ov.picture_out().and_then(|i| if ov.clear() { crate::output::encode_png_clear(&i) } else { crate::output::encode_png(&i) });
+        let _ = std::fs::write(f, png.unwrap_or_default());
     }
     let mut frame = vec![0u8; (w * h * 4) as usize];
     ov.compose(&mut frame, ov.bounds());

@@ -97,7 +97,9 @@ pub fn open(video: bool) {
         }
     }
     let Some(mut surface) = Surface::new(Kind::Overlay, screen.x, screen.y, screen.w, screen.h, screen.scale, LEVEL_OVERLAY, true, true) else { return };
-    let wins = windows_on_screen(&screen, surface.number(), bounds);
+    let found = windows_on_screen(&screen, surface.number(), bounds);
+    let wins = found.iter().map(|w| w.0).collect();
+    WIN_NUMBERS.with(|n| *n.borrow_mut() = found.into_iter().filter_map(|(r, n)| Some((r, n?))).collect());
     let mut ov = Overlay::new(shot, scale, video, sel, wins, vec![bounds], cfg.arrow_color, cfg.arrow_width.clamp(1.0, crate::ui::overlay::SIZE_MAX));
     // (this window gives frames while the toolbar glides: see `frame`)
     ov.animate = true;
@@ -159,8 +161,16 @@ fn dropper_cursor(scale: f32) -> Option<Retained<AnyObject>> {
     }
 }
 
-/// The ordinary windows on a screen, front to back, as rectangles in the overlay's pixels.
-fn windows_on_screen(screen: &Screen, own: isize, bounds: R) -> Vec<R> {
+thread_local! {
+    /// The windows under the overlay whose corners are all on its screen, with their numbers:
+    /// a window picked by a click is asked how round its corners are when it goes out with its
+    /// shadow (`round_picked`). A window cut by the screen's edge goes out square.
+    static WIN_NUMBERS: RefCell<Vec<(R, u32)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The ordinary windows on a screen, front to back, as rectangles in the overlay's pixels,
+/// each with its number when all of it lies on this screen.
+fn windows_on_screen(screen: &Screen, own: isize, bounds: R) -> Vec<(R, Option<u32>)> {
     let mut out = Vec::new();
     unsafe {
         // On screen only, without the desktop's own elements.
@@ -185,14 +195,17 @@ fn windows_on_screen(screen: &Screen, own: isize, bounds: R) -> Vec<R> {
                 continue;
             }
             let s = screen.scale;
-            let r = R {
-                l: (((rc.origin.x - screen.x) * s).round() as i32).clamp(0, bounds.r),
-                t: (((rc.origin.y - screen.y) * s).round() as i32).clamp(0, bounds.b),
-                r: (((rc.origin.x + rc.size.width - screen.x) * s).round() as i32).clamp(0, bounds.r),
-                b: (((rc.origin.y + rc.size.height - screen.y) * s).round() as i32).clamp(0, bounds.b),
+            let whole = R {
+                l: ((rc.origin.x - screen.x) * s).round() as i32,
+                t: ((rc.origin.y - screen.y) * s).round() as i32,
+                r: ((rc.origin.x + rc.size.width - screen.x) * s).round() as i32,
+                b: ((rc.origin.y + rc.size.height - screen.y) * s).round() as i32,
             };
+            let r = R { l: whole.l.clamp(0, bounds.r), t: whole.t.clamp(0, bounds.b), r: whole.r.clamp(0, bounds.r), b: whole.b.clamp(0, bounds.b) };
             if r.w() as f64 >= 40.0 * s && r.h() as f64 >= 40.0 * s {
-                out.push(r);
+                // (a window that fills its screen, in a full screen space, has square corners)
+                let number = num(d, kCGWindowNumber).filter(|_| r == whole && r != bounds).map(|n| n as u32);
+                out.push((r, number));
             }
         }
         CFRelease(list);
@@ -447,8 +460,10 @@ fn perform(act: Action) {
         }
         Action::Print => {
             // The selection as it would be copied, with its marks; the overlay goes and
-            // Skyshot's print window opens on it (print.rs).
-            let Some(img) = selected() else { return };
+            // Skyshot's print window opens on it (print.rs). (laid on white: paper has no
+            // see-through pixels)
+            let Some(Made { img, clear, .. }) = made() else { return not_made() };
+            let img = if clear { output::on_white(&img) } else { img };
             remember_shot();
             close();
             config::count(config::Counted::Shot);
@@ -475,15 +490,10 @@ fn perform(act: Action) {
         }
         Action::Copy => {
             // (the overlay stays, with the selection and its marks, until the copy is done)
-            let Some(img) = selected() else { return };
-            let clear = selected_clear();
-            let k = scale_now();
-            let keep = config::get().toasts.then(|| clear.clone().unwrap_or_else(|| img.clone()));
-            let is_clear = clear.is_some();
-            let copied = match clear {
-                Some(c) => copy_clear(&c, k),
-                None => copy_out(img, k),
-            };
+            // (see-through pixels are kept: a PNG with alpha on the pasteboard)
+            let Some(Made { img, clear, k, .. }) = made() else { return not_made() };
+            let keep = config::get().toasts.then(|| img.clone());
+            let copied = if clear { copy_clear(&img, k) } else { copy_out(img, k) };
             if !copied {
                 crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The screenshot could not be copied. It is still open: try again.");
@@ -495,7 +505,7 @@ fn perform(act: Action) {
             crate::sound::play(crate::sound::Sound::Shutter);
             // (the thumbnail of what was copied, in place of a note)
             match keep {
-                Some(img) if is_clear => super::thumb::show_clear(img, k, "Copied"),
+                Some(img) if clear => super::thumb::show_clear(img, k, "Copied"),
                 Some(img) => super::thumb::show(img, k, "Copied"),
                 None => {}
             }
@@ -553,9 +563,9 @@ fn perform(act: Action) {
             });
         }
         Action::Pin => {
-            let Some((img, x, y, k)) = selected_at() else {
-                super::log("pin: nothing selected");
-                return;
+            let Some(Made { img, clear, x, y, k }) = made() else {
+                super::log("pin: nothing made");
+                return not_made();
             };
             if super::pin::count() >= crate::ui::pin::MAX {
                 crate::sound::play(crate::sound::Sound::Error);
@@ -563,8 +573,7 @@ fn perform(act: Action) {
                 return;
             }
             // (pinned first, then the overlay goes: a picture that could not be pinned is
-            // still open)
-            let clear = OV.with(|o| o.try_borrow().ok().and_then(|g| g.as_ref().map(|h| h.ov.shaped()))).unwrap_or(false);
+            // still open) (with its see-through pixels where it has them)
             if !super::pin::open_with(img, x, y, k, clear) {
                 crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The picture could not be pinned. It is still open.");
@@ -575,9 +584,10 @@ fn perform(act: Action) {
             crate::sound::play(crate::sound::Sound::Shutter);
         }
         Action::Save | Action::SavePdf => {
-            if !OV.with(|o| o.try_borrow().map(|g| g.as_ref().map(|h| h.ov.sel.is_some()).unwrap_or(false)).unwrap_or(false)) {
-                return;
-            }
+            // (made before the question where to: a picture too large for its backdrop is said
+            // at once, and nothing is asked)
+            // (the overlay stays, with the selection and its marks, until the file is written)
+            let Some(Made { img, clear, k, .. }) = made() else { return not_made() };
             // Straight into the folder chosen in the panel, under the next free number; or
             // where the save dialog says. (Cancelled there: back to the picture, nothing lost.)
             let ext = if act == Action::SavePdf { "pdf" } else { "png" };
@@ -591,18 +601,10 @@ fn perform(act: Action) {
                 });
                 return;
             };
-            // (the overlay stays, with the selection and its marks, until the file is written)
-            let Some(img) = selected() else { return };
-            // (with this picture's own density, whatever was captured since it was opened; a
-            // freeform area keeps its see-through pixels in a PNG, and is on white in a PDF)
-            let pct = (scale_now() * 100.0).round() as u32;
-            let clear = selected_clear();
-            let ok = match &clear {
-                Some(c) => output::encode_cut_at(c, ext, true, pct),
-                None => output::encode_as_at(&img, ext, pct),
-            }
-            .map(|d| write_beside(&path, &d))
-            .unwrap_or(false);
+            // (with this picture's own density, whatever was captured since it was opened; see-
+            // through pixels are kept in a PNG, and laid on white in a PDF)
+            let pct = (k * 100.0).round() as u32;
+            let ok = output::encode_cut_at(&img, ext, clear, pct).map(|d| write_beside(&path, &d)).unwrap_or(false);
             if !ok {
                 // (a numbered name reserved for it stays empty: it goes)
                 if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
@@ -618,18 +620,18 @@ fn perform(act: Action) {
                 crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The screenshot could not be saved. It is still open: try again or copy it.");
             } else {
-                let k = scale_now();
                 remember_shot();
                 close();
                 config::count(config::Counted::Shot);
                 crate::sound::play(crate::sound::Sound::Shutter);
-                if config::get().toasts && ext == "png" && clear.is_some() {
-                    super::thumb::show_clear(clear.unwrap_or(img), k, "Saved");
+                if config::get().toasts && ext == "png" && clear {
+                    super::thumb::show_clear(img, k, "Saved");
                 } else if config::get().toasts && ext == "png" {
                     super::thumb::show(img, k, "Saved");
                 } else if config::get().toasts {
-                    // (a PDF: the same card, its buttons for the file)
-                    super::thumb::show_pdf(img, k, &path);
+                    // (a PDF: the same card, its buttons for the file; laid on white, as the
+                    // PDF has it)
+                    super::thumb::show_pdf(if clear { output::on_white(&img) } else { img }, k, &path);
                 }
             }
         }
@@ -773,22 +775,62 @@ fn selected_plain() -> Option<output::Image> {
     })
 }
 
-/// What is selected, with its marks, and where its top-left corner is on the screen (points),
-/// with the screen's pixels to the point.
-fn selected_at() -> Option<(output::Image, f64, f64, f64)> {
+/// What goes out of the overlay (copied, saved, pinned, printed), made once (`picture_out`):
+/// the picture with its marks, wearing its backdrop or a window's shadow; whether it keeps
+/// see-through pixels (`clear`: copied and saved as a PNG with alpha, pinned so, laid on white
+/// only for paper and a PDF); where its top-left corner lies on the screen (points); and the
+/// screen's pixels to the point.
+struct Made {
+    img: output::Image,
+    clear: bool,
+    x: f64,
+    y: f64,
+    k: f64,
+}
+
+fn made() -> Option<Made> {
+    round_picked();
     OV.with(|o| {
         let g = o.try_borrow().ok()?;
         let h = g.as_ref()?;
-        let s = h.ov.sel?;
-        // (a freeform area keeps its see-through outside on the pin)
-        let img = if h.ov.shaped() { h.ov.picture(true)? } else { flat(&h.ov, true)? };
-        let k = h.screen.scale;
+        let ov = &h.ov;
+        let s = ov.sel?;
+        let img = ov.picture_out()?;
         // (a freeform edge makes the picture larger on every side: it stands that much further
-        // out)
-        let pad = ((img.w as i32 - (s.r.min(h.ov.shot.w) - s.l.max(0))) / 2).max(0);
+        // out; a backdrop's margin and the room for a window's shadow do the same)
+        let pad = if ov.backdrop.is_none() && ov.shaped() { ((img.w as i32 - (s.r.min(ov.shot.w) - s.l.max(0))) / 2).max(0) } else { ov.outset() };
+        let k = h.screen.scale;
         let (l, t) = (s.l.max(0) - pad, s.t.max(0) - pad);
-        Some((img, h.screen.x + l as f64 / k, h.screen.y + t as f64 / k, k))
+        Some(Made { clear: ov.clear(), img, x: h.screen.x + l as f64 / k, y: h.screen.y + t as f64 / k, k })
     })
+}
+
+/// Nothing was made: there is no picture, or its backdrop would be too large to make. Then the
+/// picture stays open as it is, and the second is said.
+fn not_made() {
+    if OV.with(|o| o.try_borrow().ok().is_some_and(|g| g.as_ref().is_some_and(|h| h.ov.backdrop.is_some() && h.ov.sel.is_some()))) {
+        let (t, l) = crate::ui::overlay::backdrop::TOO_LARGE;
+        crate::sound::play(crate::sound::Sound::Error);
+        crate::notify(t, l);
+    }
+}
+
+/// The window picked by a click, when it goes out with its shadow: how round its corners are,
+/// asked of the window itself the first time (`backdrop::window_round`), for
+/// `Overlay::win_shadow`.
+fn round_picked() {
+    OV.with(|o| {
+        let Ok(mut g) = o.try_borrow_mut() else { return };
+        let Some(h) = g.as_mut() else { return };
+        let Some(s) = h.ov.sel.filter(|_| h.ov.win_shadow().is_some()) else { return };
+        if h.ov.win_round.iter().any(|(r, _)| *r == s) {
+            return;
+        }
+        let number = WIN_NUMBERS.with(|n| n.borrow().iter().find(|(r, _)| *r == s).map(|w| w.1));
+        // (a window cut by the screen's edge, or filling it, goes out square)
+        let round = number.map(|n| super::backdrop::window_round(n, h.screen.scale)).unwrap_or(0.0);
+        h.ov.win_round.push((s, round));
+    });
 }
 
 /// Puts a picture on the pasteboard as a PNG, and into the clipboard history (and to the other
@@ -810,7 +852,8 @@ pub fn copy_out(img: output::Image, k: f64) -> bool {
     true
 }
 
-/// Puts a freeform area on the pasteboard as a PNG with its see-through pixels; the same PNG
+/// Puts a picture with see-through pixels (a freeform area, a see-through backdrop, a window
+/// with its shadow) on the pasteboard as a PNG that keeps them; the same PNG
 /// goes into the clipboard history (its thumbnail on white) and to the other computers when
 /// sharing is on. False when the pasteboard did not take it.
 pub fn copy_clear(img: &output::Image, k: f64) -> bool {
@@ -846,11 +889,6 @@ fn remember_shot() {
     });
 }
 
-/// Pixels to the point of the screen the overlay is on.
-fn scale_now() -> f64 {
-    OV.with(|o| o.try_borrow().ok().and_then(|g| g.as_ref().map(|h| h.screen.scale))).unwrap_or(2.0)
-}
-
 fn selected() -> Option<output::Image> {
     OV.with(|o| {
         let g = o.try_borrow().ok()?;
@@ -859,21 +897,12 @@ fn selected() -> Option<output::Image> {
     })
 }
 
-/// The selection as a picture, with its marks or without them; a freeform area laid on white
-/// (reading its text, pinning and printing it have no use for see-through pixels).
+/// The selection as a picture, with its marks or without them; one with see-through pixels (a
+/// freeform area, a see-through backdrop, a window with its shadow: `clear`) laid on white, as
+/// reading its text and printing it have no use for them.
 fn flat(ov: &crate::ui::overlay::Overlay, marks: bool) -> Option<output::Image> {
     let img = ov.picture(marks)?;
-    Some(if ov.shaped() { output::on_white(&img) } else { img })
-}
-
-/// A freeform area with its see-through pixels and its marks, for copying and saving; None for
-/// a rectangle.
-fn selected_clear() -> Option<output::Image> {
-    OV.with(|o| {
-        let g = o.try_borrow().ok()?;
-        let h = g.as_ref()?;
-        h.ov.shaped().then(|| h.ov.picture(true)).flatten()
-    })
+    Some(if ov.clear() { output::on_white(&img) } else { img })
 }
 
 /// Writes `data` to `path` through a file of its own beside it, which takes the name only once
@@ -1286,6 +1315,55 @@ pub fn test_drag_copy() {
     perform(act);
     let size = super::clip::test_png().and_then(|d| crate::output::decode_png(&d)).map(|i| (i.w, i.h));
     super::log(&format!("drag copy test: on the pasteboard {size:?}; overlay open {}", is_open()));
+}
+
+/// What the backdrop test copied (`test_backdrop_copy`): the area's size, and how much larger
+/// the picture is on every side.
+pub struct BackdropCopy {
+    pub w: i32,
+    pub h: i32,
+    pub pad: i32,
+}
+
+/// For the tests (`SKYSHOT_BACKDROP_TEST`, mac/backdrop.rs): the middle of the screen chosen,
+/// or the first window lit up picked by a click on it (`window`), through the window's own
+/// events; Cmd+B pressed (the log says whether Backdrop's choices opened); then the ground
+/// `kind` chosen (None: none, for a window's shadow) and the picture copied.
+pub fn test_backdrop_copy(window: bool, kind: Option<u8>) -> Option<BackdropCopy> {
+    let act = OV.with(|o| {
+        let Ok(mut g) = o.try_borrow_mut() else { return None };
+        let h = g.as_mut()?;
+        h.ov.animate = false;
+        if window {
+            let r = *h.ov.wins.first()?;
+            let (x, y) = ((r.l + r.r) / 2, (r.t + r.b) / 2);
+            h.handle(Ev::MouseMove(x, y));
+            h.handle(Ev::MouseDown(x, y));
+            h.handle(Ev::MouseUp(x, y));
+            super::log(&format!("backdrop test: window picked {}", h.ov.win_pick.is_some() && h.ov.win_pick == h.ov.sel));
+        } else {
+            let (w, hh) = (h.ov.shot.w, h.ov.shot.h);
+            let s = R { l: w / 4, t: hh / 4, r: w * 3 / 4, b: hh * 5 / 8 };
+            h.handle(Ev::MouseMove(s.l, s.t));
+            h.handle(Ev::MouseDown(s.l, s.t));
+            h.handle(Ev::MouseMove(s.r, s.b));
+            h.handle(Ev::MouseUp(s.r, s.b));
+        }
+        let s = h.ov.sel?;
+        // (Cmd+B as the keyboard sends it)
+        h.handle(Ev::Key(super::surface::KeyEv { code: 11, chars: "b".into(), plain: "b".into(), cmd: true, shift: false, ctrl: false, opt: false }));
+        super::log(&format!("backdrop test: Cmd+B opened the choices {}", h.ov.chip_focus.is_some()));
+        match kind {
+            Some(k) => h.ov.backdrop_pick(k),
+            None => h.ov.backdrop = None,
+        }
+        h.invalidate();
+        Some((s, h.ov.outset()))
+    });
+    let (s, pad) = act?;
+    // (how round a window's corners are is asked of it here, and logged: mac/backdrop.rs)
+    perform(Action::Copy);
+    Some(BackdropCopy { w: s.w(), h: s.h(), pad })
 }
 
 /// For the tests (`SKYSHOT_LASSO_TEST=copy|png|pdf`): the overlay opened for a freeform

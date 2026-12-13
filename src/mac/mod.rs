@@ -1,5 +1,6 @@
 //! Skyshot on a Mac: the menu bar icon, the global hotkeys, and what they start.
 
+pub mod backdrop;
 pub mod capture;
 pub mod clip;
 pub mod devices;
@@ -1331,6 +1332,11 @@ fn tests(args: &[String]) {
                 log(&format!("rclick test: closed {}", !overlay::is_open()));
                 quit();
             });
+        }
+        // `SKYSHOT_BACKDROP_TEST=area|window`: a backdrop chosen and copied, the pasteboard
+        // checked, then quits (see backdrop.rs).
+        if let Some(how) = test_env("SKYSHOT_BACKDROP_TEST") {
+            backdrop::live_test(&how);
         }
         // `SKYSHOT_SETTINGS_KEYS_TEST=1`: Settings on Capture, then by keyboard: Tab, Space
         // (the guide lines over and back), Tab, Shift+Tab, Shift+Tab (round to the last),
