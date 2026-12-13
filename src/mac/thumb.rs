@@ -6,9 +6,13 @@
 //! folder, Close) and after a recording (its first picture; Trim, the folder, Close; a click
 //! on the picture trims it too). A screenshot's card has Mark up: its picture opens in the
 //! capture overlay (markup.rs), the card stepping aside meanwhile and going once it is open.
+//! When the place its picture was taken from is known, the picture flies from there into the
+//! card, which grows in around it (fly.rs); else the card fades in.
 
 use super::capture;
+use super::fly::{self, Fly};
 use super::surface::{Ev, Kind, Surface, LEVEL_FLOAT, NONACTIVATING};
+use crate::ui::anim;
 use crate::output::{self, Image};
 use crate::ui::note;
 use crate::ui::thumb::{self, Item, Kind as Card, View, EDGE, H, M, W};
@@ -47,6 +51,12 @@ struct Thumb {
     settle: Option<(f32, bool, Instant)>,
     /// Stepped aside while its picture opens in the overlay (`mark_up`): its time stands still.
     hidden: bool,
+    /// The way in with a flight: when it began, and the flying picture until the card has
+    /// grown in around it.
+    enter: Option<Instant>,
+    fly: Option<Fly>,
+    /// How much of the card has grown in (0 to 1; 1 once it is there).
+    grown: f32,
 }
 
 /// Where the pointer is (points); a test puts it somewhere of its own instead.
@@ -89,10 +99,14 @@ pub fn show_film(label: &str, path: &Path) {
 fn show_of(img: Image, k: f64, label: &str, card: Card, file: Option<PathBuf>, clear: bool) {
     close();
     super::toast::close();
+    // (said just before, for this card only)
+    let from = fly::take_from();
     let (mx, my) = capture::mouse();
     let Some(screen) = capture::screen_at(mx, my) else { return };
     let s = screen.scale as f32;
-    let Some(small) = thumb::small_of(&img, s, clear) else { return };
+    // (the picture as it is drawn: made small for the card, and kept for its flight)
+    let Some(full) = (if clear { crate::ui::pin::prepare_clear(&img) } else { crate::ui::pin::prepare(&img) }) else { return };
+    let Some(small) = thumb::small_from(&full, s) else { return };
     let (vx, vy, vw, vh) = screen.visible;
     let (x, y) = (vx + vw - W as f64 - EDGE as f64, vy + vh - H as f64 - EDGE as f64);
     let (pw, ph) = ((W * s).round() as i32, (H * s).round() as i32);
@@ -103,11 +117,30 @@ fn show_of(img: Image, k: f64, label: &str, card: Card, file: Option<PathBuf>, c
     let m = M as f64;
     let Some(surface) = Surface::new_styled(Kind::Thumb, x - m, y - m, W as f64 + 2.0 * m, H as f64 + 2.0 * m, screen.scale, LEVEL_FLOAT, false, false, NONACTIVATING) else { return };
     surface.hide_from_capture();
-    let mut t = Thumb { surface, img, clear, k, small, bd, view: View { label: label.into(), hover: None }, s, x, y, start: Instant::now(), card, file, press: None, gesture: None, dx: 0.0, track: (Instant::now(), 0.0, 0.0), settle: None, hidden: false };
+    // The way in: the picture flies from where it was seen, when that is known, motion is not
+    // turned down and its window is kept out of captures; else the card fades in.
+    let path = fly::flight_of(from, (img.w, img.h), (x - m, y - m), (small.width(), small.height()), screen.scale, fly::reduced());
+    let flying = path.and_then(|p| Fly::new(p, thumb::Sprite::new(full, small.width(), clear), screen.scale));
+    let grown = if flying.is_some() { 0.0 } else { 1.0 };
+    let mut t = Thumb { surface, img, clear, k, small, bd, view: View { label: label.into(), hover: None }, s, x, y, start: Instant::now(), card, file, press: None, gesture: None, dx: 0.0, track: (Instant::now(), 0.0, 0.0), settle: None, hidden: false, enter: None, fly: flying, grown };
     t.render();
     t.surface.set_alpha(0);
     t.surface.show(false);
-    THUMB.with(|c| *c.borrow_mut() = Some(t));
+    if let Some(f) = t.fly.as_mut() {
+        // (its first frame lies exactly on what it is a picture of; then it sets off)
+        f.frame(0.0, &t.small);
+        f.surface.show(false);
+        t.enter = Some(anim::now());
+    }
+    super::log(&format!("thumb: shown ({}), {}", label, if t.fly.is_some() { "flying in" } else { "fading in" }));
+    THUMB.with(|c| {
+        *c.borrow_mut() = Some(t);
+        // (drawn again now that its events find it: had the window drawn itself as it came on
+        // the screen, it found nothing to show)
+        if let Some(f) = c.borrow().as_ref().and_then(|t| t.fly.as_ref()) {
+            f.surface.invalidate(None);
+        }
+    });
     SHOWN.with(|n| n.set(n.get() + 1));
     super::start_timer(super::Timer::Thumb, 1.0 / 60.0);
 }
@@ -127,7 +160,46 @@ impl Thumb {
     fn render(&mut self) {
         let (lw, lh) = (self.surface.w, self.surface.h);
         thumb::draw_of(&mut self.surface.buf, lw, lh, self.s, &self.view, self.card, self.bd.as_ref(), &self.small);
+        // (on its way in, only what has grown in around the picture so far)
+        if self.grown < 1.0 {
+            let (x, y) = thumb::slot(self.small.width(), self.small.height(), self.s);
+            let feather = 12.0 * self.s;
+            let r = thumb::reveal(self.grown, lw, lh, [x as f32, y as f32, self.small.width() as f32, self.small.height() as f32], feather);
+            thumb::mask(&mut self.surface.buf, lw, lh, r, feather);
+        }
         self.surface.invalidate(None);
+    }
+
+    /// A frame of the way in: the picture flies on, and the card grows in around it once it
+    /// is all but there.
+    fn arrive(&mut self) {
+        let Some(t0) = self.enter else { return };
+        let e = anim::since(t0).as_secs_f32() * 1000.0;
+        if e >= thumb::ENTER_MS as f32 {
+            self.arrived();
+            return;
+        }
+        if let Some(f) = self.fly.as_mut() {
+            f.frame(e, &self.small);
+        }
+        let k = thumb::grown(e);
+        if k > 0.0 {
+            self.grown = k;
+            self.render();
+            self.surface.set_alpha(((k * 2.0).min(1.0) * 255.0).round() as u8);
+        }
+    }
+
+    /// The way in is over, or cut short: the flying picture goes (the card under it shows the
+    /// same pixels), the card is all there, and its time starts.
+    fn arrived(&mut self) {
+        self.fly = None;
+        if self.enter.take().is_some() || self.grown < 1.0 {
+            self.grown = 1.0;
+            self.render();
+            self.surface.set_alpha(255);
+            self.start = Instant::now() - Duration::from_millis(note::FADE_IN as u64);
+        }
     }
 
     fn pointer_over(&self) -> bool {
@@ -163,6 +235,11 @@ pub fn tick() {
         if t.hidden {
             return false;
         }
+        // (on its way in: nothing else moves until it is there)
+        if t.enter.is_some() {
+            t.arrive();
+            return false;
+        }
         // (let go after a swipe: it slides off the screen, or back into place)
         if let Some((from, gone, at)) = t.settle {
             match thumb::settle_at(from, gone, at.elapsed().as_millis()) {
@@ -195,6 +272,10 @@ pub fn event(ev: Ev) {
     let act = THUMB.with(|c| {
         let Ok(mut g) = c.try_borrow_mut() else { return None };
         let t = g.as_mut()?;
+        // (pressed while it is still on its way in: it is there at once)
+        if matches!(ev, Ev::MouseDown(..)) {
+            t.arrived();
+        }
         match ev {
             Ev::Draw(dirty) => {
                 t.surface.blit(dirty);
@@ -271,6 +352,17 @@ pub fn event(ev: Ev) {
     }
     if let Some(item) = act {
         perform(item);
+    }
+}
+
+/// The events of the flying picture's window: it only draws (the mouse goes through it).
+pub fn fly_event(ev: Ev) {
+    if let Ev::Draw(dirty) = ev {
+        THUMB.with(|c| {
+            if let Some(f) = c.try_borrow().ok().as_ref().and_then(|g| g.as_ref()).and_then(|t| t.fly.as_ref()) {
+                f.surface.blit(dirty);
+            }
+        });
     }
 }
 
@@ -451,6 +543,8 @@ fn mark_up() -> Result<(), super::markup::Refused> {
     let img = THUMB.with(|c| {
         let mut g = c.try_borrow_mut().ok()?;
         let t = g.as_mut()?;
+        // (a picture still flying in goes; the card is all there for when it is back)
+        t.arrived();
         t.hidden = true;
         Some(std::mem::replace(&mut t.img, Image { w: 0, h: 0, px: Vec::new() }))
     });
@@ -574,6 +668,30 @@ pub fn test_swipe() {
             });
         });
     });
+}
+
+/// For the live test of the flight: the flying window's frame (points), its sharing type,
+/// and whether Skyshot's captures leave it out. None when the card did not fly.
+pub fn test_fly() -> Option<([f64; 4], usize, bool)> {
+    THUMB.with(|c| c.borrow().as_ref().and_then(|t| t.fly.as_ref()).map(|f| (fly::frame_of(&f.surface), fly::sharing(&f.surface), fly::kept_out(&f.surface))))
+}
+
+/// For the live test of the flight: where the card's picture lies on the screen (points).
+pub fn test_slot() -> Option<[f64; 4]> {
+    THUMB.with(|c| {
+        c.borrow().as_ref().map(|t| {
+            let k = t.surface.scale;
+            let (sx, sy) = thumb::slot(t.small.width(), t.small.height(), t.s);
+            let win = fly::frame_of(&t.surface);
+            [win[0] + sx as f64 / k, win[1] + sy as f64 / k, t.small.width() as f64 / k, t.small.height() as f64 / k]
+        })
+    })
+}
+
+/// For the live test of the flight: whether the flying window is gone, the way in over, how
+/// much of the card has grown in, and how much of it shows (0 to 1).
+pub fn test_arrival() -> Option<(bool, bool, f32, f64)> {
+    THUMB.with(|c| c.borrow().as_ref().map(|t| (t.fly.is_none(), t.enter.is_none(), t.grown, unsafe { objc2::msg_send![&*t.surface.win, alphaValue] })))
 }
 
 /// For the tests: the picture the card shows.

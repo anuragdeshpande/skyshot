@@ -790,7 +790,6 @@ impl Overlay {
     /// lies: the result shown smaller, or a picture marked up again that is shown smaller. The
     /// card's flight starts there, from what was seen (what goes out keeps its full size).
     /// None where it shows at its own size.
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn shown_out(&self) -> Option<R> {
         if let Some((_, View::Whole(r))) = self.back_geom() {
             return Some(r);

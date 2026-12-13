@@ -31,6 +31,8 @@ pub enum Kind {
     Pinned(u32),
     /// The thumbnail of a capture, in a corner of the screen.
     Thumb,
+    /// The capture's picture flying in to its thumbnail (thumb.rs `Fly`).
+    Flight,
     /// The window that trims a recording.
     Trim,
     /// A short list to pick from (the computers to pin a picture on).
