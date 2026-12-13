@@ -1534,6 +1534,10 @@ fn differ(old: &[Laid], new: &[Laid], lh: i32, s: f32, out: &mut Vec<(i32, i32)>
 /// 8 ms a frame). What is left there is, pixel for pixel, what drawing all of it leaves.
 pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixmap>) {
     let c = Ctx { lw, lh, s, bd };
+    // (a preset's picture that played stops on another tab: else `animating` stays true there)
+    if v.tab != PRESETS_TAB {
+        crate::ui::preview::presets_rest();
+    }
     let (cards, its) = build(v, s);
     let mut lays: Vec<Lay> = Vec::new();
     let ops = if v.tab != LOOK_TAB {
@@ -2623,6 +2627,26 @@ mod tests {
         }
         crate::ui::preview::presets_leave();
         last.unwrap();
+    }
+
+    /// A preset's picture that plays stops once another tab is shown: it moves only while its
+    /// tile is drawn, so it would stay "moving" for ever, and the window would ask for frames
+    /// for it on a tab where it is not.
+    #[test]
+    fn a_preset_that_plays_stops_on_another_tab() {
+        if !PRESETS_HERE {
+            return;
+        }
+        let s = 1.0;
+        let (lw, lh) = (((W + 2.0 * M) * s) as i32, ((H + 2.0 * M) * s) as i32);
+        let mut buf = vec![0u8; (lw * lh * 4) as usize];
+        crate::ui::preview::presets_leave();
+        let pointed = View { hover: Some(Item::Preset(1)), ..view(PRESETS_TAB) };
+        draw(&mut buf, lw, lh, s, &pointed, None);
+        assert!(crate::ui::preview::presets_moving() || crate::ui::anim::reduced(), "the preset pointed at plays");
+        draw(&mut buf, lw, lh, s, &view(0), None);
+        assert!(!crate::ui::preview::presets_moving(), "a preset still plays on General");
+        crate::ui::preview::presets_leave();
     }
 
     /// The whole row of an option points at it: a chip wins where it lies, beside it the row;

@@ -54,9 +54,39 @@ impl Drop for Side {
     }
 }
 
+/// For the test: what came of the frame timer and of the preview's window since last reset,
+/// to tell apart a frame timer that does not tick, ticks that find the window busy, and a
+/// preview that is not drawn although frames come.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Counts {
+    /// Ticks of the Settings frame timer.
+    pub ticks: u32,
+    /// Of them, those that found the window busy (nothing drawn), and those where the window
+    /// itself moved (all of it drawn).
+    pub busy: u32,
+    pub own: u32,
+    /// Frames the preview was drawn for.
+    pub drawn: u32,
+    /// Pointer events from the preview's window (a real pointer on it ends a play).
+    pub pointer: u32,
+}
+
 thread_local! {
-    /// For the test: the frames the preview was drawn for.
-    static FRAMES: Cell<u32> = const { Cell::new(0) };
+    static COUNTS: Cell<Counts> = const { Cell::new(Counts { ticks: 0, busy: 0, own: 0, drawn: 0, pointer: 0 }) };
+}
+
+/// Counts something for the test (`Counts`).
+pub fn count(f: impl FnOnce(&mut Counts)) {
+    COUNTS.with(|c| {
+        let mut n = c.get();
+        f(&mut n);
+        c.set(n);
+    });
+}
+
+/// For the test: what was counted since the last call, and counting anew.
+fn counted() -> Counts {
+    COUNTS.with(|c| c.replace(Counts::default()))
 }
 
 /// Where the preview stands with `room_l` and `room_r` points free beside the Settings
@@ -168,7 +198,7 @@ impl Side {
         let drew = setlive::draw(&mut self.surface.buf, lw, lh, s, self.right, self.w, hh, self.bd.as_ref());
         // (the part that changed, when only the picture did)
         let part = setlive::drew_part();
-        FRAMES.with(|f| f.set(f.get() + 1));
+        count(|c| c.drawn += 1);
         let vis = ((anim::ease_out(out) * lw as f32).round() as i32).clamp(1, lw);
         let alpha = ((out * 3.0).min(1.0) * fade * 255.0) as u8;
         let put = (vis, alpha);
@@ -248,6 +278,7 @@ pub fn event(side: &mut Side, ev: Ev) -> bool {
             false
         }
         Ev::MouseMove(x, y) => {
+            count(|c| c.pointer += 1);
             setlive::pointer(Some((x, y)));
             true
         }
@@ -298,43 +329,105 @@ pub fn probe(parent: &Surface, side: Option<&Side>) -> String {
     }
 }
 
+/// For the test: whether the screen is locked (the display link hardly ticks then), by the
+/// session's own word.
+fn screen_locked() -> Option<bool> {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGSessionCopyCurrentDictionary() -> super::ffi::Ref;
+    }
+    unsafe {
+        let d = CGSessionCopyCurrentDictionary();
+        if d.is_null() {
+            return None;
+        }
+        // (a CFDictionary is an NSDictionary)
+        let dict = &*(d as *const AnyObject);
+        let v: Option<Retained<AnyObject>> = msg_send![dict, objectForKey: &*objc2_foundation::NSString::from_str("CGSSessionScreenIsLocked")];
+        let locked = v.map(|v| msg_send![&*v, boolValue]).unwrap_or(false);
+        super::ffi::CFRelease(d);
+        Some(locked)
+    }
+}
+
+/// For the test: which screen the pointer is on and which the Settings window is on (from 0,
+/// as NSScreen lists them), with how many frames a second each shows at most. The frame timer
+/// is a display link of the screen under the pointer (`super::start_timer`).
+fn screens() -> String {
+    unsafe {
+        let all: Retained<objc2_foundation::NSArray<AnyObject>> = msg_send![objc2::class!(NSScreen), screens];
+        let p: NSPoint = msg_send![objc2::class!(NSEvent), mouseLocation];
+        let mut out = format!("{} screen(s)", all.count());
+        let under = (0..all.count()).find(|&i| {
+            let r: NSRect = msg_send![&*all.objectAtIndex(i), frame];
+            p.x >= r.origin.x && p.x < r.origin.x + r.size.width && p.y >= r.origin.y && p.y < r.origin.y + r.size.height
+        });
+        let settings = super::settings::test_screen();
+        for (what, i) in [("pointer", under), ("Settings", settings)] {
+            match i.filter(|&i| i < all.count()) {
+                Some(i) => {
+                    let most: isize = msg_send![&*all.objectAtIndex(i), maximumFramesPerSecond];
+                    out += &format!(", {what} on #{i} (up to {most} a second)");
+                }
+                None => out += &format!(", {what} on none"),
+            }
+        }
+        out
+    }
+}
+
+/// For the test: what keeps the frame timer on or off.
+fn why() -> String {
+    let (own, side, ticking) = super::settings::test_state().unwrap_or((false, false, false));
+    format!(
+        "frame timer {} (window ticking {ticking}); window moving {own} (update check {}, options or presets moving {}, presets {}), preview moving {side} (now {})",
+        if super::timer_on(super::Timer::SettingsFrame) { "on" } else { "off" },
+        crate::update::checking(),
+        crate::ui::settings::animating(),
+        crate::ui::preview::presets_moving(),
+        setlive::animating(),
+    )
+}
+
 /// `SKYSHOT_SETTINGS_LIVE_TEST=1`: Settings opened on Appearance, the preview beside it looked
-/// at, its frames counted while an option plays, another tab (it hides and stops), the
-/// presets and the size's slider by its keys, and Settings closed (the preview goes too);
-/// then Skyshot quits. The log says each step ("settings live: ..."). The settings are put
+/// at, the frames counted while an option plays, another tab (it hides and stops), the
+/// presets, the size's slider by its keys, a preset's picture played and left on its tab, and
+/// Settings closed (the preview goes too); then Skyshot quits. The log says each step
+/// ("settings live: ..."), and with the frames what came of the frame timer (`Counts`), the
+/// screens, less motion and a locked screen, to tell their causes apart. The settings are put
 /// back as they were before it ends.
 pub fn test() {
     use super::{later, log, settings};
     use crate::config;
-    use crate::ui::settings::{Item, Opt, MENUS};
+    use crate::ui::settings::{Item, Opt, MENUS, PRESETS_TAB};
     let before = config::get();
+    log(&format!("settings live: less motion {}, screen locked {:?}", anim::reduced(), screen_locked()));
     settings::open(Some(LOOK_TAB));
     later(0.8, || {
         log(&format!("settings live: on Appearance: {}", settings::test_side().map(|(p, _)| p).unwrap_or_else(|| "Settings not open".into())));
+        log(&format!("settings live: {}", screens()));
         // (an option pointed at plays in the preview: frames come for as long)
-        FRAMES.with(|f| f.set(0));
+        let _ = counted();
         settings::test_focus(None, Some(Item::Row(Opt::Look)));
+        log(&format!("settings live: Look pointed at: {}", why()));
     });
+    later(1.3, || log(&format!("settings live: Look half a second on: {}", why())));
     later(1.8, || {
-        let most: isize = unsafe {
-            let sc: Option<Retained<AnyObject>> = msg_send![objc2::class!(NSScreen), mainScreen];
-            sc.map(|sc| msg_send![&*sc, maximumFramesPerSecond]).unwrap_or(0)
-        };
-        log(&format!("settings live: {} frames in 1 s while Look plays (the screen shows up to {most} a second)", FRAMES.with(|f| f.get())));
+        let n = counted();
+        log(&format!(
+            "settings live: in 1 s while Look plays: {} frame timer ticks ({} found the window busy, {} with its own motion), preview drawn {} times, {} pointer events on it; screen locked {:?}",
+            n.ticks, n.busy, n.own, n.drawn, n.pointer, screen_locked()
+        ));
         settings::test_focus(None, None);
         settings::test_click(Item::Tab(0));
     });
     later(2.6, || {
-        FRAMES.with(|f| f.set(0));
+        let _ = counted();
         log(&format!("settings live: on General: {}", settings::test_side().map(|(p, _)| p).unwrap_or_else(|| "Settings not open".into())));
     });
     later(3.1, || {
-        log(&format!(
-            "settings live: on General, {} frames in 0.5 s; frame timer {}; preview moving {}",
-            FRAMES.with(|f| f.get()),
-            if super::timer_on(super::Timer::SettingsFrame) { "on" } else { "off" },
-            setlive::animating()
-        ));
+        let n = counted();
+        log(&format!("settings live: on General, in 0.5 s: {} ticks, preview drawn {} times; {}", n.ticks, n.drawn, why()));
         for i in 0..config::PRESETS.len() {
             settings::test_click(Item::Preset(i as u8));
             let c = config::get();
@@ -363,8 +456,15 @@ pub fn test() {
         let other = size();
         settings::test_click(Item::Menu(kind));
         log(&format!("settings live: kind {kind} size {home}, kind {} size {other}, back to kind {kind}: size {}", (kind + 1) % 3, size()));
+        // (a preset's picture set playing, and its tab left at once)
+        settings::test_click(Item::Tab(PRESETS_TAB));
+        settings::test_focus(None, Some(Item::Preset(1)));
+        log(&format!("settings live: Premium pointed at on Presets: presets moving {}", crate::ui::preview::presets_moving()));
+        settings::test_focus(None, None);
+        settings::test_click(Item::Tab(0));
     });
-    later(4.0, move || {
+    later(4.4, || log(&format!("settings live: Presets left for General 1 s ago: {}", why())));
+    later(4.6, move || {
         config::update(|c| *c = before.clone());
         let win = settings::test_side().and_then(|(_, w)| w);
         settings::test_click(Item::Close);
@@ -375,7 +475,7 @@ pub fn test() {
                 format!("visible {visible}, still a child {}", up.is_some())
             })
             .unwrap_or_else(|| "there was no preview window".into());
-        log(&format!("settings live: closed: Settings open {}; preview window {gone}; preview moving {}", settings::is_open(), setlive::animating()));
+        log(&format!("settings live: closed: Settings open {}; preview window {gone}; {}", settings::is_open(), why()));
     });
-    later(4.5, super::quit);
+    later(5.1, super::quit);
 }

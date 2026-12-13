@@ -236,12 +236,17 @@ pub fn refresh() {
 
 /// The frame timer: draws while something moves.
 pub fn frame() {
-    WIN.with(|c| {
-        if let Ok(mut g) = c.try_borrow_mut() {
+    setside::count(|n| n.ticks += 1);
+    WIN.with(|c| match c.try_borrow_mut() {
+        Ok(mut g) => {
             if let Some(w) = g.as_mut() {
+                if w.own_moving {
+                    setside::count(|n| n.own += 1);
+                }
                 w.frame();
             }
         }
+        Err(_) => setside::count(|n| n.busy += 1),
     });
 }
 
@@ -576,4 +581,24 @@ pub fn test_focus(focus: Option<Item>, hover: Option<Item>) {
             w.render();
         }
     });
+}
+
+/// For the preview's test: whether the window itself moved at its last frame, whether the
+/// preview did, and whether the frame timer is asked for.
+pub fn test_state() -> Option<(bool, bool, bool)> {
+    WIN.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|w| (w.own_moving, w.side_moving, w.ticking))))
+}
+
+/// For the preview's test: the screen the window is on (from 0, as NSScreen lists them).
+pub fn test_screen() -> Option<usize> {
+    WIN.with(|c| {
+        let g = c.try_borrow().ok()?;
+        let w = g.as_ref()?;
+        unsafe {
+            let sc: Option<Retained<AnyObject>> = msg_send![&*w.surface.win, screen];
+            let sc = sc?;
+            let all: Retained<objc2_foundation::NSArray<AnyObject>> = msg_send![class!(NSScreen), screens];
+            (0..all.count()).find(|&i| std::ptr::eq(Retained::as_ptr(&all.objectAtIndex(i)), Retained::as_ptr(&sc)))
+        }
+    })
 }

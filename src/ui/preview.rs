@@ -292,7 +292,18 @@ pub fn presets_moving() -> bool {
     PRESETS.with(|st| st.try_borrow().map(|st| st.live.is_some() || st.want.is_some()).unwrap_or(false))
 }
 
-/// Settings shows another tab, or is gone: nothing of the presets' pictures is kept.
+/// Settings shows another tab: a picture that plays stops there (it moves only while its
+/// tile is drawn, and would otherwise count as moving for ever, and the window give frames for
+/// it). The pictures made are kept; one pointed at again plays again.
+pub fn presets_rest() {
+    PRESETS.with(|st| {
+        if let Ok(mut st) = st.try_borrow_mut() {
+            (st.live, st.want, st.seen) = (None, None, None);
+        }
+    });
+}
+
+/// Settings is gone: nothing of the presets' pictures is kept.
 pub fn presets_leave() {
     PRESETS.with(|st| {
         if let Ok(mut st) = st.try_borrow_mut() {
