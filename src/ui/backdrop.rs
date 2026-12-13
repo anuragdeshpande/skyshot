@@ -1144,8 +1144,8 @@ mod tests {
         // (opened again, the keys are on the ground in use)
         o.key_down(Key::Letter(b'B'), true, false);
         assert_eq!(o.chip_focus, Some(1));
-        // The rings: Backdrop stands with what goes out, opens its arc, and a click on it
-        // keeps the ring.
+        // The rings: Backdrop stands right before the three in red, opens its arc, and a
+        // click on it keeps the ring.
         for kind in [radial::Kind::One, radial::Kind::Two] {
             let mut o = ov(Vec::new());
             o.ring_kind = Some(kind);
@@ -1153,9 +1153,14 @@ mod tests {
             o.rbutton_up(700, 450);
             let acts = o.ring_acts(kind);
             let i = acts.iter().position(|b| *b == Btn::Backdrop).expect("Backdrop on the ring");
-            assert_eq!(acts[i - 1], Btn::Print);
-            // (without Delay capture, a scrolling capture stands before the recordings)
-            assert_eq!(acts.iter().rev().take(4).rev().copied().collect::<Vec<_>>(), vec![if DELAYS { Btn::Delay } else { Btn::Scroll }, Btn::Record, Btn::Gif, Btn::Close]);
+            // (Backdrop stands just before the red ones; without Delay capture, a scrolling
+            // capture may stand among them on the Mac, so only the last three are sure there)
+            if DELAYS {
+                assert!(trio(acts[i + 1]), "{:?}", acts[i + 1]);
+                assert_eq!(acts.iter().rev().take(4).rev().copied().collect::<Vec<_>>(), vec![Btn::Delay, Btn::Record, Btn::Gif, Btn::Close]);
+            } else {
+                assert_eq!(acts.iter().rev().take(3).rev().copied().collect::<Vec<_>>(), vec![Btn::Record, Btn::Gif, Btn::Close], "{acts:?}");
+            }
             o.key_down(Key::Letter(b'B'), true, false);
             assert_eq!(o.chips_of(), Some(Btn::Backdrop));
             o.key_down(Key::Right, false, false);

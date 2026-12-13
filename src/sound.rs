@@ -1,4 +1,5 @@
-//! Sounds: a soft shutter, the countdown's ticks, a chime when a recording starts and stops.
+//! Sounds: a camera's shutter click, the countdown's ticks, two short notes when a recording
+//! starts and stops.
 //!
 //! Every sound is made here, in code, the first time it is needed (44.1 kHz, 16 bit, one
 //! channel) and kept: there are no audio files. `play` only hands the sound to a thread of its
@@ -15,15 +16,15 @@ pub enum Sound {
     Shutter,
     /// One second of a countdown.
     Tick,
-    /// Its last second: a little brighter.
+    /// Its last second: a touch higher.
     LastTick,
     /// A recording begins.
     RecordStart,
     /// A recording was stopped and saved.
     RecordStop,
-    /// "Copy text" put the text on the clipboard: softer than the shutter.
+    /// "Copy text" put the text on the clipboard: the shutter's first click alone, lighter.
     TextCopied,
-    /// Something did not work: gentle, not an alarm.
+    /// Something did not work: one low, soft tone, not an alarm.
     Error,
 }
 
@@ -51,10 +52,11 @@ impl Sound {
     /// Its loudest sample, in dB below full scale: low, so that it sits under whatever plays.
     fn peak_db(self) -> f32 {
         match self {
-            Sound::Shutter | Sound::RecordStart | Sound::RecordStop => -14.0,
-            Sound::LastTick | Sound::Error => -15.0,
-            Sound::Tick => -16.0,
-            Sound::TextCopied => -17.0,
+            Sound::Shutter => -12.0,
+            Sound::Error => -14.0,
+            Sound::RecordStart | Sound::RecordStop => -15.0,
+            Sound::LastTick | Sound::TextCopied => -16.0,
+            Sound::Tick => -17.0,
         }
     }
 }
@@ -175,94 +177,79 @@ pub fn wav_of(pcm: &[i16]) -> Vec<u8> {
 }
 
 // ---- how each sound is made ----
+//
+// Plain, dry and short: clicks as small mechanical things make them, a soft tone where a
+// click would say too little, and two small struck notes for a recording. A click is a short breath of noise around one pitch (the snap),
+// a small tone that dies at once (the part that was struck) and a thump under it (its weight).
 
-/// A tone's overtones: (times the note's pitch, how loud, the time in ms it takes to fall to
-/// about a third). The higher ones are quieter and die sooner, which is what makes a struck
-/// thing sound soft instead of electronic.
-type Partials = [(f32, f32, f32)];
+/// One mechanical click from `start` on: `pitch` is where its snap sits, `fall` the time in ms
+/// it takes to drop to about a third, `low` where its thump starts.
+fn click(v: &mut [f32], start: f32, pitch: f32, fall: f32, low: f32, level: f32, seed: u32) {
+    burst(v, start, pitch, 1.1, fall, level * 3.0, seed);
+    glide(v, start, pitch * 0.62, pitch * 0.56, fall * 1.3, 0.3, level * 0.3);
+    glide(v, start, low, low * 0.55, fall * 2.0, 1.0, level * 0.26);
+}
 
-/// A small struck bar, between a bell and a marimba: the chimes. The upper overtones sit a
-/// little off the whole multiples, as a real bar's do, and are gone long before the note.
-const CHIME: &Partials = &[(1.0, 1.0, 80.0), (2.0, 0.42, 50.0), (3.01, 0.22, 30.0), (4.07, 0.12, 18.0), (5.43, 0.055, 10.0)];
-/// The same, duller and rounder: the error.
-const DULL: &Partials = &[(1.0, 1.0, 50.0), (2.0, 0.45, 34.0), (3.01, 0.2, 22.0), (4.1, 0.09, 13.0)];
-/// A small block of wood (a bar's second way of swinging is 2.76 times its first).
-const WOOD: &Partials = &[(1.0, 1.0, 10.0), (2.76, 0.28, 4.5), (5.4, 0.07, 2.0)];
-/// The same block, struck so that it rings a little longer and clearer.
-const WOOD_BRIGHT: &Partials = &[(1.0, 1.0, 18.0), (2.0, 0.3, 9.0), (2.76, 0.22, 5.5), (5.4, 0.07, 2.0)];
-/// The note alone, long: the quiet voice an octave under a note.
-const UNDER: &Partials = &[(1.0, 1.0, 70.0)];
+/// A small struck bar's overtones: (times the note's pitch, how loud, the time in ms it takes
+/// to fall to about a third). The higher ones are quieter and gone sooner, which is what makes
+/// it sound struck and soft instead of electronic.
+const BAR: &[(f32, f32, f32)] = &[(1.0, 1.0, 42.0), (2.0, 0.35, 26.0), (3.01, 0.14, 14.0)];
 
-/// A full note: the struck bar, the same again a hair sharp and quieter (the two drift apart
-/// slowly, which is what makes one voice sound like more), and a quiet voice an octave under.
-fn note(v: &mut [f32], start: f32, pitch: f32, partials: &Partials, attack: f32, level: f32) {
-    tone(v, start, pitch, partials, attack, level);
-    tone(v, start, pitch * 1.004, partials, attack * 1.3, level * 0.3);
-    tone(v, start, pitch * 0.5, UNDER, attack * 1.6, level * 0.13);
+/// A struck note from `start` on: its overtones, each dying at its own speed.
+fn tone(v: &mut [f32], start: f32, pitch: f32, partials: &[(f32, f32, f32)], attack: f32, level: f32) {
+    let from = at(start);
+    for (i, x) in v.iter_mut().enumerate().skip(from) {
+        let t = (i - from) as f32 / RATE as f32;
+        let sum: f32 = partials.iter().map(|&(times, loud, fall)| loud * (-t * 1000.0 / fall).exp() * (std::f32::consts::TAU * pitch * times * t).sin()).sum();
+        *x += level * rise(t * 1000.0, attack) * sum;
+    }
+}
+
+/// A soft, round tone that slides a little: the "dunk". With a quiet octave
+/// above it, gone sooner, so that small speakers have something to say too.
+fn boop(v: &mut [f32], pitch_from: f32, pitch_to: f32, fall: f32, attack: f32) {
+    glide(v, 0.0, pitch_from, pitch_to, fall, attack, 1.0);
+    glide(v, 0.0, pitch_from * 2.0, pitch_to * 2.0, fall * 0.55, attack, 0.16);
 }
 
 /// The sound's samples.
 pub fn samples(s: Sound) -> Vec<i16> {
-    // (how long, and how much of the small room is mixed in)
-    let (ms, room) = match s {
-        Sound::Shutter => (175.0, 0.9),
-        Sound::Tick => (84.0, 0.8),
-        Sound::LastTick => (128.0, 0.8),
-        Sound::RecordStart | Sound::RecordStop => (348.0, 1.0),
-        Sound::TextCopied => (112.0, 1.0),
-        Sound::Error => (340.0, 0.9),
+    let ms = match s {
+        Sound::Shutter => 130.0,
+        Sound::Tick | Sound::LastTick | Sound::TextCopied => 50.0,
+        Sound::RecordStart | Sound::RecordStop => 260.0,
+                Sound::Error => 180.0,
     };
     let mut v = vec![0.0f32; at(ms)];
     match s {
-        // Two soft parts, as a shutter opens and closes: each a short breath of noise around
-        // one pitch with a lower, warmer one under it, and a thump that drops in pitch and
-        // gives it a body.
+        // A camera's "click-clack": the shutter snaps open (sharp, with a crisp edge on top),
+        // and 46 ms later falls shut (lower, softer, a little longer).
         Sound::Shutter => {
-            burst(&mut v, 2.0, 2400.0, 0.9, 5.0, 0.85, 0x51A7);
-            burst(&mut v, 2.0, 800.0, 0.8, 7.0, 0.3, 0x2C91);
-            glide(&mut v, 2.0, 320.0, 190.0, 13.0, 2.0, 0.13);
-            burst(&mut v, 62.0, 1500.0, 0.8, 9.0, 1.0, 0x0B5E);
-            burst(&mut v, 62.0, 600.0, 0.8, 12.0, 0.4, 0x6D03);
-            glide(&mut v, 62.0, 250.0, 140.0, 22.0, 2.0, 0.2);
+            click(&mut v, 2.0, 3200.0, 3.0, 230.0, 1.0, 0x51A7);
+            burst(&mut v, 2.0, 5600.0, 0.8, 1.4, 1.2, 0x2C91);
+            click(&mut v, 48.0, 1900.0, 5.0, 170.0, 0.42, 0x0B5E);
+            burst(&mut v, 48.0, 3800.0, 0.8, 2.2, 0.27, 0x6D03);
         }
-        // (the block, the knock of what struck it, and the low of the hand behind it)
-        Sound::Tick => {
-            tone(&mut v, 1.0, 1000.0, WOOD, 0.6, 1.0);
-            burst(&mut v, 1.0, 3000.0, 0.7, 1.5, 0.25, 0x71C4);
-            glide(&mut v, 1.0, 430.0, 300.0, 8.0, 1.2, 0.3);
-        }
-        // (a fourth higher, and it rings a little longer)
-        Sound::LastTick => {
-            tone(&mut v, 1.0, 1333.0, WOOD_BRIGHT, 0.6, 1.0);
-            tone(&mut v, 1.0, 1333.0 * 1.005, WOOD_BRIGHT, 0.8, 0.25);
-            burst(&mut v, 1.0, 3400.0, 0.7, 1.5, 0.25, 0x71C5);
-            glide(&mut v, 1.0, 520.0, 380.0, 9.0, 1.2, 0.28);
-        }
-        // Two notes a fifth apart (D and A): up to begin, down to end.
+        // A clock's tick: one small click.
+        Sound::Tick => click(&mut v, 1.0, 2300.0, 2.2, 420.0, 1.0, 0x71C4),
+        // (the same, a touch higher)
+        Sound::LastTick => click(&mut v, 1.0, 2900.0, 2.2, 520.0, 1.0, 0x71C4),
+        // The first half of the shutter, without its crisp edge: a lighter click.
+        Sound::TextCopied => click(&mut v, 2.0, 3200.0, 3.0, 230.0, 1.0, 0x51A7),
+        // Two short notes of a small struck bar, a fifth apart (D and A), the second softer:
+        // up to begin, down to end.
         Sound::RecordStart => {
-            note(&mut v, 0.0, 587.33, CHIME, 5.0, 1.0);
-            note(&mut v, 105.0, 880.0, CHIME, 5.0, 0.88);
+            tone(&mut v, 0.0, 587.33, BAR, 4.0, 1.0);
+            tone(&mut v, 85.0, 880.0, BAR, 4.0, 0.7);
         }
         Sound::RecordStop => {
-            note(&mut v, 0.0, 880.0, CHIME, 5.0, 0.88);
-            note(&mut v, 105.0, 587.33, CHIME, 5.0, 1.0);
+            tone(&mut v, 0.0, 880.0, BAR, 4.0, 1.0);
+            tone(&mut v, 85.0, 587.33, BAR, 4.0, 0.7);
         }
-        // One round drop that rises a little, with its own octave above (quiet, gone sooner)
-        // and below.
-        Sound::TextCopied => {
-            glide(&mut v, 0.0, 520.0, 700.0, 22.0, 4.0, 1.0);
-            glide(&mut v, 0.0, 523.0, 704.0, 22.0, 5.0, 0.3);
-            glide(&mut v, 0.0, 1040.0, 1400.0, 12.0, 4.0, 0.3);
-            glide(&mut v, 0.0, 1565.0, 2110.0, 7.0, 4.0, 0.1);
-            glide(&mut v, 0.0, 260.0, 350.0, 26.0, 6.0, 0.14);
-        }
-        // Two low, round notes, the second lower: "hm-hm", not an alarm.
-        Sound::Error => {
-            note(&mut v, 0.0, 392.0, DULL, 8.0, 1.0);
-            note(&mut v, 125.0, 311.13, DULL, 8.0, 0.92);
-        }
+        // One low, soft "dunk".
+        Sound::Error => boop(&mut v, 235.0, 150.0, 36.0, 5.0),
     }
-    finish(v, s.peak_db(), room)
+    finish(v, s.peak_db(), if matches!(s, Sound::Shutter) { 1.0 } else { 0.0 })
 }
 
 /// The sample at a time in milliseconds.
@@ -276,20 +263,6 @@ fn rise(t_ms: f32, ms: f32) -> f32 {
         1.0
     } else {
         0.5 - 0.5 * (std::f32::consts::PI * t_ms / ms).cos()
-    }
-}
-
-/// A struck note from `start` on: its overtones, each dying at its own speed.
-fn tone(v: &mut [f32], start: f32, pitch: f32, partials: &Partials, attack: f32, level: f32) {
-    let from = at(start);
-    for (i, x) in v.iter_mut().enumerate().skip(from) {
-        let t = (i - from) as f32 / RATE as f32;
-        let ms = t * 1000.0;
-        let mut sum = 0.0;
-        for &(times, loud, fall) in partials {
-            sum += loud * (-ms / fall).exp() * (std::f32::consts::TAU * pitch * times * t).sin();
-        }
-        *x += level * rise(ms, attack) * sum;
     }
 }
 
@@ -333,44 +306,28 @@ fn burst(v: &mut [f32], start: f32, pitch: f32, width: f32, fall: f32, level: f3
         let low = s2 + a2 * s1 + a3 * v3;
         s1 = 2.0 * band - s1;
         s2 = 2.0 * low - s2;
-        *x += level * rise(ms, 1.0) * (-ms / fall).exp() * band * k;
+        *x += level * rise(ms, 0.35) * (-ms / fall).exp() * band * k;
     }
 }
 
-/// What every sound gets at the end: a little air from a small room, the harsh top taken off,
-/// no standing offset, silence at both ends, and its loudness.
-fn finish(mut v: Vec<f32>, peak_db: f32, room: f32) -> Vec<i16> {
-    // A small, soft room. First what comes back from its walls within 30 ms: eight echoes at
-    // uneven times, some turned over, each duller than the sound and much quieter. Then a
-    // very short tail: three loops of uneven length that feed themselves, duller each time
-    // round, and fall by 60 dB in about 0.15 s. Both are far under the sound itself: air
-    // around it, nothing that smears.
-    if room > 0.0 {
+/// What every sound gets at the end: (the shutter only) the first thing that comes back from
+/// a table top, the top above what a small speaker says taken off, no standing offset, silence
+/// at both ends, and its loudness. No room and no tail: dry.
+fn finish(mut v: Vec<f32>, peak_db: f32, near: f32) -> Vec<i16> {
+    if near > 0.0 {
         let dry = v.clone();
-        for (ms, loud) in [(4.7, 0.10f32), (7.3, -0.09), (10.9, 0.08), (13.3, 0.07), (17.9, -0.06), (21.1, 0.05), (25.7, -0.04), (29.9, 0.035)] {
+        for (ms, loud) in [(2.3, 0.16f32), (3.7, -0.10), (5.9, 0.06)] {
             let d = at(ms);
             let mut low = 0.0f32;
             for i in d..v.len() {
-                low += 0.32 * (dry[i - d] - low);
-                v[i] += room * loud * low;
-            }
-        }
-        for (ms, loud) in [(19.3, 0.05f32), (24.1, -0.045), (30.7, 0.04)] {
-            let d = at(ms);
-            // (so that each time round is quieter by the same share of the 60 dB)
-            let back = 10f32.powf(-3.0 * ms / 150.0);
-            let mut line = vec![0.0f32; v.len()];
-            let mut low = 0.0f32;
-            for i in d..v.len() {
-                low += 0.3 * (dry[i - d] + back * line[i - d] - low);
-                line[i] = low;
-                v[i] += room * loud * low;
+                low += 0.45 * (dry[i - d] - low);
+                v[i] += near * loud * low;
             }
         }
     }
-    // The top taken off, twice over (gently above 6 kHz), then anything standing still
+    // The top taken off, twice over (gently above 9 kHz), then anything standing still
     // (below 35 Hz) taken out.
-    let c = 1.0 - (-std::f32::consts::TAU * 6000.0 / RATE as f32).exp();
+    let c = 1.0 - (-std::f32::consts::TAU * 9000.0 / RATE as f32).exp();
     let (mut l1, mut l2, mut px, mut py) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     for x in v.iter_mut() {
         l1 += c * (*x - l1);
@@ -407,7 +364,7 @@ mod tests {
     fn every_sound_is_short() {
         for s in ALL {
             let ms = samples(s).len() as f32 * 1000.0 / RATE as f32;
-            assert!((40.0..=350.0).contains(&ms), "{s:?} lasts {ms} ms");
+            assert!((40.0..=260.0).contains(&ms), "{s:?} lasts {ms} ms");
         }
     }
 
@@ -417,7 +374,7 @@ mod tests {
             let v = samples(s);
             let peak = db(v.iter().map(|x| x.unsigned_abs()).max().unwrap() as f32);
             assert!((peak - s.peak_db()).abs() < 0.05, "{s:?} peaks at {peak} dB");
-            assert!((-18.0..=-13.5).contains(&peak), "{s:?} peaks at {peak} dB");
+            assert!((-18.0..=-11.95).contains(&peak), "{s:?} peaks at {peak} dB");
             // (and it is more than one spike: it carries some energy)
             let rms = (v.iter().map(|x| (*x as f64).powi(2)).sum::<f64>() / v.len() as f64).sqrt() as f32;
             assert!(db(rms) > -45.0, "{s:?} is all but silent: {} dB", db(rms));
@@ -444,21 +401,110 @@ mod tests {
             let edge = |r: &[i16]| r.iter().map(|x| x.unsigned_abs()).max().unwrap() as f32 / peak;
             assert!(edge(&v[..at(0.2)]) < 0.08, "{s:?} starts with a jump: {}", edge(&v[..at(0.2)]));
             assert!(edge(&v[v.len() - at(3.0)..]) < 0.02, "{s:?} ends with a jump: {}", edge(&v[v.len() - at(3.0)..]));
-            // (no jump anywhere either: neighbours never differ by more than a third of the peak)
+            // no jump anywhere either: a tone's neighbours never differ by more than a third of the peak;
+            // a click is noise up to a few kHz, whose neighbours differ by more, and what keeps it
+            // from jumping is that nothing above 9 kHz is left in it
             let step = v.windows(2).map(|w| (w[1] as i32 - w[0] as i32).unsigned_abs()).max().unwrap() as f32 / peak;
-            assert!(step < 0.34, "{s:?} jumps by {step} of its peak");
+            let most = if matches!(s, Sound::RecordStart | Sound::RecordStop | Sound::Error) { 0.34 } else { 0.9 };
+            assert!(step < most, "{s:?} jumps by {step} of its peak");
         }
     }
 
     /// Nothing harsh: how fast the samples change against how big they are says where the
-    /// energy sits (a pure tone at 5 kHz gives 0.49, at 2 kHz 0.08).
+    /// energy sits (a pure tone at 5 kHz gives 0.49, at 2 kHz 0.08). A click is crisp, so it
+    /// may sit higher than a tone, but its weight stays under 4 kHz; a tone stays low.
     #[test]
     fn no_sound_is_harsh() {
         for s in ALL {
             let v = samples(s);
             let moved: f64 = v.windows(2).map(|w| ((w[1] - w[0]) as f64).powi(2)).sum();
             let size: f64 = v.iter().map(|x| (*x as f64).powi(2)).sum();
-            assert!(moved / size < 0.2, "{s:?} is bright: {}", moved / size);
+            let most = if matches!(s, Sound::RecordStart | Sound::RecordStop | Sound::Error) { 0.03 } else { 0.3 };
+            assert!(moved / size < most, "{s:?} is bright: {}", moved / size);
+        }
+    }
+
+    /// How loud the sound is around each millisecond, against its loudest one (in dB).
+    fn loudness(s: Sound) -> Vec<f32> {
+        let v = samples(s);
+        let e: Vec<f32> = v.chunks(at(1.0)).map(|c| (c.iter().map(|x| (*x as f32).powi(2)).sum::<f32>() / c.len() as f32).sqrt()).collect();
+        let top = e.iter().cloned().fold(1e-9, f32::max);
+        e.iter().map(|x| 20.0 * (x.max(1e-9) / top).log10()).collect()
+    }
+
+    /// Dry: nothing rings on. A click is 30 dB down within 25 ms of its loudest moment and
+    /// stays there; a tone is 30 dB down by the last fifth of its time (a recording's two notes 25).
+    #[test]
+    fn nothing_rings() {
+        for s in ALL {
+            let e = loudness(s);
+            let top = e.iter().position(|x| *x == 0.0).unwrap();
+            let from = match s {
+                Sound::Tick | Sound::LastTick | Sound::TextCopied => top + 25,
+                // (the shutter: after its second click, which comes within 60 ms of the first)
+                Sound::Shutter => top + 60 + 30,
+                Sound::RecordStart | Sound::RecordStop | Sound::Error => e.len() * 4 / 5,
+            };
+            let left = e[from..].iter().cloned().fold(-200.0, f32::max);
+            // (a recording's second note begins 85 ms in, so it has less time: 25 dB)
+            let most = if matches!(s, Sound::RecordStart | Sound::RecordStop) { -25.0 } else { -30.0 };
+            assert!(left < most, "{s:?} still sounds at {left} dB after {from} ms");
+        }
+    }
+
+    /// The shutter is a "click-clack": two short clicks 30 to 60 ms apart, the first the
+    /// louder, with all but silence between them and no more than 200 ms in all.
+    #[test]
+    fn the_shutter_is_two_clicks() {
+        let e = loudness(Sound::Shutter);
+        assert!(e.len() <= 200 && e.len() >= 120, "{} ms", e.len());
+        let first = e.iter().position(|x| *x == 0.0).unwrap();
+        assert!(first < 8, "the first click comes at {first} ms");
+        let (second, loud) = e.iter().enumerate().skip(first + 20).fold((0, -200.0f32), |m, (i, x)| if *x > m.1 { (i, *x) } else { m });
+        assert!((30..=60).contains(&(second - first)), "the clicks are {} ms apart", second - first);
+        assert!((-12.0..-2.0).contains(&loud), "the second click is at {loud} dB of the first");
+        let gap = e[first + 15..second - 3].iter().cloned().fold(0.0, f32::min);
+        assert!(gap < loud - 12.0, "between the clicks: {gap} dB");
+        // (each is short: 20 dB down within 12 ms, the softer second within 15)
+        assert!(e[first + 12] < -20.0 && e[second + 15] < loud - 20.0, "{} {}", e[first + 12], e[second + 15]);
+    }
+
+    /// The lighter click is the shutter's first, and the last tick sits above the tick.
+    #[test]
+    fn the_clicks_are_related() {
+        // (where a sound's energy sits: the same measure as the harshness)
+        let bright = |v: &[i16]| {
+            let moved: f64 = v.windows(2).map(|w| ((w[1] - w[0]) as f64).powi(2)).sum();
+            moved / v.iter().map(|x| (*x as f64).powi(2)).sum::<f64>()
+        };
+        assert!(bright(&samples(Sound::LastTick)) > bright(&samples(Sound::Tick)) * 1.1);
+        // (the same click, without the shutter's crisp edge)
+        assert!(bright(&samples(Sound::TextCopied)) < bright(&samples(Sound::Shutter)[..at(40.0)]));
+        assert!(Sound::TextCopied.peak_db() < Sound::Shutter.peak_db() - 3.0);
+        assert!(samples(Sound::TextCopied).len() < samples(Sound::Shutter).len() / 2);
+        assert_eq!(samples(Sound::Tick).len(), samples(Sound::LastTick).len());
+        // (a recording's two notes: up to begin, down to end; counted by how often they cross)
+        let crossings = |v: &[i16]| v.windows(2).filter(|w| (w[0] < 0) != (w[1] < 0)).count();
+        for (s, up) in [(Sound::RecordStart, true), (Sound::RecordStop, false)] {
+            let v = samples(s);
+            let (a, b) = (crossings(&v[at(5.0)..at(45.0)]), crossings(&v[at(110.0)..at(150.0)]));
+            assert!(if up { b > a } else { b < a }, "{s:?}: {a} then {b}");
+        }
+    }
+
+    /// For looking at: `cargo test --release sounds_in_numbers -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn sounds_in_numbers() {
+        for s in ALL {
+            let v = samples(s);
+            let peak = v.iter().map(|x| x.unsigned_abs()).max().unwrap() as f32;
+            let rms = (v.iter().map(|x| (*x as f64).powi(2)).sum::<f64>() / v.len() as f64).sqrt() as f32;
+            let moved: f64 = v.windows(2).map(|w| ((w[1] - w[0]) as f64).powi(2)).sum();
+            let size: f64 = v.iter().map(|x| (*x as f64).powi(2)).sum();
+            let step = v.windows(2).map(|w| (w[1] as i32 - w[0] as i32).unsigned_abs()).max().unwrap() as f32 / peak;
+            println!("{s:?}: {:.0} ms, peak {:.1} dB, rms {:.1} dB, bright {:.3}, step {step:.2}", v.len() as f32 * 1000.0 / RATE as f32, db(peak), db(rms), moved / size);
+            println!("  {:?}", loudness(s).iter().step_by(4).map(|x| x.round() as i32).collect::<Vec<_>>());
         }
     }
 

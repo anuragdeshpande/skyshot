@@ -157,8 +157,15 @@ pub fn by_use(v: Vec<Btn>, on: bool) -> Vec<Btn> {
 /// Record and GIF, the three in red, and Close keep their places whatever was used: the
 /// others arrange themselves in the places around them.
 pub fn by_rank(v: Vec<Btn>, rank: &[String]) -> Vec<Btn> {
+    ranked_but(v, rank, false)
+}
+
+/// `by_rank`; on a ring (`ring`) Whole page and Backdrop keep their places too, beside the
+/// three in red: the five that open a band of choices stand side by side there, so that the
+/// band stays open from one to the next (`open_arc`).
+fn ranked_but(v: Vec<Btn>, rank: &[String], ring: bool) -> Vec<Btn> {
     let at = |b: &Btn| use_name(*b).and_then(|n| rank.iter().position(|x| x == n)).unwrap_or(usize::MAX);
-    let fixed = |b: &Btn| trio(*b) || *b == Btn::Close;
+    let fixed = |b: &Btn| trio(*b) || *b == Btn::Close || (ring && matches!(b, Btn::Scroll | Btn::Backdrop));
     let mut free: Vec<Btn> = v.iter().copied().filter(|b| !fixed(b)).collect();
     // (a stable sort: what was never used keeps its own order, after the rest)
     free.sort_by_key(|b| at(b));
@@ -254,6 +261,14 @@ const BACK_WAIT: f32 = 0.07;
 /// for `LINGER` before they fold away, so that passing over it does not fold and unfold them. s.
 const SWAP: f32 = 0.14;
 const LINGER: f32 = 0.2;
+/// How long the pointer lies on a neighbour, where it may only be passing on its way to the
+/// choices that stand open, before that neighbour takes over (s).
+const PASS: f32 = 0.13;
+
+/// "Now", the first of the seconds: how large its dot is (units; a recording's is 5) and how
+/// long one breath of its glow takes while it is pointed at (s).
+const NOW_DOT: f32 = 6.0;
+const NOW_BEAT: f32 = 1.1;
 
 /// The ring that comes back after a drawn mark is put where it covers none of the mark: its
 /// disc is counted this much wider than the band of commands, and it stays this far from the
@@ -438,6 +453,14 @@ pub struct Ring {
     /// A tool whose options Esc just shut: resting on it does not open them again until the
     /// pointer has left it (a click still does).
     rested: Option<usize>,
+    /// Where the pointer last lay on what is lit itself, a tool or a command (its angle, its
+    /// distance): from there on it is either heading for the choices that stand open, across
+    /// a neighbour, or along the band to that neighbour (`ring_pick`).
+    anchor: Option<(f32, f32)>,
+    /// The commands were last sent out (`step_out`).
+    stepped: bool,
+    /// Since when "now", the first of the seconds, is pointed at: its dot breathes.
+    pulse: Option<Instant>,
     pub look: Look,
     /// The most used command, lit when the ring opens ("Favourite under pointer").
     pub fav: Option<Slot>,
@@ -687,6 +710,9 @@ impl Ring {
         self.lingers = None;
         self.dwell = None;
         self.rested = None;
+        self.anchor = None;
+        self.stepped = false;
+        self.pulse = None;
         self.hover = None;
         self.kb = false;
         self.pressed = false;
@@ -758,13 +784,20 @@ impl Ring {
     /// following another tool's unfold at once, as they always did).
     fn open_arc(&mut self, mut new: Opts, anim: bool) {
         let chips = new.cmd.is_some();
-        // A tool's options in place of another tool's: the band stays as far open as it is,
-        // its arc moves over from where it is drawn now, and the choices cross-fade (`SWAP`).
-        let swap = self.opts.as_ref().filter(|o| !chips && o.cmd.is_none() && o.parent.is_some() && new.parent.is_some() && o.parent != new.parent).and_then(|o| Some((o, self.opt_q().filter(|q| *q > 0.0)?)));
+        // A tool's options in place of another tool's, or a command's choices in place of
+        // another command's: the band stays as far open as it is, its arc moves over from
+        // where it is drawn now, and the choices cross-fade (`SWAP`).
+        let follows = |o: &Opts| if chips { o.cmd.is_some() && o.cmd != new.cmd } else { o.cmd.is_none() && o.parent.is_some() && new.parent.is_some() && o.parent != new.parent };
+        let swap = self.opts.as_ref().filter(|o| follows(o)).and_then(|o| Some((o, self.opt_q().filter(|q| *q > 0.0)?)));
         if let Some((old, q)) = swap {
             let now = crate::ui::anim::now();
             if anim {
-                new.was = self.opt_arc(old, q).map(|(a0, a1, _)| (a0, a1, now));
+                // (the short way round: from the last tool of the ring with tools to the
+                // first, the arc went all the way round the ring)
+                new.was = self.opt_arc(old, q).map(|(a0, a1, _)| {
+                    let by = new.mid - turn((a0 + a1) / 2.0, new.mid) - (a0 + a1) / 2.0;
+                    (a0 + by, a1 + by, now)
+                });
                 new.since = old.since;
                 self.faded = Some((old.clone(), now));
             } else {
@@ -909,6 +942,12 @@ impl Ring {
         })
     }
 
+    /// For the tests: the arc of the open options as drawn now (from and to, degrees).
+    #[cfg(test)]
+    pub fn arc_now(&self) -> Option<(f32, f32)> {
+        self.opts.as_ref().zip(self.opt_q()).and_then(|(o, q)| self.opt_arc(o, q)).map(|a| (a.0, a.1))
+    }
+
     /// For the tests: the inner edge of the commands, the outer edge of the open options and
     /// that of options folding away, as drawn now (units; None: not drawn).
     #[cfg(test)]
@@ -974,6 +1013,7 @@ impl Ring {
             || self.gone.is_some()
             || self.faded.is_some()
             || self.lingers.is_some()
+            || self.pulse.is_some()
             || self.swap_q() < 1.0
             || [&self.rim, &self.rim_on, &self.push, &self.band].iter().any(|g| g.busy())
             || self.said.borrow().1.map(|s| crate::ui::anim::since(s).as_secs_f32() < 0.2).unwrap_or(false)
@@ -1184,7 +1224,11 @@ impl Ring {
         if self.gone.as_ref().map(|(_, at, _)| !anim || crate::ui::anim::since(at).as_secs_f32() >= FOLD).unwrap_or(false) {
             self.gone = None;
         }
-        let out = self.kind == Kind::One && self.opts.is_some();
+        // (stepped out for options that are gone, they stay out while the pointer lies on the
+        // part of them that is beyond where they rest: they would step back from under it,
+        // and a click meant for a command would fall beside the ring)
+        let held = self.stepped && self.armed && !self.kb && matches!(self.hover, Some(Slot::Act(_))) && self.dist > geo(self.kind, self.look.grad).a1 - 2.0 && self.dist <= self.g().a1 + 10.0;
+        let out = self.kind == Kind::One && (self.opts.is_some() || held);
         // (the band as thick as what is open in it, or folding away in it, needs)
         if self.kind == Kind::One {
             let chips = match (&self.opts, &self.gone) {
@@ -1201,6 +1245,7 @@ impl Ring {
             return;
         }
         self.push.go(if out { 1.0 } else { 0.0 }, PUSH, anim);
+        self.stepped = out;
     }
 
     /// For the tests: forgets the pictures kept of it, so that it is drawn afresh.
@@ -1357,12 +1402,13 @@ impl Overlay {
     /// The commands of the ring, clockwise from the top: what goes out first, then editing,
     /// text and privacy, capturing more, and Close last.
     pub(super) fn ring_acts(&self, kind: Kind) -> Vec<Btn> {
-        let mut v = vec![Btn::Copy, Btn::Save, Btn::Pin, Btn::Pdf, Btn::Print, Btn::Backdrop];
+        let mut v = vec![Btn::Copy, Btn::Save, Btn::Pin, Btn::Pdf, Btn::Print];
         if kind == Kind::Two {
             v.push(MARKUP);
         }
-        // (the three in red stand side by side, between Whole page and Close, in every ring)
-        v.extend([Btn::Undo, Btn::Ocr, Btn::Private, Btn::Scroll, Btn::Delay, Btn::Record, Btn::Gif, Btn::Close]);
+        // (the three in red stand side by side before Close in every ring, and Whole page and
+        // Backdrop right before them: the five that open a band of choices are neighbours)
+        v.extend([Btn::Undo, Btn::Ocr, Btn::Private, Btn::Scroll, Btn::Backdrop, Btn::Delay, Btn::Record, Btn::Gif, Btn::Close]);
         v.retain(|b| match b {
             Btn::Scroll | Btn::Delay | Btn::Record | Btn::Gif if !self.live_ok() => false,
             Btn::Delay => DELAYS,
@@ -1393,9 +1439,11 @@ impl Overlay {
             return;
         }
         let look = self.look;
+        // ("Most used first" never moves the five with a band of choices, nor Close)
         let acts = match &self.rank_made_up {
-            Some(rank) => by_rank(self.ring_acts(kind), rank),
-            None => by_use(self.ring_acts(kind), look.order),
+            Some(rank) => ranked_but(self.ring_acts(kind), rank, true),
+            None if look.order => ranked_but(self.ring_acts(kind), &ranked(), true),
+            None => self.ring_acts(kind),
         };
         // (its screen first: the one it opens on, which its size is fitted to)
         self.ring_at = Some((x, y));
@@ -1445,6 +1493,9 @@ impl Overlay {
             push: Glide::at(0.0),
             gone: None,
             rested: None,
+            anchor: None,
+            stepped: false,
+            pulse: None,
             rim_on: Glide::at(0.0),
             said: std::cell::RefCell::new((String::new(), None)),
             words: std::cell::RefCell::new(Vec::new()),
@@ -1703,9 +1754,10 @@ impl Overlay {
             let (own, sec) = (r.act_angle(i), 360.0 / r.acts.len().max(1) as f32);
             let mut base = own;
             if r.kind == Kind::One && r.armed && !r.kb && r.dist > DEAD_OUT {
+                // (a pointer that came along the band lies just over the command's edge)
                 let d = turn(own, r.ang);
-                if d.abs() <= sec / 2.0 {
-                    base = own + d;
+                if d.abs() <= sec / 2.0 + 3.0 {
+                    base = own + d.clamp(-sec / 2.0, sec / 2.0);
                 }
             }
             let chips = chips(cmd);
@@ -1790,6 +1842,38 @@ impl Overlay {
             let before = r.hover;
             let mut hover = before;
             let mut decided = false;
+            // Where the pointer is heading since it left what is lit, a tool or a command:
+            // `steep`ly out (or `inward`) towards the choices that stand open, across a
+            // neighbour (a third as far out as along, or more), or along the band.
+            let anchor = r.anchor;
+            let steep = |inward: bool| {
+                anchor.map_or(true, |(aa, ad)| {
+                    let t = turn(aa, ang).abs().to_radians() * d;
+                    t <= 2.0 || if inward { ad - d } else { d - ad } >= 0.35 * t
+                })
+            };
+            // A neighbour the pointer lies on while it is where it may only be passing on
+            // its way to the open choices (`slot`: 4000 and the tool, 5000 and the command):
+            // it takes over once the pointer has been on it for `PASS`, unless the pointer
+            // is heading steeply for the choices. (There nothing ever changed: going along
+            // the outer half of the tools, a tool took over only once the pointer was past
+            // the reach of the open options. With wide options before it and narrow ones
+            // after it, Blur only ever took over from the tool after it.)
+            let mut pass = |r: &mut Ring, slot: usize| -> bool {
+                if steep(false) {
+                    return false;
+                }
+                match r.dwell {
+                    Some((dk, at)) if dk == slot && crate::ui::anim::since(at).as_secs_f32() >= PASS => {
+                        r.dwell = None;
+                        return true;
+                    }
+                    Some((dk, _)) if dk == slot => {}
+                    _ => r.dwell = Some((slot, now)),
+                }
+                cornering = true;
+                false
+            };
             // The ring of options first: outside it, within its span.
             if let Some(o) = &r.opts {
                 let (c0, c1) = r.opt_radii();
@@ -1826,12 +1910,22 @@ impl Overlay {
                 } else if o.cmd.is_some() && r.kind == Kind::Two && within && d > g.a1 - 16.0 {
                     // (on the way from a command to one of its choices further along the arc,
                     // a straight line cuts the outer edge of the neighbouring command: nothing
-                    // changes there, or the choices would shut under the hand)
+                    // changes there, or the choices would change under the hand; a command
+                    // the pointer stays on takes over)
+                    let (owner, i) = (o.owner, ((ang + 90.0) / sec).round().rem_euclid(n as f32) as usize % n);
+                    let on = before == Some(Slot::Act(owner)) && i != owner && d <= g.a1 && turn(r.act_angle(owner), ang).abs() >= sec / 2.0 + 2.5;
+                    decided = !(on && pass(r, 5000 + i));
+                } else if o.cmd.is_some() && r.kind == Kind::One && within && before == Some(Slot::Act(o.owner)) && d > (g.b1 + g.a0) / 2.0 - 3.0 && steep(true) {
+                    // (the same on the ring with tools, where the choices lie inside the
+                    // commands: heading in to one further along, across the neighbour)
                     decided = true;
                 } else if within && matches!(before, Some(Slot::Opt(_)) | Some(Slot::Tool(_))) && d > (g.b0 + g.b1) / 2.0 + 2.0 && d < c0 - 3.0 {
                     // (on the way out from the tool to its options, under them: across the
-                    // neighbouring tools, or the commands of one ring, nothing changes)
-                    decided = true;
+                    // neighbouring tools, or the commands of one ring, nothing changes; a
+                    // tool the pointer stays on takes over)
+                    let k = (0..Tool::ALL.len()).min_by(|x, y| turn(r.tool_angle(*x), ang).abs().total_cmp(&turn(r.tool_angle(*y), ang).abs())).unwrap_or(0);
+                    let on = matches!(before, Some(Slot::Tool(h)) if h != k && turn(r.tool_angle(h), ang).abs() >= g.tstep / 2.0 + 3.0) && turn(r.tool_angle(k), ang).abs() <= g.tstep / 2.0 && d <= g.b1;
+                    decided = !(on && pass(r, 4000 + k));
                 }
             }
             if !decided {
@@ -1905,6 +1999,17 @@ impl Overlay {
                 }
             }
             r.hover = hover;
+            // (where it last lay on what is lit itself: `along`)
+            let own = match hover {
+                Some(Slot::Tool(k)) => Some((r.tool_angle(k), g.tstep)),
+                Some(Slot::Act(i)) => Some((r.act_angle(i), sec)),
+                _ => None,
+            };
+            if own.is_none() {
+                r.anchor = None;
+            } else if hover != before || own.map_or(false, |(a, wide)| turn(a, ang).abs() <= wide / 2.0) {
+                r.anchor = Some((ang, d));
+            }
         }
         // A tool the pointer rests on opens its options after a moment; one of the three in red
         // its seconds (kept as 2000 and its place).
@@ -1947,7 +2052,31 @@ impl Overlay {
                     }
                 }
             }
+            // (the ring with tools: out on the commands, a tool's options stay that moment
+            // too, then fold away and the commands step back; a band opens there again only
+            // for a command that has choices of its own)
+            (Some(Slot::Act(_)), Some(o)) if o.cmd.is_none() && r.kind == Kind::One && anim => match r.lingers {
+                Some((3000, at)) => linger = crate::ui::anim::since(at).as_secs_f32() < LINGER,
+                _ => {
+                    r.lingers = Some((3000, now));
+                    linger = true;
+                }
+            },
             _ => r.lingers = None,
+        }
+        // The same from a command whose choices are open to another that has choices (the
+        // three in red, Backdrop, Whole page, which stand side by side): its own take the
+        // band over at once, and the band stays open.
+        let chip_swap = match (r.hover, r.opts.as_ref()) {
+            (Some(Slot::Act(i)), Some(o)) if o.cmd.is_some() && o.owner != i && chipped(r.acts[i]) && !r.kb && r.dist > DEAD_OUT && r.rested != Some(2000 + i) => Some(r.acts[i]),
+            _ => None,
+        };
+        // ("now" pointed at: its dot breathes from this moment on)
+        let on_now = anim && matches!((r.hover, r.opts.as_ref()), (Some(Slot::Opt(j)), Some(o)) if o.segs.get(j).map_or(false, |s| s.0 == Btn::Now));
+        if !on_now {
+            r.pulse = None;
+        } else if r.pulse.is_none() {
+            r.pulse = Some(now);
         }
         // Moving off a tool's options (to a tool without any, or to a command) shuts them.
         let keep_opts = match (r.hover, r.opts.as_ref()) {
@@ -1958,10 +2087,9 @@ impl Overlay {
             (None, Some(o)) => o.cmd.is_none() || o.sticky,
             (Some(Slot::Tool(k)), Some(o)) => o.parent == Some(k) || swap.is_some() || linger,
             // (the seconds stay only while their own command is pointed at)
-            (Some(Slot::Act(i)), Some(o)) if o.cmd.is_some() => i == o.owner,
-            // (one ring: the commands stand outside the options and stay usable; the options
-            // stay open while they are used)
-            (Some(Slot::Act(_)), Some(_)) => r.kind == Kind::One,
+            (Some(Slot::Act(i)), Some(o)) if o.cmd.is_some() => i == o.owner || chip_swap.is_some(),
+            // (the band does not carry over from the tools to the commands)
+            (Some(Slot::Act(_)), Some(_)) => linger,
         };
         if !keep_opts {
             r.shut_opts(anim);
@@ -2032,6 +2160,9 @@ impl Overlay {
             let t = Tool::ALL[k];
             self.open_opts(t, t.style(), Some(k));
         }
+        if let Some(b) = chip_swap {
+            self.ring_secs(b, false);
+        }
     }
 
     /// A tool's options open once the pointer has rested on it (`tick` calls this).
@@ -2042,6 +2173,13 @@ impl Overlay {
         }
         let Some(r) = self.ring.as_ref() else { return };
         let Some((k, at)) = r.dwell else { return };
+        if k >= 4000 {
+            // (a neighbour the pointer stays on, where it might only have been passing)
+            if crate::ui::anim::since(at).as_secs_f32() >= PASS {
+                self.ring_pick(crate::ui::anim::now());
+            }
+            return;
+        }
         if k >= 2000 {
             // (one of the three in red: its seconds)
             if crate::ui::anim::since(at).as_secs_f32() >= DWELL || !self.animate {
@@ -3166,6 +3304,21 @@ impl Overlay {
                         let red = matches!(b, Btn::Now | Btn::Secs(_));
                         let al = (l * 3.2).min(1.0);
                         let rgb = if lit { lit_ink(red) } else if red { VIDEO } else { ink() };
+                        if *b == Btn::Now {
+                            // "Now" is one mark under all three in red, the same wherever
+                            // round the ring it lies: a solid red dot, a little bolder than a
+                            // recording's. Pointed at, a soft glow breathes round it about
+                            // once a second (not with less motion asked for: `pulse`).
+                            let rad = NOW_DOT * sc * s * if lit { 1.12 } else { 1.0 };
+                            if let Some(at) = r.pulse.filter(|_| lit) {
+                                let k = 0.5 - 0.5 * (crate::ui::anim::since(at).as_secs_f32() * std::f32::consts::TAU / NOW_BEAT).cos();
+                                for (grow, a) in [(5.5, 26.0), (3.6, 44.0), (1.8, 70.0)] {
+                                    fill_circle(pm, x, y, rad + grow * sc * (0.45 + 0.55 * k), lit_colors(true).1, (a * (0.25 + 0.75 * k) * al) as u8);
+                                }
+                            }
+                            fill_circle(pm, x, y, rad, RED, (255.0 * al) as u8);
+                            continue;
+                        }
                         if word.is_empty() {
                             icon_alpha(pm, icon, x, y, size * sc * s * if lit { 1.12 } else { 1.0 }, rgb, al, -90.0);
                             continue;
