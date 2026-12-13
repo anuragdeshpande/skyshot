@@ -14,6 +14,11 @@ pub const T_FADE: usize = 0xFADE;
 /// window shows: the capture overlay too (its first opening used to move whatever was set,
 /// until Settings or the panel had been opened once).
 pub fn sample_motion() {
+    // (unit tests do not take this computer's setting: on a server without animations it
+    // turned motion off for every test running beside, and those that play failed)
+    if cfg!(test) {
+        return;
+    }
     let mut on: i32 = 1;
     unsafe {
         SystemParametersInfoW(0x1042 /* SPI_GETCLIENTAREAANIMATION */, 0, &mut on as *mut i32 as *mut _, 0);
