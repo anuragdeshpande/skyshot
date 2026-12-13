@@ -5,6 +5,7 @@
 //!
 //! "Skyshot's own" means signed by the same signer as the copy that is running: a download
 //! that is not is refused. (A build without a real signature can therefore not update itself.)
+#![cfg_attr(feature = "appstore", allow(unreachable_code, unused))]
 
 use super::capture;
 use super::surface::{Ev, Kind, Surface, LEVEL_FLOAT};
@@ -54,6 +55,10 @@ struct Found {
 
 /// The look Skyshot takes by itself: now, and again in a day. (Not with the switch off.)
 pub fn daily() {
+    // (the Mac App Store build has no updater: the App Store updates it. Nothing here runs
+    // there, and what only this called is left out of it)
+    #[cfg(feature = "appstore")]
+    return;
     if config::get().check_updates {
         check(false);
     }
@@ -63,6 +68,11 @@ pub fn daily() {
 /// Asks GitHub, on a thread of its own, what the latest release is. `manual` when the user
 /// asked for it in the panel: then the answer is always said, whatever it is.
 pub fn check(manual: bool) {
+    #[cfg(feature = "appstore")]
+    {
+        let _ = manual;
+        return;
+    }
     if WIN.with(|w| w.borrow().is_some()) || LOOKING.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -109,6 +119,10 @@ fn get(url: &str) -> Option<String> {
 
 /// The look is over (on the main thread).
 pub fn found(ptr: usize) {
+    // (the Mac App Store build has no updater: the App Store updates it. Nothing here runs
+    // there, and what only this called is left out of it)
+    #[cfg(feature = "appstore")]
+    return;
     LOOKING.store(false, Ordering::SeqCst);
     if ptr == 0 {
         return;
@@ -226,6 +240,10 @@ fn click(w: &Win, item: Item) -> Act {
 }
 
 pub fn event(ev: Ev) {
+    // (the Mac App Store build has no updater: the App Store updates it. Nothing here runs
+    // there, and what only this called is left out of it)
+    #[cfg(feature = "appstore")]
+    return;
     let act = WIN.with(|c| {
         let Ok(mut g) = c.try_borrow_mut() else { return Act::None };
         let Some(w) = g.as_mut() else { return Act::None };
@@ -506,6 +524,10 @@ fn replace(me: &Path, new: &Path, signer_of_me: &str, version: &str) -> bool {
 /// this version, beside this copy. (An older Skyshot's fixed-name backup goes too, but only if
 /// it is an older Skyshot.)
 pub fn forget_backup() {
+    // (the Mac App Store build has no updater: the App Store updates it. Nothing here runs
+    // there, and what only this called is left out of it)
+    #[cfg(feature = "appstore")]
+    return;
     let Some(me) = super::setup::bundle() else { return };
     let Some(parent) = me.parent() else { return };
     if let Ok(t) = std::fs::read_to_string(record()) {
@@ -532,6 +554,10 @@ pub fn forget_backup() {
 /// The download is over (on the main thread): the new version starts, or the window says
 /// that it could not be done.
 pub fn finished(ok: bool) {
+    // (the Mac App Store build has no updater: the App Store updates it. Nothing here runs
+    // there, and what only this called is left out of it)
+    #[cfg(feature = "appstore")]
+    return;
     super::stop_timer(super::Timer::Update);
     super::log(&format!("update: new version in place: {ok}"));
     if !ok {
@@ -569,6 +595,10 @@ fn restart() {
 
 /// The timer of the travelling bar.
 pub fn tick() {
+    // (the Mac App Store build has no updater: the App Store updates it. Nothing here runs
+    // there, and what only this called is left out of it)
+    #[cfg(feature = "appstore")]
+    return;
     WIN.with(|c| {
         if let Ok(mut g) = c.try_borrow_mut() {
             if let Some(w) = g.as_mut() {

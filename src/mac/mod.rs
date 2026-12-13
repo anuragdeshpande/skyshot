@@ -1155,6 +1155,12 @@ pub fn start_in_place() {
     add_status_item();
     let keys_ok = register_hotkeys();
     settings::sync_motion();
+    // (the Mac App Store build: the folders picked before are opened again)
+    #[cfg(feature = "appstore")]
+    {
+        let (ok, all) = files::restore_access();
+        log(&format!("store build: folders opened again {ok} of {all}"));
+    }
     log(&format!("started; hotkeys registered: {keys_ok}; screen access: {}", capture::allowed()));
     if !keys_ok {
         later(0.5, || notify("A shortcut is taken", "Open Settings → Shortcuts to choose a new shortcut."));
@@ -1202,6 +1208,8 @@ pub fn start_in_place() {
 }
 
 /// The switches for trying a build without anyone at the mouse (see each one).
+// (the Mac App Store build leaves out the one test that needed it to be unsafe)
+#[cfg_attr(feature = "appstore", allow(unused_unsafe))]
 fn tests(args: &[String]) {
     unsafe {
         // `SKYSHOT_DEVICES_TEST=add|join|open` with `SKYSHOT_DEVICES_SHOTS=folder`: the
@@ -1231,6 +1239,8 @@ fn tests(args: &[String]) {
         }
         // `SKYSHOT_SCROLL_TEST=Safari SKYSHOT_SCROLL_TITLE=words`: a scrolling capture of that
         // app's window with those words in its title (the test's own page, nobody else's).
+        // (not in the Mac App Store build: it has no Auto, and no scroller to drive)
+        #[cfg(not(feature = "appstore"))]
         if let Some(owner) = test_env("SKYSHOT_SCROLL_TEST").ok_or(()).ok() {
             later(1.0, move || {
                 let title = test_env("SKYSHOT_SCROLL_TITLE").ok_or(()).unwrap_or_default();
@@ -1328,6 +1338,19 @@ fn tests(args: &[String]) {
         // `SKYSHOT_RCLICK_TEST=1` (with no kept area): the overlay opens and is right-clicked
         // before an area is chosen (it closes, as Esc); then it opens again and the eyedropper
         // is taken out (its pointer is made and asked for); the log says each.
+        // `SKYSHOT_LOGIN_TEST=1`: starting at login switched on and off again (SMAppService);
+        // the log says its status before, between and after (0 not registered, 1 enabled, 2
+        // waiting for the user's approval in Login Items). For trying the sandboxed build.
+        if test_env("SKYSHOT_LOGIN_TEST").is_some() {
+            later(0.5, || {
+                log(&format!("login test: before {}", login_status()));
+                set_autostart(true);
+                log(&format!("login test: switched on: {}", login_status()));
+                set_autostart(false);
+                log(&format!("login test: switched off again: {}", login_status()));
+                later(0.5, quit);
+            });
+        }
         // `SKYSHOT_SOUND_TEST=1`: every sound played silently through NSSound, as the sound
         // thread plays it; the log says for each whether it was taken and playing, and its length.
         if test_env("SKYSHOT_SOUND_TEST").is_some() {

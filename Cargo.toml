@@ -6,6 +6,12 @@ description = "Fast screenshots and screen recording"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/zoranmod/skyshot"
 
+[features]
+# The Mac App Store build (mac/bundle-appstore.sh, docs/MAC-APP-STORE.md): sandboxed, without
+# the updater, Whole page's Auto and the history's click to paste. Never on for Windows nor
+# for the GitHub build.
+appstore = []
+
 [dependencies]
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 png = "0.18"

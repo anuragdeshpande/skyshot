@@ -34,7 +34,8 @@ pub fn store_copy() -> bool {
     }
     #[cfg(not(windows))]
     {
-        false
+        // (the Mac App Store build: docs/MAC-APP-STORE.md)
+        cfg!(feature = "appstore")
     }
 }
 

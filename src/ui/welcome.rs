@@ -71,11 +71,16 @@ pub fn pages() -> &'static [Page] {
 }
 
 /// The permission rows (Mac): name, what it is for, whether Skyshot works without it.
-pub const ACCESS: [(&str, &str, bool); 3] = [
+/// (The Mac App Store build asks no Accessibility: a sandboxed app cannot have it, and has
+/// nothing that needs it.)
+#[cfg(not(feature = "appstore"))]
+pub const ACCESS: &[(&str, &str, bool)] = &[
     ("Screen Recording", "Needed: without it nothing can be captured", true),
     ("Accessibility", "For Whole page captures", false),
     ("Paste from Other Apps", "For sharing what you copy with your computers", false),
 ];
+#[cfg(feature = "appstore")]
+pub const ACCESS: &[(&str, &str, bool)] = &[("Screen Recording", "Needed: without it nothing can be captured", true), ("Paste from Other Apps", "For sharing what you copy with your computers", false)];
 
 /// How a permission stands.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -334,7 +339,7 @@ pub fn items(v: &View, s: f32) -> Vec<(Item, [f32; 4])> {
             out.push((Item::P(PItem::Change(0)), [P + cw - 12.0 - 72.0, 266.0 + 12.0, 72.0, 26.0]));
         }
         Page::Access => {
-            for (i, a) in v.access.iter().enumerate() {
+            for (i, a) in v.access.iter().enumerate().take(ACCESS.len()) {
                 let y = 92.0 + i as f32 * 62.0;
                 match a {
                     Access::Needs => {
@@ -567,7 +572,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 }
             }
             Page::Access => {
-                card(&mut pm, 92.0, 3.0 * 62.0);
+                card(&mut pm, 92.0, ACCESS.len() as f32 * 62.0);
                 for (i, (name, what, _)) in ACCESS.iter().enumerate() {
                     let y = 92.0 + i as f32 * 62.0;
                     if i > 0 {

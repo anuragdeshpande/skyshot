@@ -6,6 +6,7 @@
 //! A permission given in System Settings may count only once Skyshot starts again. To tell
 //! that apart, a fresh copy of Skyshot is asked (`--access-probe`): what it sees is what a
 //! restart would see.
+#![cfg_attr(feature = "appstore", allow(unused_imports))]
 
 use super::capture;
 use super::ffi::*;
@@ -57,8 +58,13 @@ static PROBED: AtomicU8 = AtomicU8::new(0);
 static PROBING: AtomicBool = AtomicBool::new(false);
 
 /// What this running copy sees of each permission.
+/// (In the Mac App Store build the rows are Screen Recording and Paste from Other Apps: no
+/// Accessibility. The third place is then unused.)
 fn here() -> [bool; 3] {
-    [capture::allowed(), unsafe { AXIsProcessTrusted() }, super::clip::access() == super::clip::Access::Allowed]
+    #[cfg(not(feature = "appstore"))]
+    return [capture::allowed(), unsafe { AXIsProcessTrusted() }, super::clip::access() == super::clip::Access::Allowed];
+    #[cfg(feature = "appstore")]
+    return [capture::allowed(), super::clip::access() == super::clip::Access::Allowed, true];
 }
 
 /// The permissions as the step shows them: given and counting, given but waiting for a
@@ -66,7 +72,10 @@ fn here() -> [bool; 3] {
 fn access_now() -> [Access; 3] {
     let h = here();
     let p = PROBED.load(Ordering::SeqCst);
+    #[cfg(not(feature = "appstore"))]
     let fresh = [p & 1 != 0, h[1], p & 2 != 0];
+    #[cfg(feature = "appstore")]
+    let fresh = [p & 1 != 0, p & 2 != 0, true];
     std::array::from_fn(|i| {
         if h[i] {
             Access::Granted
@@ -453,12 +462,12 @@ fn perform(act: Act) {
 /// Puts Skyshot on the list of that permission's page (macOS lists an app only once it has
 /// asked), and opens the page.
 fn open_access(i: usize) {
-    let page = match i {
-        0 => {
+    let page = match crate::ui::welcome::ACCESS.get(i).map(|a| a.0) {
+        Some("Screen Recording") => {
             capture::ask();
             "Privacy_ScreenCapture"
         }
-        1 => {
+        Some("Accessibility") => {
             super::ask_accessibility();
             "Privacy_Accessibility"
         }

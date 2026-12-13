@@ -57,6 +57,10 @@ fn same(a: &Path, b: &Path) -> bool {
 /// Whether to show the installer: Skyshot was opened as an app from outside Applications.
 /// (`SKYSHOT_NO_SETUP` skips it, for trying a build where it lies.)
 pub fn should_offer() -> bool {
+    // (the Mac App Store installs and updates it: no installer of its own)
+    if cfg!(feature = "appstore") {
+        return false;
+    }
     if std::env::var_os("SKYSHOT_NO_SETUP").is_some() {
         return false;
     }

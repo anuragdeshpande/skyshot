@@ -27,12 +27,22 @@ pub fn copy_png(png: &[u8]) -> bool {
 /// Skyshot's own folder in Pictures, or in Movies for recordings.
 pub fn default_dir(videos: bool) -> PathBuf {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    // (sandboxed, the Mac App Store build's home is its container, whose Pictures stands for
+    // the user's own: the user's own is the one it writes to and names)
+    #[cfg(feature = "appstore")]
+    let home = match home.to_string_lossy().split_once("/Library/Containers/") {
+        Some((own, _)) => PathBuf::from(own),
+        None => home,
+    };
     // (a test run with a settings folder of its own saves into that folder, never into the
     // user's Pictures or Movies)
     let home = match super::test_env("SKYSHOT_CONFIG_DIR") {
         Some(d) => PathBuf::from(d),
         None => home,
     };
+    // (the Mac App Store build may write only in Pictures by itself: recordings go there too,
+    // until the user picks another folder)
+    let videos = videos && !cfg!(feature = "appstore");
     let dir = home.join(if videos { "Movies" } else { "Pictures" }).join("Skyshot");
     let _ = std::fs::create_dir_all(&dir);
     dir
@@ -57,9 +67,66 @@ pub fn pick_folder(title: &str, start: &Path) -> Option<PathBuf> {
             return None;
         }
         let url: Option<Retained<AnyObject>> = msg_send![&*panel, URL];
-        let path: Option<Retained<NSString>> = msg_send![&*url?, path];
-        Some(PathBuf::from(path?.to_string()))
+        let url = url?;
+        let path: Option<Retained<NSString>> = msg_send![&*url, path];
+        let path = PathBuf::from(path?.to_string());
+        #[cfg(feature = "appstore")]
+        keep_bookmark(&url, &path);
+        Some(path)
     }
+}
+
+/// The Mac App Store build is sandboxed: a folder the user picked may be written to only while
+/// this run lasts, unless it is kept as a security-scoped bookmark and opened again at the
+/// next start (`restore_access`). Kept in Skyshot's folder, one line per folder: its path and
+/// the bookmark in hex. A folder picked again replaces its line.
+#[cfg(feature = "appstore")]
+fn bookmarks_file() -> PathBuf {
+    crate::config::dir().join("folders.bookmarks")
+}
+
+#[cfg(feature = "appstore")]
+fn keep_bookmark(url: &AnyObject, path: &Path) {
+    unsafe {
+        // (NSURLBookmarkCreationWithSecurityScope)
+        let data: Option<Retained<AnyObject>> = msg_send![url, bookmarkDataWithOptions: 1usize << 11, includingResourceValuesForKeys: std::ptr::null::<AnyObject>(), relativeToURL: std::ptr::null::<AnyObject>(), error: std::ptr::null_mut::<*mut AnyObject>()];
+        let Some(data) = data else { return };
+        let len: usize = msg_send![&*data, length];
+        let bytes: *const u8 = msg_send![&*data, bytes];
+        let hex: String = std::slice::from_raw_parts(bytes, len).iter().map(|b| format!("{b:02x}")).collect();
+        let key = path.to_string_lossy().to_string();
+        let mut lines: Vec<String> = std::fs::read_to_string(bookmarks_file()).unwrap_or_default().lines().filter(|l| l.split('\t').next() != Some(key.as_str())).map(String::from).collect();
+        lines.push(format!("{key}\t{hex}"));
+        let _ = std::fs::write(bookmarks_file(), lines.join("\n") + "\n");
+        // (and open for this run, as the picker left it)
+        let _: bool = msg_send![url, startAccessingSecurityScopedResource];
+    }
+}
+
+/// At the start of the Mac App Store build: the folders the user picked before are opened
+/// again (their bookmarks resolved, their access started); it says how many could be.
+#[cfg(feature = "appstore")]
+pub fn restore_access() -> (usize, usize) {
+    let text = std::fs::read_to_string(bookmarks_file()).unwrap_or_default();
+    let (mut ok, mut all) = (0, 0);
+    for line in text.lines() {
+        let Some((_, hex)) = line.split_once('\t') else { continue };
+        all += 1;
+        let bytes: Vec<u8> = (0..hex.len() / 2).filter_map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()).collect();
+        unsafe {
+            let data: Retained<AnyObject> = msg_send![class!(NSData), dataWithBytes: bytes.as_ptr() as *const std::ffi::c_void, length: bytes.len()];
+            let mut stale = objc2::runtime::Bool::NO;
+            // (NSURLBookmarkResolutionWithSecurityScope)
+            let url: Option<Retained<AnyObject>> = msg_send![class!(NSURL), URLByResolvingBookmarkData: &*data, options: 1usize << 10, relativeToURL: std::ptr::null::<AnyObject>(), bookmarkDataIsStale: &mut stale, error: std::ptr::null_mut::<*mut AnyObject>()];
+            if let Some(url) = url {
+                let started: bool = msg_send![&*url, startAccessingSecurityScopedResource];
+                if started {
+                    ok += 1;
+                }
+            }
+        }
+    }
+    (ok, all)
 }
 
 /// Shows a file in the Finder, selected in its folder.

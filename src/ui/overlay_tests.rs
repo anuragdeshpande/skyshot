@@ -6446,6 +6446,8 @@ fn countdown_frame_time() {
 /// first (under the pointer on the ring with tools), then "By hand". A plain click on Whole
 /// page and Ctrl+L scroll by themselves, as they always did; only the chip "By hand" asks for
 /// the page scrolled by the user. Where the system cannot do that yet, there are no chips.
+// (the Mac App Store build has no Auto and no updater: tested for it below)
+#[cfg(not(feature = "appstore"))]
 #[test]
 fn whole_page_opens_auto_and_by_hand_and_a_plain_click_scrolls_by_itself() {
     assert!(!trio(Btn::Scroll), "Whole page is none of the three in red");
@@ -6824,6 +6826,8 @@ fn red_and_blue(f: &[u8], w: i32, r: R) -> (i64, i64) {
 /// The seconds of the three in red, and their "Now", light in red under the pointer, tile,
 /// icon and words alike, in every kind of menu and in every theme; the two ways to scroll a
 /// whole page light in blue. (In the light theme the words under a red tile were blue.)
+// (the Mac App Store build has no Auto and no updater: tested for it below)
+#[cfg(not(feature = "appstore"))]
 #[test]
 fn the_choices_of_the_three_in_red_light_in_red_and_whole_pages_in_blue() {
     if !DELAYS {
@@ -7367,6 +7371,8 @@ fn the_keys_work_the_open_choices() {
 /// wears a "›", and Right, or a click on that end of its row, opens Auto and By hand as the
 /// toolbar's row at "More", worked by the keys or the pointer; a plain click on the row still
 /// scrolls by itself, and the marks are warned of once.
+// (the Mac App Store build has no Auto and no updater: tested for it below)
+#[cfg(not(feature = "appstore"))]
 #[test]
 fn the_list_under_more_keeps_the_choices_of_whole_page() {
     if !BY_HAND {
@@ -8904,4 +8910,21 @@ fn calm_band_strip() {
         }
     }
     set_film_time(None);
+}
+
+/// The Mac App Store build has no Auto (scrolling for the user needs Accessibility): Whole
+/// page opens no choices, and a plain click and Cmd+L ask for Whole page, which that build
+/// takes by hand (mac/overlay.rs `perform`).
+#[cfg(feature = "appstore")]
+#[test]
+fn the_store_build_offers_no_auto_whole_page() {
+    assert!(!AUTO_PAGE);
+    assert!(!chipped(Btn::Scroll), "no Auto / By hand choices");
+    for kind in [radial::Kind::One, radial::Kind::Two] {
+        let mut o = ring_ov(kind);
+        let p = act_at(&o, Btn::Scroll);
+        glide_to(&mut o, p);
+        assert_eq!(click(&mut o, p.0, p.1), Action::Scroll, "{kind:?}");
+        assert_eq!(ring_ov(kind).key_down(Key::Letter(b'L'), true, false), Action::Scroll);
+    }
 }

@@ -424,6 +424,11 @@ fn put(e: &Entry) -> bool {
 /// (`SKYSHOT_HISTORY_KEYS=1`): it must not type into the user's apps.
 /// Whether Cmd+V can be sent at all (without Accessibility it cannot; that is said once).
 fn can_send_keys() -> bool {
+    // (the Mac App Store build never pastes: that needs Accessibility, which a sandboxed app
+    // cannot have. A click copies, and the history says so)
+    if cfg!(feature = "appstore") {
+        return false;
+    }
     if super::test_mode() && super::test_env("SKYSHOT_HISTORY_KEYS").as_deref() != Some("1") {
         return true;
     }

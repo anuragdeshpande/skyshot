@@ -1048,9 +1048,12 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             let [up, net, done] = about_cards();
             cards.push([up, ABOUT_UP]);
             if crate::ui::store_copy() {
-                // (from the Store: no switch; the chip opens Skyshot's Store page)
-                let c = chip("Open Store") + 16.0;
-                it.push((Item::P(PItem::CheckNow), [cx + cw - 12.0 - c, up + (ABOUT_UP - 22.0) / 2.0, c, 22.0]));
+                // (from the Store: no switch; the chip opens Skyshot's Store page. The Mac App
+                // Store build has none until Skyshot has its App Store id)
+                if cfg!(windows) {
+                    let c = chip("Open Store") + 16.0;
+                    it.push((Item::P(PItem::CheckNow), [cx + cw - 12.0 - c, up + (ABOUT_UP - 22.0) / 2.0, c, 22.0]));
+                }
             } else {
                 let c = chip("Check now").max(chip("Checking") + 16.0);
                 it.push((Item::P(PItem::CheckNow), [cx + cw - 12.0 - 36.0 - 10.0 - c, up + (ABOUT_UP - 22.0) / 2.0, c, 22.0]));
@@ -1920,7 +1923,8 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
             let [up, net, done] = about_cards();
             if crate::ui::store_copy() {
                 labels.push(("Updates".into(), cx + dx + 12.0, up + 6.0, Font::Body, soft()));
-                labels.push(("The Microsoft Store keeps Skyshot up to date".into(), cx + dx + 12.0, up + 25.0, Font::Small, muted()));
+                let by = if cfg!(windows) { "The Microsoft Store keeps Skyshot up to date" } else { "Updated by the App Store" };
+                labels.push((by.into(), cx + dx + 12.0, up + 25.0, Font::Small, muted()));
             }
             draw_icon(&mut pm, Icon::Info, u(cx + dx + 24.0), u(net + 22.0), 16.0 * s, muted());
             labels.push(("On the network".into(), cx + dx + 44.0, net + 10.0, Font::Body, soft()));
@@ -2289,6 +2293,8 @@ mod tests {
     /// Nothing the Settings had before the tabs were rearranged is lost: every option of the
     /// old Appearance tab and of the old Capture tab is on the Capture tab or, with a ring
     /// chosen and something see-through, on the Appearance tab. (The countdown was on Capture.)
+    // (the Mac App Store build has no Auto and no updater: tested for it below)
+    #[cfg(not(feature = "appstore"))]
     #[test]
     fn no_option_of_the_old_settings_is_lost() {
         with(
@@ -2961,6 +2967,21 @@ mod tests {
         crate::config::PORTABLE_MADE_UP.with(|p| *p.borrow_mut() = None);
     }
 
+    /// The Mac App Store build has no updater: About has no Updates switch and no Check now
+    /// (nor a chip for the store page, until Skyshot has its App Store id), and says the App
+    /// Store updates it.
+    #[cfg(feature = "appstore")]
+    #[test]
+    fn the_store_build_has_no_updater_on_the_about_tab() {
+        assert!(crate::ui::store_copy());
+        let v = View { tab: ABOUT_TAB, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
+        let (_, its) = build(&v, 1.0);
+        assert!(!its.iter().any(|(i, _)| *i == Item::P(PItem::Toggle(UPDATES))), "no Updates switch");
+        assert!(!its.iter().any(|(i, _)| *i == Item::P(PItem::CheckNow)), "no Check now");
+    }
+
+    // (the Mac App Store build has no updater: tested for it above)
+    #[cfg(not(feature = "appstore"))]
     #[test]
     fn checking_for_updates_is_on_the_about_tab_and_everything_there_is_inside() {
         let v = View { tab: ABOUT_TAB, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };

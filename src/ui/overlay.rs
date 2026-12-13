@@ -374,6 +374,10 @@ pub const DELAYS: bool = cfg!(any(windows, target_os = "macos"));
 /// is left out of what is captured and never takes the keyboard, and see the click, Enter and
 /// Esc that end it. Where it cannot yet, Whole page has no choices and scrolls by itself.
 pub const BY_HAND: bool = cfg!(any(windows, target_os = "macos"));
+/// Whole page scrolled for the user (Auto). Not in the Mac App Store build: scrolling for the
+/// user needs Accessibility, which a sandboxed app cannot have; there Whole page is By hand
+/// only, and the menu offers no Auto it cannot do.
+pub const AUTO_PAGE: bool = !cfg!(feature = "appstore");
 
 pub use backdrop::BACKDROPS;
 
@@ -385,7 +389,7 @@ pub fn trio(b: Btn) -> bool {
 /// Whether a command opens choices when it is pointed at: the seconds of the three in red,
 /// and how Whole page is scrolled.
 pub fn chipped(b: Btn) -> bool {
-    (DELAYS && trio(b)) || (BY_HAND && b == Btn::Scroll) || (BACKDROPS && b == Btn::Backdrop)
+    (DELAYS && trio(b)) || (BY_HAND && AUTO_PAGE && b == Btn::Scroll) || (BACKDROPS && b == Btn::Backdrop)
 }
 
 /// The choices of such a command, in their order: the first is what a plain click does (but
