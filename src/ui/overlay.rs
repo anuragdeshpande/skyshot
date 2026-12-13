@@ -211,6 +211,10 @@ pub mod names {
     pub const STEP: &str = "Step";
 }
 
+/// The tooltip of "Now" under Delay capture, and under Record and GIF.
+pub const NOW_RETAKE: &str = "Retake now";
+pub const NOW_START: &str = "Start now";
+
 /// The least a button of the toolbar or of its row measures to press, in the screen's own
 /// units, whatever the menu's size (`Overlay::cell_of`).
 pub const CELL_MIN: f32 = 24.0;
@@ -345,6 +349,8 @@ pub enum Mi {
     Edge,
     /// Backdrop on, with the choice used last, or off again.
     Backdrop,
+    /// Delay capture, in the list under "More" only: its seconds open at "More".
+    Delay,
 }
 
 /// Whether this system reads text from the selection and pins it above the windows (both do:
@@ -485,10 +491,10 @@ pub const MENU: [(Mi, &str, &str); 14] = [
     (Mi::Cancel, "Cancel", "Esc"),
 ];
 
-/// Backdrop's row in the list under "More", where its button has no room. It has no row in
-/// the right-click menu: that stays as high as fits a small screen at 200 %, and Backdrop
-/// has its button and its key.
-pub const MENU_MORE: [(Mi, &str, &str); 1] = [(Mi::Backdrop, names::BACKDROP, "Ctrl+B")];
+/// The rows of Backdrop and Delay capture in the list under "More", where their buttons have
+/// no room. They have no row in the right-click menu: that stays as high as fits a small
+/// screen at 200 %, and both have their buttons and their keys.
+pub const MENU_MORE: [(Mi, &str, &str); 2] = [(Mi::Backdrop, names::BACKDROP, "Ctrl+B"), (Mi::Delay, names::DELAY, "Ctrl+D")];
 
 /// The menu's row for a command of the toolbar (those that can go under "More").
 fn mi_of(b: Btn) -> Option<Mi> {
@@ -499,6 +505,7 @@ fn mi_of(b: Btn) -> Option<Mi> {
         Btn::Pin => Mi::Pin,
         Btn::Backdrop => Mi::Backdrop,
         Btn::Scroll => Mi::Scroll,
+        Btn::Delay => Mi::Delay,
         Btn::Record => Mi::Record,
         Btn::Gif => Mi::Gif,
         _ => return None,
@@ -523,6 +530,7 @@ fn mi_icon(m: Mi) -> Icon {
         Mi::Cancel => Icon::Close,
         Mi::Edge => Icon::Lasso,
         Mi::Backdrop => Icon::Backdrop,
+        Mi::Delay => Icon::Stopwatch,
     }
 }
 
@@ -1079,6 +1087,9 @@ pub struct Overlay {
     pub ring_hint: Option<(i32, i32)>,
     /// The toolbar's scale as last worked out (`ui`), by a key of what it depends on.
     ui_kept: std::cell::Cell<Option<(u64, f32, bool)>>,
+    /// Where the round menu was last opened (the pointer, then): its screen is the one the
+    /// ring's size is fitted to (`ring_monitor`), not the selection's, which can be another.
+    pub(super) ring_at: Option<(i32, i32)>,
     /// The red command of the toolbar whose seconds show in the row (now, 3 s, 5 s, 10 s),
     /// after the pointer rested on it; the one it rests on, and since when; and whether a
     /// click on Delay capture (or its key) opened them, so that they stay.
@@ -1389,6 +1400,7 @@ impl Overlay {
             bar_under: std::cell::RefCell::new(None),
             ring_hint: None,
             ui_kept: std::cell::Cell::new(None),
+            ring_at: None,
             row_cmd: None,
             cmd_dwell: None,
             cmd_sticky: false,
@@ -2294,6 +2306,8 @@ impl Overlay {
             (want.to_bits(), self.scale.to_bits(), self.sel.map(|s| (s.l, s.t, s.r, s.b)), self.words.is_some()).hash(&mut hs);
             (self.ring_kind.map(|k| k == radial::Kind::One), self.look.grad).hash(&mut hs);
             self.sel.map(|s| self.monitor_of(s)).map(|m| (m.l, m.t, m.r, m.b)).hash(&mut hs);
+            // (a ring's own screen: where it opens)
+            self.ring_kind.map(|_| self.ring_monitor()).map(|m| (m.l, m.t, m.r, m.b)).hash(&mut hs);
             hs.finish()
         };
         if let Some((k, v, floor)) = self.ui_kept.get() {
@@ -2310,9 +2324,12 @@ impl Overlay {
             // A ring: all it can reach to when everything on it is open (`radial::reach_units`)
             // fits its screen across and down, 8 units free all round, or it is as much
             // smaller as it takes. (At 1280 by 720 and 200 % with the menu at 150 %, the lower
-            // commands of the ring with tools lay below the screen, where no pointer goes.)
-            Some(sel) if self.ring_kind.is_some() => {
-                let m = self.monitor_of(sel);
+            // commands of the ring with tools lay below the screen, where no pointer goes.) Its
+            // screen is the one it opens on, under the pointer: a selection mostly on a large
+            // screen, let go on a small one beside it, opened a ring sized for the large one
+            // that ran off the small one.
+            Some(_) if self.ring_kind.is_some() => {
+                let m = self.ring_monitor();
                 let need = 2.0 * radial::reach_units(self.ring_kind.unwrap_or(radial::Kind::One), self.look.grad) + 16.0;
                 let room = (m.w().min(m.h()) as f32 - 16.0 * self.scale).max(1.0);
                 (want.min(room / need).max(0.4 * self.scale).min(want), true)
@@ -2431,6 +2448,13 @@ impl Overlay {
             Btn::Var(v) => self.row_shown.var(v).1,
             Btn::Slider if self.row_style == 2 => "Strength (drag, or use the mouse wheel)",
             Btn::Private if self.private_hidden() => "Show the hidden private details again (Ctrl+H)",
+            // ("Now" says what it does under the command whose choice it is: Delay capture takes
+            // the area again at once, Record and GIF begin at once)
+            Btn::Now => match self.chips_of() {
+                Some(Btn::Delay) => NOW_RETAKE,
+                Some(Btn::Record | Btn::Gif) => NOW_START,
+                _ => b.tip(),
+            },
             _ => b.tip(),
         }
     }
@@ -2480,17 +2504,18 @@ impl Overlay {
         self.groups_all().get(2).map(|g| g.iter().copied().filter(|b| !Self::stays(*b, trio)).collect()).unwrap_or_default()
     }
 
-    /// Whether a command keeps its button on the short toolbar: Copy and Save; Delay capture,
-    /// whose seconds open under its button; and with `trio` Record and GIF beside it, so that
-    /// the three in red stand together there too.
+    /// Whether a command keeps its button on the short toolbar: Copy and Save; and with `trio`
+    /// the three in red, Delay capture, Record and GIF, side by side. The three are one group
+    /// here: they stay together, or go under "More" together, where they stand side by side
+    /// too. (Delay capture used to stay alone, its two neighbours gone to the list.)
     fn stays(b: Btn, trio: bool) -> bool {
-        matches!(b, Btn::Copy | Btn::Save | Btn::Delay) || (trio && self::trio(b))
+        matches!(b, Btn::Copy | Btn::Save) || (trio && self::trio(b))
     }
 
     /// Whether the three in red all keep their buttons on the short toolbar: where they open
     /// seconds, and the toolbar with them still fits its screen at the size chosen. (Where it
-    /// would not, Record and GIF are in the list under "More", and the toolbar is not made
-    /// smaller for them.)
+    /// would not, all three are in the list under "More", in their order, and the toolbar is
+    /// not made smaller for them.)
     fn trio_stays(&self) -> bool {
         if !DELAYS {
             return false;
@@ -3394,7 +3419,10 @@ impl Overlay {
         if m == Mi::Backdrop && !BACKDROPS {
             return false;
         }
-        if matches!(m, Mi::Scroll | Mi::Record | Mi::Gif) && !self.live_ok() {
+        if matches!(m, Mi::Scroll | Mi::Record | Mi::Gif | Mi::Delay) && !self.live_ok() {
+            return false;
+        }
+        if m == Mi::Delay && !DELAYS {
             return false;
         }
         // (a picture marked up again is the area: the whole screen is not on offer)
@@ -3443,6 +3471,8 @@ impl Overlay {
                 crate::config::update(|c| c.cut_edge = next);
             }
             Mi::Backdrop => self.backdrop_toggle(),
+            // (as its button: the seconds open, here at "More", and wait for a choice)
+            Mi::Delay => self.delay_open(),
         }
         Action::None
     }
@@ -4172,6 +4202,14 @@ impl Overlay {
             }
             None => (ax, ay),
         }
+    }
+
+    /// The screen the round menu stands on: the one it was last opened on (at the pointer),
+    /// or before it has opened, the one the pointer is on. Its size, where it goes, where its
+    /// options turn to and what is hit are all worked out on this one screen.
+    pub fn ring_monitor(&self) -> R {
+        let (x, y) = self.ring_at.unwrap_or(self.mouse);
+        self.monitor_of(R { l: x, t: y, r: x + 1, b: y + 1 })
     }
 
     /// The monitor the selection is on, in overlay coordinates: the one that holds most of
@@ -5144,14 +5182,15 @@ impl Overlay {
         let (cl, cr) = (clip.l.clamp(0, w as i32) as usize, clip.r.clamp(0, w as i32) as usize);
         let (ct, cb) = (clip.t.clamp(0, h as i32) as usize, clip.b.clamp(0, h as i32) as usize);
         if cr > cl {
-            for row in ct..cb {
-                let a = (row * w + cl) * 4;
-                let e = (row * w + cr) * 4;
-                // (the dimmed picture is worked out here, not kept as a second copy in memory)
-                for (d, s) in frame[a..e].iter_mut().zip(&self.shot.px[a..e]) {
+            // (the dimmed picture is worked out here, not kept as a second copy in memory; on
+            // all cores when the part is large: a ring's box at 200 % is millions of pixels)
+            let px = &self.shot.px;
+            crate::glass::rows_par(frame, w as i32, [cl as i32, ct as i32, cr as i32, cb as i32], |i, line| {
+                let (a, n) = (((ct + i) * w + cl) * 4, line.len());
+                for (d, s) in line.iter_mut().zip(&px[a..a + n]) {
                     *d = ((*s as u16 * 140) >> 8) as u8;
                 }
-            }
+            });
         }
         let hov = self.hover_win();
         // (a backdrop's result shown smaller stands in for the picture and its marks)
@@ -5160,11 +5199,11 @@ impl Overlay {
             let (l, r) = (s.l.clamp(cl as i32, cr as i32) as usize, s.r.clamp(cl as i32, cr as i32) as usize);
             let (t, b) = (s.t.clamp(ct as i32, cb as i32) as usize, s.b.clamp(ct as i32, cb as i32) as usize);
             if r > l {
-                for row in t..b {
-                    let a = (row * w + l) * 4;
-                    let e = (row * w + r) * 4;
-                    frame[a..e].copy_from_slice(&self.shot.px[a..e]);
-                }
+                let px = &self.shot.px;
+                crate::glass::rows_par(frame, w as i32, [l as i32, t as i32, r as i32, b as i32], |i, line| {
+                    let a = ((t + i) * w + l) * 4;
+                    line.copy_from_slice(&px[a..a + line.len()]);
+                });
             }
         }
 
@@ -5707,7 +5746,7 @@ impl Overlay {
                         };
                         let icon = if *mi == Mi::Private && self.private_hidden() { Icon::Eye } else { mi_icon(*mi) };
                         // (what records is red here too, as its button on the toolbar is)
-                        let icon_fg = if able && !hot && matches!(mi, Mi::Record | Mi::Gif) { VIDEO } else { fg };
+                        let icon_fg = if able && !hot && matches!(mi, Mi::Delay | Mi::Record | Mi::Gif) { VIDEO } else { fg };
                         draw_icon(pm, icon, (ir.l + self.px(18.0)) as f32, ((ir.t + ir.b) / 2 + dy) as f32, 18.0 * sc, icon_fg);
                         text::draw(pm.data_mut(), w as i32, h as i32, ir.l + self.px(38.0), ir.t + (ir.h() - body_h) / 2 + dy, label, Font::Body, fg, 255, sc);
                         if !key.is_empty() {

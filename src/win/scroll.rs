@@ -17,9 +17,8 @@
 
 use crate::capture::capture_rect;
 use crate::output::{self, Image};
-use crate::ui::stitch::settled;
 use std::mem::{size_of, zeroed};
-use crate::ui::hand::{self, Clicks, End, Joiner, Keys, Need, Outcome, Pass, Says, Spot, Step};
+use crate::ui::hand::{self, Clicks, End, Keys, Need, Outcome, Pass, Says, Spot};
 use std::cell::RefCell;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -92,7 +91,8 @@ pub fn start(l: i32, t: i32, r: i32, b: i32) {
     });
 }
 
-/// The capture thread is done (`ptr` carries the picture, or 0): copy it, save it, say so.
+/// The capture thread is done (the picture waits in `RESULT`, or nothing): copy it, save it,
+/// say so.
 pub fn finished() {
     if !ACTIVE.swap(false, Ordering::SeqCst) {
         // (not one of ours: a stray message)
@@ -117,27 +117,68 @@ pub fn finished() {
             super::clip::share_picture(p.to_vec());
         }
     }
-    let Some(path) = output::target(false, "Screenshot", "png", 0) else {
-        // (the save dialog was cancelled: the page is still on the clipboard, if it got there)
-        if copied {
-            let part = [&PART, &CUT, &STOPPED].iter().any(|f| f.load(Ordering::SeqCst));
-            super::thumb::show(if part { "Part copied" } else { "Page copied" }, img);
+    let filed = match output::place(false, "Screenshot", "png", 0) {
+        Ok(path) => {
+            // (written whole or not at all: a picture that is replaced survives a full disk)
+            if png.as_deref().map(|d| crate::config::write_safely(&path, d)).unwrap_or(false) {
+                Filed::Written
+            } else {
+                // (the empty file that held the name)
+                if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
+                    let _ = std::fs::remove_file(&path);
+                }
+                Filed::Failed
+            }
         }
-        return;
+        Err(output::Unplaced::Cancelled) => Filed::Cancelled,
+        Err(output::Unplaced::NoDialog) => Filed::NoDialog,
+        Err(output::Unplaced::Unavailable(dir)) => {
+            output::unavailable(&dir);
+            Filed::Unavailable
+        }
     };
-    // (written whole or not at all: a picture that is replaced survives a full disk)
-    let ok = png.map(|d| crate::config::write_safely(&path, &d)).unwrap_or(false);
-    if ok {
-        // (a page cut at the height limit, or stopped early, says so: else it looks like a
-        // fault. Short, to fit the card's strip.)
-        let part = PART.swap(false, Ordering::SeqCst);
-        let cut = CUT.swap(false, Ordering::SeqCst);
-        let stopped = STOPPED.swap(false, Ordering::SeqCst);
-        let title = if cut || stopped || part { "Part saved" } else { "Page saved" };
-        // (the card in the corner, as after any capture: the page, and what to do with it next)
-        super::thumb::show(title, img);
-    } else {
-        crate::notify("Skyshot", if copied { "The page was copied, but could not be saved." } else { "The page could not be saved." });
+    // (a page cut at the height limit, or stopped early, says so: else it looks like a fault)
+    let part = [&PART, &CUT, &STOPPED].map(|f| f.swap(false, Ordering::SeqCst)).contains(&true);
+    let (card, note) = told(copied, filed, part);
+    if let Some(note) = note {
+        crate::notify("Skyshot", note);
+    }
+    // (the card in the corner, as after any capture: the page, and what to do with it next)
+    if let Some(card) = card {
+        super::thumb::show(card, img);
+    }
+}
+
+/// What became of the page's file.
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(test, derive(Debug))]
+enum Filed {
+    Written,
+    /// The save dialog was cancelled.
+    Cancelled,
+    /// The save dialog could not be shown: nothing was chosen.
+    NoDialog,
+    /// It could not be written.
+    Failed,
+    /// A portable copy's own folder cannot be made (that was said already).
+    Unavailable,
+}
+
+/// What is shown once the page went out (`part`: it is not the whole page): the words of its
+/// card (None: no card), and a note. The page is never let go before it is on the clipboard
+/// or in a file: when neither took it, its card keeps it, with Copy and Save to try again,
+/// and says what failed. (Short, to fit the card's strip.)
+fn told(copied: bool, filed: Filed, part: bool) -> (Option<&'static str>, Option<&'static str>) {
+    match (copied, filed) {
+        (_, Filed::Written) => (Some(if part { "Part saved" } else { "Page saved" }), None),
+        // (the page is on the clipboard, if not in a file)
+        (true, Filed::Cancelled | Filed::NoDialog) => (Some(if part { "Part copied" } else { "Page copied" }), None),
+        (true, Filed::Failed) => (None, Some("The page was copied, but could not be saved.")),
+        (true, Filed::Unavailable) => (None, None),
+        // (neither: the card keeps it)
+        (false, Filed::Cancelled) => (Some("Could not copy"), None),
+        (false, Filed::NoDialog | Filed::Failed) => (Some("Could not save"), Some("The page could not be copied or saved. It is still on its card: try Copy or Save again.")),
+        (false, Filed::Unavailable) => (Some("Could not save"), None),
     }
 }
 
@@ -185,35 +226,43 @@ fn user_stops(cx: i32, cy: i32) -> Option<&'static str> {
     None
 }
 
-/// Scrolls the page down by so many notches of the wheel and returns its picture once it has
-/// come to rest.
-fn step(l: i32, t: i32, w: i32, h: i32, notches: i32) -> Option<Vec<u8>> {
-    // The wheel goes to the window under the pointer, so the pointer is put back over the page
-    // every time.
-    unsafe {
-        SetCursorPos(l + w / 2, t + h / 2);
-    }
-    wheel(notches);
-    // Smooth scrolling has settled when two pictures in a row are (all but) the same.
-    // (only a few looks: a page with something that never stops moving, a spinner or a film,
-    // must not hold every step up)
-    std::thread::sleep(Duration::from_millis(150));
-    let mut cur = capture_rect(l, t, w, h, false)?.px;
-    for _ in 0..4 {
-        std::thread::sleep(Duration::from_millis(60));
-        let again = capture_rect(l, t, w, h, false)?.px;
-        let done = settled(&again, &cur, w as usize);
-        cur = again;
-        if done {
-            break;
+/// The page under the area and the user, for `hand::auto`, on the capture's own thread.
+struct Wheel {
+    area: (i32, i32, i32, i32),
+}
+
+impl hand::Pager for Wheel {
+    fn wheel(&mut self, notches: i32) {
+        // The wheel goes to the window under the pointer, so the pointer is put back over the
+        // page every time.
+        let (l, t, w, h) = self.area;
+        unsafe {
+            SetCursorPos(l + w / 2, t + h / 2);
         }
+        wheel(notches);
     }
-    Some(cur)
+
+    fn wait(&mut self, ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+
+    fn grab(&mut self) -> Option<Vec<u8>> {
+        let (l, t, w, h) = self.area;
+        capture_rect(l, t, w, h, false).map(|shot| shot.px)
+    }
+
+    fn stops(&mut self) -> Option<&'static str> {
+        let (l, t, w, h) = self.area;
+        user_stops(l + w / 2, t + h / 2)
+    }
+
+    fn log(&mut self, line: &str) {
+        log(line);
+    }
 }
 
 fn run(l: i32, t: i32, w: i32, h: i32, scale: f32) -> Option<Image> {
     let (wu, hu) = (w as usize, h as usize);
-    let row = wu * 4;
     // Let the overlay leave the screen, then park the pointer over the page: the wheel goes to
     // the window under it.
     std::thread::sleep(Duration::from_millis(300));
@@ -222,74 +271,16 @@ fn run(l: i32, t: i32, w: i32, h: i32, scale: f32) -> Option<Image> {
     }
     std::thread::sleep(Duration::from_millis(120));
 
-    let max_rows = ((MAX_HEIGHT * scale as f64) as usize).min(MAX_BYTES / row);
+    let max_rows = ((MAX_HEIGHT * scale as f64) as usize).min(MAX_BYTES / (wu * 4));
     // The pictures are joined by the code that joins them when the page is scrolled by hand
     // (ui/hand.rs `Joiner`): the bottom edge of the area (a window's rounded corners, a bar
     // that stays at the bottom) is kept back while the page moves and added once, at the very
     // end; what stands still at the sides shows once, at the top.
-    let mut join = Joiner::new(capture_rect(l, t, w, h, false)?.px, wu, hu, scale, max_rows, false);
-
-    // How far one notch of the wheel moves this page is not known beforehand (it differs from
-    // program to program). The first step is a single notch and is measured; after that each
-    // step takes as many notches as make about two thirds of the area: few pictures, and two
-    // in a row still overlap enough to be lined up.
-    let mut notches = 1;
-    let mut per_notch = 100.0 * scale as f64;
-
-    for i in 0..=MAX_STEPS {
-        if i == MAX_STEPS {
-            log("scroll: the most steps were taken: stopped");
-            PART.store(true, Ordering::SeqCst);
-            break;
-        }
-        // (the first look comes after the pointer was put in place)
-        if let Some(why) = user_stops(l + w / 2, t + h / 2) {
-            log(&format!("scroll: stopped by {why}"));
-            STOPPED.store(true, Ordering::SeqCst);
-            break;
-        }
-        // (room is kept for one more strip and the bottom edge: the limit is the whole picture's)
-        if i > 0 && join.rows().0 + hu >= max_rows {
-            log("scroll: stopped at the height limit");
-            CUT.store(true, Ordering::SeqCst);
-            break;
-        }
-        let t_step = std::time::Instant::now();
-        let mut cur = step(l, t, w, h, notches)?;
-        if join.same(&cur) {
-            // Nothing moved. Before calling it the end of the page, try once more: the pointer
-            // may have been moved off the page in the meantime.
-            cur = step(l, t, w, h, notches)?;
-            if join.same(&cur) {
-                log("scroll: nothing moved twice: the end of the page");
-                break;
-            }
-        }
-        let near = (per_notch * notches as f64).round() as usize;
-        let moved = match join.push(cur, Some(near)) {
-            Step::Added(d) => Some(d),
-            _ => None,
-        };
-        let (_, bottom) = join.rows();
-        log(&format!(
-            "scroll: {notches} notch(es), picture {wu}x{hu}, bottom {bottom} px, expected {near} px, content moved {moved:?} px ({:.0} ms)",
-            t_step.elapsed().as_secs_f64() * 1000.0
-        ));
-        let Some(d) = moved else {
-            log("scroll: this step could not be lined up with the last one: stopped");
-            PART.store(true, Ordering::SeqCst);
-            break;
-        };
-        let ((left, right), steady) = join.sides();
-        log(&format!("scroll: still sides {left} and {right} px (settled at {} and {})", steady.0, steady.1));
-        // (a step cut short by the end of the page says nothing about the wheel)
-        if d as f64 >= per_notch * notches as f64 * 0.6 || i == 0 {
-            per_notch = d as f64 / notches as f64;
-        }
-        notches = (((hu - bottom) as f64 * 0.66 / per_notch).floor() as i32).clamp(1, 40);
-    }
-    let (px, rows) = join.finish();
-    Some(Image { w: w as u32, h: rows as u32, px })
+    let page = hand::auto(&mut Wheel { area: (l, t, w, h) }, wu, hu, scale, max_rows, MAX_STEPS)?;
+    PART.store(page.part, Ordering::SeqCst);
+    CUT.store(page.cut, Ordering::SeqCst);
+    STOPPED.store(page.stopped, Ordering::SeqCst);
+    Some(Image { w: w as u32, h: page.rows as u32, px: page.px })
 }
 
 
@@ -886,6 +877,40 @@ mod tests {
     impl Start for Shop {
         fn launch(&mut self) {
             self.launched = true;
+        }
+    }
+
+    /// The page goes to the clipboard and to a file: every way each of them can come out.
+    /// It is let go only once one of them took it; else its card keeps it, with Copy and Save,
+    /// and says what failed. (Esc while scrolling by hand is apart: nothing is kept then.)
+    #[test]
+    fn a_page_neither_copied_nor_saved_stays_on_its_card() {
+        use Filed::*;
+        for part in [false, true] {
+            for copied in [true, false] {
+                for filed in [Written, Cancelled, NoDialog, Failed, Unavailable] {
+                    let (card, note) = told(copied, filed, part);
+                    let took = copied || filed == Written;
+                    if !took {
+                        let card = card.expect("the card keeps the page");
+                        assert!(crate::ui::thumb::failed(card), "{filed:?}: {card} says it failed");
+                        // (a cancelled save never says it was copied)
+                        assert!(!card.contains("copied"));
+                    }
+                    if filed == Written {
+                        assert_eq!(card, Some(if part { "Part saved" } else { "Page saved" }));
+                    }
+                    // (each failure is said once: by the card, a note, or both; the folder
+                    // that cannot be made was said already)
+                    assert!(took || card.is_some() || note.is_some());
+                }
+            }
+            assert_eq!(told(true, Cancelled, part).0, Some(if part { "Part copied" } else { "Page copied" }));
+            assert_eq!(told(false, Cancelled, part), (Some("Could not copy"), None));
+            assert_eq!(told(false, Failed, part).0, Some("Could not save"));
+            assert!(told(false, Failed, part).1.unwrap().contains("copied or saved"));
+            // (copied, the page is on the clipboard and in the history: as it was)
+            assert_eq!(told(true, Failed, part), (None, Some("The page was copied, but could not be saved.")));
         }
     }
 

@@ -10,7 +10,7 @@
 
 use crate::draw::*;
 use crate::text::{self, Font};
-use crate::ui::stitch::{clear_leaving_side, paint_sides, row_bands, settled, shift_bands, shift_sure, still_bottom, still_sides, Moved, BANDS};
+use crate::ui::stitch::{clear_leaving_side, paint_sides, row_bands, settled, shift_checked, shift_sure, still_bottom, still_sides, Moved, BANDS};
 use std::collections::HashMap;
 use tiny_skia::PixmapMut;
 
@@ -150,11 +150,12 @@ impl Joiner {
         let bands = row_bands(&cur, self.w, self.h);
         // (the first time the page moves shows how much of the bottom stands still)
         let bottom = if self.started { self.bottom } else { self.bottom.max(still_bottom(&self.prev_bands, &bands).min(self.h / 3)) };
-        // (the automatic capture only ever moves on, by about as far as it asked the page to)
+        // (the automatic capture only ever moves on, by about as far as it asked the page to;
+        // and on a page that repeats, a guess that fits is not yet the distance: `Unsure`)
         let moved = if self.by_hand {
             shift_sure(&self.prev_bands, &bands, bottom)
         } else {
-            shift_bands(&self.prev_bands, &bands, bottom, near.unwrap_or(0)).map(Moved::On).unwrap_or(Moved::Nowhere)
+            shift_checked(&self.prev_bands, &bands, bottom, near.unwrap_or(0))
         };
         let (d, back) = match moved {
             Moved::On(d) => (d, false),
@@ -529,6 +530,148 @@ pub fn session(rig: &mut impl Rig, w: usize, h: usize, scale: f32, max_rows: usi
     let (part, cut) = (join.lost() || fault, join.full());
     let (px, rows) = join.finish();
     Outcome::Page { px, rows, part, cut }
+}
+
+// ------------------------------------------------------------------ scrolled by the wheel
+
+/// What the automatic scrolling capture needs of the system (the platform's; a made-up page in
+/// tests).
+pub trait Pager {
+    /// Turns the wheel over the area by so many notches: down the page, or up when negative.
+    fn wheel(&mut self, notches: i32);
+    fn wait(&mut self, ms: u64);
+    /// A picture of the area, if the screen can be photographed just now.
+    fn grab(&mut self) -> Option<Vec<u8>>;
+    /// Whether the user wants it to stop (Esc, a click, the mouse moved), and why.
+    fn stops(&mut self) -> Option<&'static str>;
+    /// What each step did, for `SKYSHOT_LOG`.
+    fn log(&mut self, _line: &str) {}
+}
+
+/// A page the automatic capture joined: its bytes and height. `part`: it ends before the end
+/// of the page (a step that could not be lined up for sure, a look at the screen that gave no
+/// picture, the most steps); `cut`: at the height limit; `stopped`: by the user.
+pub struct Paged {
+    pub px: Vec<u8>,
+    pub rows: usize,
+    pub part: bool,
+    pub cut: bool,
+    pub stopped: bool,
+}
+
+/// Turns the wheel and returns the area's picture once the page has come to rest: smooth
+/// scrolling has settled when two pictures in a row are (all but) the same. (Only a few
+/// looks: a page with something that never stops moving, a spinner or a film, must not hold
+/// every step up.)
+fn wheel_and_look(p: &mut impl Pager, w: usize, notches: i32) -> Option<Vec<u8>> {
+    p.wheel(notches);
+    p.wait(150);
+    let mut cur = p.grab()?;
+    for _ in 0..4 {
+        p.wait(60);
+        let again = p.grab()?;
+        let done = settled(&again, &cur, w);
+        cur = again;
+        if done {
+            break;
+        }
+    }
+    Some(cur)
+}
+
+/// The automatic scrolling capture from its first picture to the end of the page: the wheel
+/// turns, the area is photographed, and each picture is joined to the last (`Joiner`, told how
+/// far the page was asked to move). None only when not even a first picture could be had.
+///
+/// How far one notch moves the page is not known beforehand (it differs from program to
+/// program): the first step is a single notch and is measured; after that each step takes as
+/// many notches as make about two thirds of the area: few pictures, and two in a row still
+/// overlap enough to be lined up.
+///
+/// On a page that repeats a step may line up at more than one distance (`Step::Unsure`): the
+/// wheel goes back up as far, and the page is moved on by half as many notches, where what
+/// tells its rows apart may decide; still unsure at a single notch, the page ends with the
+/// rows that were sure, said to be a part. And a look at the screen that gives no picture
+/// once the page has moved on loses nothing: what was joined until then is kept, as a part.
+pub fn auto(p: &mut impl Pager, w: usize, h: usize, scale: f32, max_rows: usize, max_steps: usize) -> Option<Paged> {
+    let first = p.grab().filter(|px| px.len() == w * h * 4)?;
+    let mut join = Joiner::new(first, w, h, scale, max_rows, false);
+    let mut notches = 1;
+    let mut per_notch = 100.0 * scale as f64;
+    let (mut part, mut cut, mut stopped) = (false, false, false);
+    // (whether the page has moved on yet: before, a look that fails fails it all, as ever)
+    let mut on = false;
+    for i in 0..=max_steps {
+        if i == max_steps {
+            p.log("scroll: the most steps were taken: stopped");
+            part = true;
+            break;
+        }
+        // (the first look comes after the pointer was put in place)
+        if let Some(why) = p.stops() {
+            p.log(&format!("scroll: stopped by {why}"));
+            stopped = true;
+            break;
+        }
+        // (room is kept for one more strip and the bottom edge: the limit is the whole picture's)
+        if i > 0 && join.rows().0 + h >= max_rows {
+            p.log("scroll: stopped at the height limit");
+            cut = true;
+            break;
+        }
+        let mut cur = wheel_and_look(p, w, notches);
+        if cur.as_ref().map(|c| join.same(c)).unwrap_or(false) {
+            // Nothing moved. Before calling it the end of the page, try once more: the pointer
+            // may have been moved off the page in the meantime.
+            cur = wheel_and_look(p, w, notches);
+            if cur.as_ref().map(|c| join.same(c)).unwrap_or(false) {
+                p.log("scroll: nothing moved twice: the end of the page");
+                break;
+            }
+        }
+        let Some(cur) = cur else {
+            if !on {
+                p.log("scroll: the screen could not be photographed: nothing was captured");
+                return None;
+            }
+            p.log("scroll: the screen could not be photographed: stopped, the part so far is kept");
+            part = true;
+            break;
+        };
+        let near = (per_notch * notches as f64).round() as usize;
+        let step = join.push(cur, Some(near));
+        let (_, bottom) = join.rows();
+        p.log(&format!("scroll: {notches} notch(es), picture {w}x{h}, bottom {bottom} px, expected {near} px, content moved {:?} px", if let Step::Added(d) = step { Some(d) } else { None }));
+        match step {
+            Step::Added(d) => {
+                let ((left, right), steady) = join.sides();
+                p.log(&format!("scroll: still sides {left} and {right} px (settled at {} and {})", steady.0, steady.1));
+                // (a step cut short by the end of the page says nothing about the wheel)
+                if d as f64 >= per_notch * notches as f64 * 0.6 || !on {
+                    per_notch = d as f64 / notches as f64;
+                }
+                on = true;
+                notches = (((h - bottom) as f64 * 0.66 / per_notch).floor() as i32).clamp(1, 40);
+            }
+            Step::Unsure if notches > 1 => {
+                // (back to where the last picture joined was taken, and on by less)
+                p.log("scroll: this step lines up at more than one distance: back up, and a shorter step");
+                if wheel_and_look(p, w, -notches).is_none() {
+                    p.log("scroll: the screen could not be photographed: stopped, the part so far is kept");
+                    part = true;
+                    break;
+                }
+                notches = (notches / 2).max(1);
+            }
+            _ => {
+                p.log("scroll: this step could not be lined up with the last one for sure: stopped, the part so far is kept");
+                part = true;
+                break;
+            }
+        }
+    }
+    let (px, rows) = join.finish();
+    Some(Paged { px, rows, part, cut, stopped })
 }
 
 // The control, in design units: as high as the recording's, with the same shadow round it.
@@ -1008,9 +1151,9 @@ mod tests {
     }
 
     /// One number for everything the automatic capture joins out of made-up pages (the page
-    /// that repeats at every distance, told right and told wrong; a page with a bar and a
-    /// sidebar; steps of every size): the number the code had before scrolling by hand
-    /// learnt to tell a page that repeats, so that the automatic capture is known unchanged.
+    /// that repeats at every distance, told right; a page with a bar and a sidebar; steps of
+    /// every size): the number the code had before it learnt to doubt a guess that fits a page
+    /// that repeats in more than one place, so that on these it is known unchanged.
     #[test]
     fn the_automatic_capture_joins_exactly_what_it_did() {
         let mut sum = 0xcbf2_9ce4_8422_2325u64;
@@ -1020,8 +1163,10 @@ mod tests {
             }
         };
         let (w, h) = (480, 320);
+        // (told right only: told wrong, the page that repeats was joined wrong without a word,
+        // which `auto_never_trusts_a_guess_that_fits_a_page_that_repeats_twice` now covers)
         for shift in SHIFTS {
-            for near in [shift, shift + 30, 100] {
+            for near in [shift] {
                 let mut j = Joiner::new(rows_alike(w, h, 0), w, h, 1.0, 60_000, false);
                 let step = j.push(rows_alike(w, h, shift), Some(near));
                 let step2 = j.push(rows_alike(w, h, shift + 77), Some(77));
@@ -1049,7 +1194,178 @@ mod tests {
         }
         assert_eq!(sum, AUTO_SUM, "{sum:#x}");
     }
-    const AUTO_SUM: u64 = 0xa138_1040_04fa_d668;
+    const AUTO_SUM: u64 = 0x91e3_bdb6_223c_7faa;
+
+    /// The outside review's case: the page that repeats every 40 rows, moved on 121, with the
+    /// automatic capture's first guess (100 rows a notch, times the display scaling). It took
+    /// 1 row at 100 % (120 lost) and 201 at 200 % (80 twice), and said nothing.
+    #[test]
+    fn auto_never_trusts_a_guess_that_fits_a_page_that_repeats_twice() {
+        let (w, h) = (480, 320);
+        for (scale, near) in [(1.0f32, 100), (2.0, 200)] {
+            let mut j = Joiner::new(rows_alike(w, h, 0), w, h, scale, 60_000, false);
+            assert_eq!(j.push(rows_alike(w, h, 121), Some(near)), Step::Added(121), "at {scale}");
+            let (px, rows) = j.finish();
+            assert!(rows == 441 && px == rows_alike(w, 441, 0), "at {scale}: the page itself, as By hand joins it");
+        }
+        // Told wrong by a little or by a lot, every distance: the right height, or a step that
+        // is said to be unsure. Never a height that is wrong without a word.
+        for (plain, scale) in [(false, 1.0f32), (true, 1.0), (false, 2.0)] {
+            let pic = |base: usize| {
+                let mut v = rows_alike(w, h, base);
+                if plain {
+                    // (without its strip: nothing tells the rows apart)
+                    for px in v.chunks_exact_mut(w * 4) {
+                        px[..32 * 4].chunks_exact_mut(4).for_each(|p| p[..3].copy_from_slice(&[225; 3]));
+                    }
+                }
+                v
+            };
+            let (mut right, mut unsure) = (0, 0);
+            for shift in (1..250usize).step_by(3) {
+                for near in [shift + 30, shift.saturating_sub(25), 100, 200] {
+                    let mut j = Joiner::new(pic(0), w, h, scale, 60_000, false);
+                    match j.push(pic(shift), Some(near)) {
+                        Step::Added(d) => {
+                            assert_eq!(d, shift, "moved {shift}, told {near}, plain {plain}, at {scale}");
+                            right += 1;
+                        }
+                        step => {
+                            // (moved by whole groups the plain page is the same picture: a pause)
+                            assert!(j.height() == h && (j.lost() || step == Step::Same && plain && shift % 40 == 0), "{step:?}: nothing added");
+                            unsure += (step == Step::Unsure) as usize;
+                        }
+                    }
+                }
+            }
+            // (with the strip nearly every one is told; without it none can be, and it says so)
+            if plain {
+                assert!(right < 40 && unsure > 230, "plain: {right} right, {unsure} unsure");
+            } else {
+                assert!(right > 280, "{right} right of 332 at {scale}");
+            }
+        }
+    }
+
+    /// A page made up for the automatic capture: `pg` (`w` wide) under an area `h` high that
+    /// the wheel moves `notch` rows a notch, and stops at its end. `fail`: the looks at the
+    /// screen (counted from 0, the first picture) that give no picture.
+    struct Wheeled {
+        pg: Vec<u8>,
+        w: usize,
+        h: usize,
+        notch: usize,
+        at: usize,
+        fail: Vec<usize>,
+        looks: usize,
+        wheels: Vec<i32>,
+    }
+
+    impl Wheeled {
+        fn new(pg: Vec<u8>, w: usize, h: usize, notch: usize) -> Wheeled {
+            Wheeled { pg, w, h, notch, at: 0, fail: vec![], looks: 0, wheels: vec![] }
+        }
+        fn rows(&self) -> usize {
+            self.pg.len() / (self.w * 4)
+        }
+        fn run(&mut self, scale: f32) -> Option<Paged> {
+            auto(self, self.w, self.h, scale, 60_000, 400)
+        }
+    }
+
+    impl Pager for Wheeled {
+        fn wheel(&mut self, notches: i32) {
+            self.wheels.push(notches);
+            let to = self.at as i64 + notches as i64 * self.notch as i64;
+            self.at = to.clamp(0, (self.rows() - self.h) as i64) as usize;
+        }
+        fn wait(&mut self, _ms: u64) {}
+        fn grab(&mut self) -> Option<Vec<u8>> {
+            self.looks += 1;
+            if self.fail.contains(&(self.looks - 1)) {
+                return None;
+            }
+            Some(view(&self.pg, self.w, self.h, self.at))
+        }
+        fn stops(&mut self) -> Option<&'static str> {
+            None
+        }
+    }
+
+    #[test]
+    fn auto_joins_the_page_that_repeats_whole_at_100_and_200() {
+        let (w, h) = (480, 320);
+        for scale in [1.0f32, 2.0] {
+            // (a notch moves it 121 rows: the first step is the review's case)
+            let pg = rows_alike(w, 1393, 0);
+            let mut f = Wheeled::new(pg.clone(), w, h, 121);
+            let out = f.run(scale).expect("a page");
+            assert!(!out.part && !out.cut && !out.stopped, "at {scale}");
+            assert!(out.rows == 1393 && out.px == pg, "at {scale}: the whole page, every row once");
+        }
+        // And an ordinary page, as it always was.
+        let pg = page(W, 2500);
+        let mut f = Wheeled::new(pg.clone(), W, H, 37);
+        let out = f.run(1.0).unwrap();
+        assert!(!out.part && out.rows == 2500 && out.px == pg);
+        assert!(f.wheels.iter().all(|n| *n > 0), "never back up");
+    }
+
+    #[test]
+    fn auto_unsure_goes_back_up_tries_a_shorter_step_and_else_keeps_the_part_that_was_sure() {
+        let (w, h) = (480, 320);
+        // A page whose first 390 rows are its own, and that then repeats every 40 rows with
+        // nothing to tell them apart. The wheel moves it 20 rows a notch: steps of 9 notches.
+        let mut pg = page(w, 390);
+        let mut tail = rows_alike(w, 1200, 400);
+        for px in tail.chunks_exact_mut(w * 4) {
+            px[..32 * 4].chunks_exact_mut(4).for_each(|p| p[..3].copy_from_slice(&[225; 3]));
+        }
+        pg.extend_from_slice(&tail);
+        let mut f = Wheeled::new(pg.clone(), w, h, 20);
+        let out = f.run(1.0).unwrap();
+        // (from 200 the long step only overlaps rows that repeat; a shorter one still reaches
+        // rows of its own, and is joined)
+        let back = f.wheels.iter().position(|n| *n < 0).expect("it went back up");
+        assert!(f.wheels[back + 1] > 0 && f.wheels[back + 1] < -f.wheels[back], "and on by less: {:?}", f.wheels);
+        assert!(out.rows > 200 + h, "the shorter step was joined: {}", out.rows);
+        // in the end only the rows it was sure of, said to be a part
+        assert!(out.part && out.rows < pg.len() / (w * 4));
+        assert!(out.px == pg[..out.rows * w * 4], "every row it kept is the page's own, once");
+    }
+
+    #[test]
+    fn auto_keeps_what_it_joined_when_a_later_look_fails() {
+        let pg = page(W, 1400);
+        // (each look at the page is two pictures: the page is at rest at once)
+        let run = |fail: &[usize], to_end: bool| {
+            let mut f = Wheeled::new(if to_end { pg[..(H + 300) * W * 4].to_vec() } else { pg.clone() }, W, H, 50);
+            f.fail = fail.to_vec();
+            let out = f.run(1.0);
+            (out, f)
+        };
+        // no first picture: nothing, as before
+        assert!(run(&[0], false).0.is_none());
+        // a look that fails before the page moved on: nothing to keep, as before
+        assert!(run(&[1], false).0.is_none());
+        assert!(run(&[2], false).0.is_none());
+        // After two steps that moved on (50 rows, then 100): the next look fails, at its first
+        // picture or while it settles: the rows so far, said to be a part.
+        for fail in [5, 6] {
+            let (out, _) = run(&[fail], false);
+            let out = out.expect("the page so far is kept");
+            assert!(out.part && out.rows == 150 + H && out.px == pg[..out.rows * W * 4], "look {fail}: {}", out.rows);
+        }
+        // At the end of the page: the look that would make sure it stopped fails. All of it,
+        // but it could not make sure: a part.
+        let (out, f) = run(&[], true);
+        let whole = out.unwrap();
+        assert!(!whole.part && whole.rows == 300 + H);
+        let last = f.looks - 2;
+        let (out, _) = run(&[last], true);
+        let out = out.unwrap();
+        assert!(out.part && out.rows == 300 + H && out.px == whole.px);
+    }
 
     #[test]
     fn a_click_ends_it_and_a_drag_is_the_pages() {

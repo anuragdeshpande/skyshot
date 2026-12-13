@@ -1,5 +1,8 @@
 //! Screen recording: the selected area to an H.264 MP4 (Media Foundation), with a frame around
-//! the area and a small stop control while it runs. Both are hidden from the recording itself.
+//! the area and a small stop control while it runs. Both are hidden from the recording itself
+//! where the system can leave windows out of captures (`count::left_out`); where it cannot,
+//! the frame lies outside the area, the control is put beside the area where there is room,
+//! and a control that can only lie over the area shows once the first frame is taken.
 
 use crate::glass::Layer;
 use crate::ui::overlay::count::{self, Handoff};
@@ -44,6 +47,8 @@ struct Rec {
     /// Started at the end of a countdown: the control flows out of the countdown's shape, from
     /// its place to its own, while the red frame draws itself round the area.
     intro: Option<Intro>,
+    /// Set by the recording once its first frame is taken.
+    first: Arc<AtomicBool>,
 }
 
 /// The way from a countdown into a recording: since when, the countdown's shape, the thin
@@ -64,10 +69,32 @@ const INTRO_FRAME: f32 = 0.25;
 const INTRO_FADE: f32 = 0.16;
 /// How long the control takes to leave once the file is written, as the note comes in (s).
 const LEAVE: f32 = 0.16;
-/// The timers of the control's window: the clock, the frames of the way in, of the way out.
+/// The timers of the control's window: the clock, the frames of the way in, of the way out, and
+/// the wait for the first frame (a control that is in captures, over the area).
 const T_CLOCK: usize = 1;
 const T_INTRO: usize = 2;
 const T_LEAVE: usize = 3;
+const T_FIRST: usize = 4;
+
+/// How the stop control starts: where it stands, whether it shows before the first frame is
+/// taken, and whether it may flow out of the countdown's shape on its way there.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Plan {
+    pos: (i32, i32),
+    at_once: bool,
+    intro: bool,
+}
+
+/// Where the control (`ww` by `wh`) for a recording of the area (l, t, r, b) on the screen `m`
+/// goes, as `hand::place` puts the control of scrolling by hand: under the area, else above it,
+/// else inside it at its bottom; but where the control is in captures (`left_out` false) never
+/// inside: beside the area, and only with no room anywhere else over it, and then not before
+/// the first frame is taken. A control in captures does not flow out of the countdown either:
+/// on its way it crossed the area while it was being recorded.
+fn plan(area: (i32, i32, i32, i32), m: (i32, i32, i32, i32), ww: i32, wh: i32, left_out: bool, after_count: bool) -> Plan {
+    let (x, y, spot) = crate::ui::hand::place(area, m, ww, wh, left_out);
+    Plan { pos: (x, y), at_once: spot != crate::ui::hand::Spot::Aside, intro: after_count && left_out }
+}
 
 /// The control on its way out: its window and picture, where it stands, its scale, since when.
 struct Leaving {
@@ -133,6 +160,12 @@ pub fn start_from(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
         crate::notify("Skyshot", "That area is too small to record.");
         return;
     }
+    // (a portable copy records into its own folder or not at all: one that cannot be made is
+    // said before anything is recorded)
+    if let Err(dir) = output::videos_place() {
+        output::unavailable(&dir);
+        return;
+    }
     unsafe {
         let s = if crate::oneshot() { GetDpiForSystem() as f32 / 96.0 } else { crate::scale_at((l + r) / 2, (t + b) / 2) };
         let hinst = GetModuleHandleW(null_mut());
@@ -167,7 +200,10 @@ pub fn start_from(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
             null_mut(),
         );
         if !frame.is_null() {
-            SetWindowDisplayAffinity(frame, WDA_EXCLUDEFROMCAPTURE);
+            // (in captures or not, it lies just outside the area and is clear inside it; asked
+            // and looked at all the same: where the system cannot leave it out, the request
+            // would blacken all of it in the recording, the area too)
+            super::count::left_out(frame);
             if let Some(mut layer) = Layer::new(w + 2 * g, h + 2 * g) {
                 let (lw, lh) = (layer.w, layer.h);
                 recpill::render_frame(layer.bytes(), lw, lh, g, w, h, s);
@@ -188,21 +224,13 @@ pub fn start_from(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
         mi.cbSize = size_of::<MONITORINFO>() as u32;
         GetMonitorInfoW(MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST), &mut mi);
         let m = mi.rcMonitor;
-        let px = ((l + r) / 2 - ww / 2).min(m.right - ww).max(m.left);
-        let mut py = b;
-        if py + wh > m.bottom {
-            py = t - wh;
-            if py < m.top {
-                py = b - wh;
-            }
-        }
         let pill = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             c_pill.as_ptr(),
             std::ptr::null(),
             WS_POPUP,
-            px,
-            py,
+            l,
+            b,
             ww,
             wh,
             null_mut(),
@@ -210,6 +238,14 @@ pub fn start_from(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
             hinst,
             null_mut(),
         );
+        // (where it goes depends on whether it is in captures: asked first, and looked at)
+        let shy = plan((l, t, r, b), (m.left, m.top, m.right, m.bottom), ww, wh, super::count::left_out(pill), from.is_some());
+        let (px, py) = shy.pos;
+        let from = from.filter(|_| shy.intro);
+        // (with no way in from the countdown the frame stands at once, as after none)
+        if from.is_none() && !frame.is_null() {
+            ShowWindow(frame, SW_SHOWNOACTIVATE);
+        }
         let Some(layer) = Layer::new(ww, wh) else {
             // (nothing will be recorded: the frame and the control go too)
             for w in [frame, pill] {
@@ -219,21 +255,26 @@ pub fn start_from(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
             }
             return;
         };
-        if !pill.is_null() {
-            SetWindowDisplayAffinity(pill, WDA_EXCLUDEFROMCAPTURE);
+        // (the countdown's windows, if any were in captures, are gone from the screen before the
+        // first frame is taken: the screen is drawn once more without them)
+        if from.is_some() && !super::count::all_left_out() {
+            windows_sys::Win32::Graphics::Dwm::DwmFlush();
         }
 
         let dir = output::videos_dir();
         let path = output::reserve(&dir, "Recording", if gif { "gif" } else { "mp4" });
         let stop = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
-        let (stop2, paused2, path2, tray) = (stop.clone(), paused.clone(), path.clone(), crate::tray_hwnd() as isize);
+        let first = Arc::new(AtomicBool::new(false));
+        let (stop2, paused2, first2, path2, tray) = (stop.clone(), paused.clone(), first.clone(), path.clone(), crate::tray_hwnd() as isize);
         let thread = std::thread::spawn(move || {
             let ok = if gif {
-                gif_rec::record(l, t, w, h, &path2, &stop2, &paused2).is_some()
+                gif_rec::record(l, t, w, h, &path2, &stop2, &paused2, &first2).is_some()
             } else {
-                mf::record(l, t, w, h, &path2, &stop2, &paused2).is_ok()
+                mf::record(l, t, w, h, &path2, &stop2, &paused2, &first2).is_ok()
             };
+            // (over, with or without a frame: whatever waits for the first need not)
+            first2.store(true, Ordering::SeqCst);
             PostMessageW(tray as HWND, WM_REC_DONE, ok as usize, 0);
         });
 
@@ -253,6 +294,7 @@ pub fn start_from(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
             paused,
             paused_since: None,
             paused_total: std::time::Duration::ZERO,
+            first,
             intro: from.map(|from| {
                 use super::count::Pane;
                 Intro { t0: Instant::now(), from, strips: [Pane::new(true), Pane::new(true), Pane::new(true), Pane::new(true)], area: (l, t, w, h), start: count::box_near(l as f32, t as f32, w as f32, h as f32, from.x as f32, from.y as f32) }
@@ -266,7 +308,13 @@ pub fn start_from(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
         }
         REC.with(|c| *c.borrow_mut() = Some(rec));
         if !pill.is_null() {
-            ShowWindow(pill, SW_SHOWNOACTIVATE);
+            // (a control that is in captures and can only lie over the area waits for the
+            // first frame: it is never in that one)
+            if shy.at_once {
+                ShowWindow(pill, SW_SHOWNOACTIVATE);
+            } else {
+                SetTimer(pill, T_FIRST, 8, None);
+            }
             SetTimer(pill, T_CLOCK, 250, None);
             if arriving {
                 SetTimer(pill, T_INTRO, 7, None);
@@ -311,16 +359,16 @@ pub fn selftest_saved(path: &std::path::Path) {
 /// For the tests: records the top left 480 x 320 of the screen for `ms` milliseconds into
 /// `path` (a GIF when it ends in .gif), with no window and no note.
 pub fn selftest_record(path: &std::path::Path, ms: u64) {
-    let (stop, paused) = (Arc::new(AtomicBool::new(false)), AtomicBool::new(false));
+    let (stop, paused, first) = (Arc::new(AtomicBool::new(false)), AtomicBool::new(false), AtomicBool::new(false));
     let s2 = stop.clone();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(ms));
         s2.store(true, Ordering::SeqCst);
     });
     if crate::trim::is_gif(path) {
-        let _ = gif_rec::record(0, 0, 480, 320, path, &stop, &paused);
+        let _ = gif_rec::record(0, 0, 480, 320, path, &stop, &paused, &first);
     } else {
-        let _ = mf::record(0, 0, 480, 320, path, &stop, &paused);
+        let _ = mf::record(0, 0, 480, 320, path, &stop, &paused, &first);
     }
 }
 
@@ -348,6 +396,7 @@ fn finish(ok: bool, quiet: bool) {
         if !rec.pill.is_null() {
             KillTimer(rec.pill, T_CLOCK);
             KillTimer(rec.pill, T_INTRO);
+            KillTimer(rec.pill, T_FIRST);
             if quiet {
                 DestroyWindow(rec.pill);
             }
@@ -435,6 +484,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEACTIVATE => return 3, // MA_NOACTIVATE
         WM_TIMER if wp == T_LEAVE => {
             leave_frame();
+            return 0;
+        }
+        WM_TIMER if wp == T_FIRST => {
+            // (the first frame is taken, or the recording is over: the control shows now)
+            let go = REC.with(|c| c.try_borrow().ok().map(|g| g.as_ref().map(|r| r.first.load(Ordering::SeqCst) || r.stopping).unwrap_or(true)).unwrap_or(false));
+            if go {
+                KillTimer(hwnd, T_FIRST);
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
             return 0;
         }
         WM_TIMER if wp == T_INTRO => {
@@ -581,7 +639,7 @@ mod gif_rec {
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Graphics::Gdi as gdi;
 
-    pub fn record(x: i32, y: i32, w: i32, h: i32, path: &Path, stop: &AtomicBool, paused: &AtomicBool) -> Option<()> {
+    pub fn record(x: i32, y: i32, w: i32, h: i32, path: &Path, stop: &AtomicBool, paused: &AtomicBool, first: &AtomicBool) -> Option<()> {
         if w > 65535 || h > 65535 {
             return None;
         }
@@ -637,6 +695,7 @@ mod gif_rec {
                     }
                     crate::capture::draw_cursor(mem, x, y);
                     gdi::GdiFlush();
+                    first.store(true, Ordering::SeqCst);
                     let src = std::slice::from_raw_parts(bits as *const u8, len);
                     for (d, s) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(src.chunks_exact(4)) {
                         d.copy_from_slice(&[s[2], s[1], s[0], 255]);
@@ -684,11 +743,11 @@ mod mf {
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
     use windows_sys::Win32::Graphics::Gdi as gdi;
 
-    pub fn record(x: i32, y: i32, w: i32, h: i32, path: &Path, stop: &AtomicBool, paused: &AtomicBool) -> Result<()> {
+    pub fn record(x: i32, y: i32, w: i32, h: i32, path: &Path, stop: &AtomicBool, paused: &AtomicBool, first: &AtomicBool) -> Result<()> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
-            let r = run(x, y, w, h, path, stop, paused);
+            let r = run(x, y, w, h, path, stop, paused, first);
             let _ = MFShutdown();
             CoUninitialize();
             r
@@ -706,7 +765,8 @@ mod mf {
         Ok(t)
     }
 
-    unsafe fn run(x: i32, y: i32, w: i32, h: i32, path: &Path, stop: &AtomicBool, paused: &AtomicBool) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run(x: i32, y: i32, w: i32, h: i32, path: &Path, stop: &AtomicBool, paused: &AtomicBool, first: &AtomicBool) -> Result<()> {
         let mut attrs: Option<IMFAttributes> = None;
         MFCreateAttributes(&mut attrs, 1)?;
         let attrs = attrs.unwrap();
@@ -779,6 +839,7 @@ mod mf {
                 }
                 crate::capture::draw_cursor(mem, x, y);
                 gdi::GdiFlush();
+                first.store(true, Ordering::SeqCst);
                 let ts = (t0.elapsed().saturating_sub(held).as_nanos() / 100) as i64;
 
                 let buf = MFCreateMemoryBuffer(len)?;
@@ -814,5 +875,41 @@ mod mf {
         gdi::DeleteDC(mem);
         gdi::ReleaseDC(null_mut(), screen);
         res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Where the system leaves the stop control out of captures it stands where it always did
+    /// (under the area, above it, or inside at its bottom) and may flow out of the countdown.
+    /// Where it does not, it never lies in the area for the first frame: beside the area where
+    /// there is room, and with none, over it only once the first frame is taken; and it does
+    /// not flow out of the countdown across the area.
+    #[test]
+    fn a_stop_control_in_captures_is_never_in_the_first_frame() {
+        let m = (0, 0, 1920, 1080);
+        let (ww, wh) = (300, 60);
+        // room below
+        let p = plan((400, 300, 1000, 700), m, ww, wh, true, true);
+        assert_eq!(p, Plan { pos: (550, 700), at_once: true, intro: true });
+        assert_eq!(plan((400, 300, 1000, 700), m, ww, wh, false, true), Plan { pos: (550, 700), at_once: true, intro: false });
+        // room above only
+        assert_eq!(plan((400, 300, 1000, 1060), m, ww, wh, true, false).pos, (550, 240));
+        // no room above or below: inside where left out; beside the area where not
+        let tall = (400, 20, 1000, 1060);
+        assert_eq!(plan(tall, m, ww, wh, true, false), Plan { pos: (550, 1000), at_once: true, intro: false });
+        let p = plan(tall, m, ww, wh, false, true);
+        assert!(p.at_once && !p.intro && p.pos.0 >= 1000, "{p:?}");
+        // the whole screen: over the area, but not before the first frame
+        let p = plan((0, 0, 1920, 1080), m, ww, wh, false, true);
+        assert!(!p.at_once && !p.intro, "{p:?}");
+        let inside = |p: Plan, a: (i32, i32, i32, i32)| p.pos.0 < a.2 && p.pos.0 + ww > a.0 && p.pos.1 < a.3 && p.pos.1 + wh > a.1;
+        // never in the first frame of an area where the control is in captures
+        for a in [(400, 300, 1000, 700), tall, (0, 0, 1920, 1080), (1700, 10, 1910, 1070), (5, 5, 300, 1075)] {
+            let p = plan(a, m, ww, wh, false, true);
+            assert!(!(p.at_once && inside(p, a)), "{a:?}: {p:?}");
+        }
     }
 }

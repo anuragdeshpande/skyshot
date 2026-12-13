@@ -24,6 +24,7 @@ pub mod secret;
 pub mod settings;
 pub mod setup;
 pub mod setupwin;
+pub mod sound;
 pub mod text;
 pub mod thumb;
 pub mod toast;
@@ -607,7 +608,17 @@ pub fn full_save() {
     let cfg = config::get();
     let Some(shot) = capture::capture(cfg.capture_cursor) else { return };
     let Some(img) = output::crop(&shot, 0, 0, shot.w, shot.h, &[]) else { return };
-    let Some(path) = output::target(false, "Screenshot", "png", 0) else { return };
+    let path = match output::place(false, "Screenshot", "png", 0) {
+        Ok(path) => path,
+        // (a portable copy whose own folder cannot be made: said, and the picture stays on its
+        // card, to copy or to save once a folder is chosen)
+        Err(output::Unplaced::Unavailable(dir)) => {
+            output::unavailable(&dir);
+            thumb::show("Could not save", img);
+            return;
+        }
+        Err(_) => return,
+    };
     // (written whole or not at all: a picture that is replaced survives a full disk)
     let ok = output::encode_png(&img).map(|d| config::write_safely(&path, &d)).unwrap_or(false);
     // Always shown, whatever the notification setting: nothing else shows that it happened.

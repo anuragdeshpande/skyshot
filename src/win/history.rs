@@ -73,6 +73,9 @@ struct Win {
     found: crate::ui::history::Found,
     /// The first half of a letter that Windows sends in two (WM_CHAR).
     high: Option<u16>,
+    /// Hidden while a picture of it opens in the capture overlay (`mark_up`): it is not closed
+    /// for losing the keyboard then, and comes back when the overlay did not open.
+    hidden: bool,
 }
 
 thread_local! {
@@ -134,9 +137,8 @@ impl Win {
 
     /// Reads the list again, keeping the chosen entry chosen wherever it went.
     fn reload(&mut self) {
-        self.seen = crate::history::changes();
         let chosen = self.view.entries.get(self.view.selected).map(|e| e.id());
-        self.found = crate::ui::history::Found::load();
+        (self.seen, self.found) = crate::ui::history::Found::snapshot();
         self.view.entries = self.found.shown();
         self.view.selected = chosen.and_then(|c| self.view.entries.iter().position(|e| e.id() == c)).unwrap_or(0);
         follow(&mut self.view);
@@ -221,7 +223,9 @@ fn open_at(at: Option<(i32, i32)>) {
         crate::ui::history::opened();
         // (the window that is not pinned has the keyboard, and so has its search field)
         crate::ui::history::set_focus(!pinned);
-        let found = crate::ui::history::Found::load();
+        // (the list and the change count it is as new as: read as `reload` reads them, so that
+        // words read on a picture while the window opens are loaded at its next look)
+        let (seen, found) = crate::ui::history::Found::snapshot();
         let view = View { entries: found.shown(), scroll: 0, selected: 0, hover: None, this: "This PC", pinned, flash: None };
         let mut w = Win {
             hwnd,
@@ -234,7 +238,7 @@ fn open_at(at: Option<(i32, i32)>) {
             before,
             tracking: false,
             wheel: 0,
-            seen: crate::history::changes(),
+            seen,
             fade: super::fade::Fade::new(),
             solid: 1.0,
             inside: true,
@@ -243,6 +247,7 @@ fn open_at(at: Option<(i32, i32)>) {
             ticking: false,
             found,
             high: None,
+            hidden: false,
         };
         w.render();
         WIN.with(|c| *c.borrow_mut() = Some(w));
@@ -510,19 +515,80 @@ fn perform(act: Act) {
                 crate::notify("Skyshot", "That screenshot could not be opened.");
                 return;
             };
-            close(false);
-            // (off the screen before the screen is taken: it must not be in the picture)
-            unsafe {
-                windows_sys::Win32::Graphics::Dwm::DwmFlush();
-                windows_sys::Win32::Graphics::Dwm::DwmFlush();
+            // (the overlay cannot open now: the window stays as it is)
+            if crate::overlay::is_open() || crate::rec::active() || crate::scroll::active() {
+                crate::notify("Skyshot", "Finish the current capture first, then try again.");
+                return;
             }
-            if !crate::overlay::open_picture(img) {
-                crate::notify("Skyshot", "That screenshot could not be opened. Try again.");
-            }
+            mark_up(img, hide_for_overlay, crate::overlay::open_picture, || _ = close(false), show_again);
         }
         Act::Paste(e) => put_and(e, true),
         Act::Copy(e) => put_and(e, false),
     }
+}
+
+/// Opens a picture of the history in the capture overlay, to mark it up again: the window is
+/// hidden first (`hide`: it must not be in the screen taken behind the overlay), but kept, and
+/// closed (`close`) only once the overlay says it opened (`open`). When it did not, the window
+/// comes back as it was, its search and its place in the list too, with its "Mark up" there to
+/// try again (`back`, which also says what happened). It used to be closed first, and a failed
+/// opening left nothing to try again with. True when the overlay opened.
+fn mark_up(img: crate::output::Image, hide: impl FnOnce(), open: impl FnOnce(crate::output::Image) -> bool, close: impl FnOnce(), back: impl FnOnce()) -> bool {
+    hide();
+    if open(img) {
+        close();
+        true
+    } else {
+        back();
+        false
+    }
+}
+
+/// See `mark_up`: the window goes off the screen, and off the screen's picture, but stays.
+fn hide_for_overlay() {
+    let Some(hwnd) = WIN.with(|c| {
+        let mut g = c.borrow_mut();
+        let w = g.as_mut()?;
+        w.hidden = true;
+        Some(w.hwnd)
+    }) else {
+        return;
+    };
+    unsafe {
+        ShowWindow(hwnd, SW_HIDE);
+        // (off the screen before the screen is taken: it must not be in the picture)
+        windows_sys::Win32::Graphics::Dwm::DwmFlush();
+        windows_sys::Win32::Graphics::Dwm::DwmFlush();
+    }
+}
+
+/// See `mark_up`: the overlay did not open. The window is shown again where it was (with the
+/// keyboard, unless it is pinned), and one message says why there is no overlay.
+fn show_again() {
+    let Some((hwnd, pinned)) = WIN.with(|c| {
+        let mut g = c.borrow_mut();
+        let w = g.as_mut()?;
+        w.hidden = false;
+        w.last = Instant::now();
+        Some((w.hwnd, w.view.pinned))
+    }) else {
+        return;
+    };
+    unsafe {
+        if pinned {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        } else {
+            ShowWindow(hwnd, SW_SHOW);
+            SetForegroundWindow(hwnd);
+        }
+    }
+    WIN.with(|c| {
+        if let Some(w) = c.borrow_mut().as_mut() {
+            w.rehover();
+            w.render();
+        }
+    });
+    crate::notify("Skyshot", "That screenshot could not be opened. Try again.");
 }
 
 /// Puts the entry on the clipboard and, for a paste, sends Ctrl+V to where the user was. The
@@ -707,7 +773,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some(Act::None)
             }
             // (clicked somewhere else: the window goes, as a menu would; a pinned one stays)
-            WM_ACTIVATE if (wp & 0xffff) as u32 == WA_INACTIVE && !w.view.pinned => Some(Act::Close),
+            // (not while it is hidden for a picture opening in the overlay: see `mark_up`)
+            WM_ACTIVATE if (wp & 0xffff) as u32 == WA_INACTIVE && !w.view.pinned && !w.hidden => Some(Act::Close),
             // (the search field shows whether the window has the keyboard; Windows then does
             // its own part)
             WM_ACTIVATE => {
@@ -849,5 +916,37 @@ pub fn selftest(path: &str) {
             let _ = std::fs::write(f, format!("{:.2} ms per frame at scale {s}\nsearch of 1000 entries: {:.2} ms a letter on average, {:.2} ms at worst, at scale {s}", scrolled, sum / n as f64, worst));
         }
         crate::selftest_save(path, &shot.px, layer.bytes(), ww, wh);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What `mark_up` did, in order, with an overlay that opens or does not.
+    fn steps(opens: bool) -> (bool, Vec<&'static str>) {
+        let did = RefCell::new(Vec::new());
+        let img = crate::output::Image { w: 4, h: 4, px: vec![200; 4 * 4 * 4] };
+        let opened = mark_up(
+            img,
+            || did.borrow_mut().push("hide"),
+            |img| {
+                // (the picture reaches the overlay whole)
+                assert_eq!((img.w, img.h), (4, 4));
+                did.borrow_mut().push("open");
+                opens
+            },
+            || did.borrow_mut().push("close"),
+            || did.borrow_mut().push("back"),
+        );
+        (opened, did.into_inner())
+    }
+
+    #[test]
+    fn the_history_window_goes_only_once_the_overlay_opened() {
+        // (opened: hidden before the screen is taken, closed after)
+        assert_eq!(steps(true), (true, vec!["hide", "open", "close"]));
+        // (not opened: the window is never closed, and comes back for another try)
+        assert_eq!(steps(false), (false, vec!["hide", "open", "back"]));
     }
 }

@@ -127,6 +127,30 @@ impl Fit {
 /// narrow strip at the side with their numbers) then decides. The one that fits has to beat
 /// every other clearly; when none does, the answer is `Unsure`, never the shortest.
 pub fn shift_sure(prev: &[[u64; BANDS]], cur: &[[u64; BANDS]], bottom: usize) -> Moved {
+    sure(prev, cur, bottom, None)
+}
+
+/// How far the page moved on between two pictures when the automatic capture asked it to
+/// move about `near` rows: where `shift_bands` finds it near there, but only when no other
+/// distance fits as well (`shift_sure`'s look at all of them, the guess among them). On a page
+/// that repeats the guess may fit and be wrong (a few rows instead of a whole stretch, or a
+/// stretch too many): then the distance that clearly fits better is the one, and with none
+/// clearly better the answer is `Unsure`, never the guess. A page that only fits at one
+/// distance is lined up as it always was.
+pub fn shift_checked(a: &[[u64; BANDS]], b: &[[u64; BANDS]], bottom: usize, near: usize) -> Moved {
+    let Some(guess) = shift_bands(a, b, bottom, near) else { return Moved::Nowhere };
+    match sure(a, b, bottom, Some(guess)) {
+        Moved::On(d) => Moved::On(d),
+        // (nothing else to hold it against: as it always was)
+        Moved::Nowhere => Moved::On(guess),
+        // (the page cannot have gone back up; a match back there means it repeats)
+        Moved::Back(_) | Moved::Unsure => Moved::Unsure,
+    }
+}
+
+/// `shift_sure`, with `guess` (a distance on down the page) held against the others however
+/// it does in the first quick look.
+fn sure(prev: &[[u64; BANDS]], cur: &[[u64; BANDS]], bottom: usize, guess: Option<usize>) -> Moved {
     let h = prev.len().min(cur.len()).saturating_sub(bottom);
     let y0 = h / 8;
     let top = h.saturating_sub(y0 + 16);
@@ -162,15 +186,17 @@ pub fn shift_sure(prev: &[[u64; BANDS]], cur: &[[u64; BANDS]], bottom: usize) ->
             // all of it, of which half must fit, and some of those that say something, of
             // which a quarter must (on a page that is mostly empty the empty rows fit
             // anywhere).
-            let n = total.min(32);
-            let near = (0..n).filter(|i| same(y0 + i * total / n + (i * 7) % (total / n).max(1), d)).count();
-            if near * 2 < n {
-                continue;
-            }
-            let said = saying.partition_point(|y| *y < h - d);
-            let n = said.min(32);
-            if said < 6 || (0..n).filter(|i| same(saying[i * said / n], d)).count() * 4 < n {
-                continue;
+            if back || guess != Some(d) {
+                let n = total.min(32);
+                let near = (0..n).filter(|i| same(y0 + i * total / n + (i * 7) % (total / n).max(1), d)).count();
+                if near * 2 < n {
+                    continue;
+                }
+                let said = saying.partition_point(|y| *y < h - d);
+                let n = said.min(32);
+                if said < 6 || (0..n).filter(|i| same(saying[i * said / n], d)).count() * 4 < n {
+                    continue;
+                }
             }
             let (mut ok, mut evidence, mut full, mut miss) = (0usize, 0usize, 0usize, 0usize);
             for y in y0..h - d {

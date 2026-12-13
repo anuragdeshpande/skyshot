@@ -424,6 +424,15 @@ pub struct Ring {
     pub look: Look,
     /// The most used command, lit when the ring opens ("Favourite under pointer").
     pub fav: Option<Slot>,
+    /// How thick, at the least, a band of choices is (units; 0: as drawn): on a small menu the
+    /// words of the choices keep a least size of their own (`CHIP_LEAST`), and the band is
+    /// made as thick as they and their icons need (`Overlay::chip_least`). A tool's options,
+    /// which have no words, keep their own band.
+    least: f32,
+    /// How thick the band that opens inside the commands is (ring with tools, units): a tool's
+    /// options' own, or the choices' (`least`) while they are open, gliding between the two
+    /// as the commands step out further or back.
+    band: Glide,
     /// The light on the outer edge that follows the pointer: its angle and how much it shows.
     rim: Glide,
     rim_on: Glide,
@@ -431,20 +440,25 @@ pub struct Ring {
     push: Glide,
     /// What the middle says, and since when (a new word slides in).
     said: std::cell::RefCell<(String, Option<Instant>)>,
-    /// The names on the ring, drawn once (by word and size).
-    words: std::cell::RefCell<Vec<(String, u32, tiny_skia::Pixmap)>>,
+    /// The names on the ring, drawn once (by word, size and colour) and lent out, not copied.
+    words: std::cell::RefCell<Vec<(String, u32, u32, std::rc::Rc<tiny_skia::Pixmap>)>>,
+    /// The hub's glass as last drawn: a key of all it is drawn from, what lay under it, and
+    /// the picture of it (`draw_ring`). Over the same, it is put back instead of drawn again.
+    hub_kept: std::cell::RefCell<Option<(u64, R, Vec<u8>, Vec<u8>)>>,
     /// The blurred picture under the ring, worked out once while what is under it stays as it
     /// is (by a key of the box, the marks, the selection, the theme and the scaling).
-    under: std::cell::RefCell<Option<(u64, Option<std::rc::Rc<tiny_skia::Pixmap>>)>>,
+    /// (with what the glass takes from it, `glass::stats`, worked out once with it)
+    under: std::cell::RefCell<Option<(u64, Option<std::rc::Rc<(tiny_skia::Pixmap, glass::Stats)>>)>>,
     /// The ring's glass and its shadow as last drawn, each with a key of all it was drawn from
     /// (`draw_ring`), and what lay under them then (`was`): while neither changes, as when the
     /// pointer only moves over the ring, they are put back as they were instead of drawn again.
     /// Three pictures, each with the one before under it: the shadow and the bands, the arc of
     /// tools on them, the options on those; so that while the options open or fold away the
     /// bands and the arc under them are not drawn again either. And the keys of the frame
-    /// before, so that only what stays for two frames is kept.
+    /// before, so that only what stays for two frames is kept. Each picture comes with the
+    /// part of the box where it differs from what lay under it: only that is put back.
     was: std::cell::RefCell<std::rc::Rc<Vec<u8>>>,
-    kept: [std::cell::RefCell<Option<(u64, Vec<u8>)>>; 3],
+    kept: [std::cell::RefCell<Option<(u64, Vec<u8>, R)>>; 3],
     kept_last: [std::cell::Cell<u64>; 3],
 }
 
@@ -580,7 +594,7 @@ impl Ring {
     /// stands further out and the options lie between it and the tools.
     fn g(&self) -> Geo {
         let grad = self.look.grad;
-        let mut g = geo(self.kind, grad);
+        let mut g = self.base();
         if self.kind == Kind::One {
             let p = self.push.val();
             let k = p * Self::step(&g, grad);
@@ -591,6 +605,16 @@ impl Ring {
                 g.a1 += 4.0 * p;
                 g.sa += 0.12 * p;
             }
+        }
+        g
+    }
+
+    /// The radii as they rest, with the bands of options and of choices as thick as their
+    /// words need (`least`).
+    fn base(&self) -> Geo {
+        let mut g = geo(self.kind, self.look.grad);
+        if self.kind == Kind::One {
+            g.ow = self.band.val();
         }
         g
     }
@@ -622,6 +646,7 @@ impl Ring {
         self.pressed = false;
         self.sliding = false;
         self.push = Glide::at(0.0);
+        self.band = Glide::at(geo(self.kind, self.look.grad).ow);
         self.sub = Glide::at(0.0);
         for g in [&mut self.wedge_on, &mut self.twedge_on, &mut self.focus, &mut self.rim_on] {
             *g = Glide::at(0.0);
@@ -635,6 +660,7 @@ impl Ring {
     /// kept for its glass, and the glass kept as drawn, are of the old one.
     pub(super) fn forget_glass(&self) {
         *self.under.borrow_mut() = None;
+        *self.hub_kept.borrow_mut() = None;
         self.kept.iter().for_each(|k| *k.borrow_mut() = None);
         self.kept_last.iter().for_each(|k| k.set(0));
     }
@@ -747,9 +773,9 @@ impl Ring {
         // (two rings: outside the arc of tools; one ring: right outside the band of tools, where
         // the commands have made room. The seconds lie the same way on the ring with tools; on
         // the compact ring they lie where its arc of tools opens, right outside the commands)
-        let g = geo(self.kind, self.look.grad);
+        let g = self.base();
         if secs && self.kind == Kind::Two {
-            return (g.b0, g.b1);
+            return (g.b0, g.b1.max(g.b0 + self.least));
         }
         let c0 = g.b1 + OPT_GAP;
         (c0, c0 + g.ow)
@@ -797,6 +823,15 @@ impl Ring {
         } else {
             l
         }
+    }
+
+    /// For the tests: the middle of the band the open choices lie in (units).
+    #[cfg(test)]
+    pub fn opts_mid(&self) -> Option<f32> {
+        self.opts.as_ref().map(|_| {
+            let (c0, c1) = self.opt_radii();
+            (c0 + c1) / 2.0
+        })
     }
 
     /// For the tests: the inner edge of the commands, the outer edge of the open options and
@@ -860,7 +895,7 @@ impl Ring {
             || self.opts.as_ref().and_then(|o| o.since).map(|s| crate::ui::anim::since(s).as_secs_f32() < SUB + 0.05).unwrap_or(false)
             || self.dwell.is_some()
             || self.gone.is_some()
-            || [&self.rim, &self.rim_on, &self.push].iter().any(|g| g.busy())
+            || [&self.rim, &self.rim_on, &self.push, &self.band].iter().any(|g| g.busy())
             || self.said.borrow().1.map(|s| crate::ui::anim::since(s).as_secs_f32() < 0.2).unwrap_or(false)
     }
 
@@ -1061,6 +1096,16 @@ impl Ring {
             self.gone = None;
         }
         let out = self.kind == Kind::One && self.opts.is_some();
+        // (the band as thick as what is open in it, or folding away in it, needs)
+        if self.kind == Kind::One {
+            let chips = match (&self.opts, &self.gone) {
+                (Some(o), _) => o.cmd.is_some(),
+                (None, Some((o, _, _))) => o.cmd.is_some(),
+                _ => false,
+            };
+            let ow = geo(self.kind, self.look.grad).ow;
+            self.band.go(if chips { ow.max(self.least) } else { ow }, PUSH, anim);
+        }
         // (stepping back waits a moment for the options to fold out of the way; `ring_tick`
         // asks again every frame)
         if !out && self.gone.as_ref().map(|(_, at, _)| crate::ui::anim::since(at).as_secs_f32() < BACK_WAIT).unwrap_or(false) {
@@ -1090,20 +1135,121 @@ impl Ring {
         }
     }
 
-    /// A name on the ring as a picture, made once and kept.
-    fn word(&self, s: &str, px: f32) -> Option<tiny_skia::Pixmap> {
-        let key = (px * 10.0) as u32;
+    /// A name on the ring as a picture, made once and kept (by its size and colour: the
+    /// theme can change while the ring is open). What is kept is lent out, not copied: a
+    /// copy of it for every name of every frame was a cost of its own.
+    fn word(&self, s: &str, px: f32) -> Option<std::rc::Rc<tiny_skia::Pixmap>> {
+        let (key, rgb) = ((px * 10.0) as u32, muted());
         let mut words = self.words.borrow_mut();
-        if let Some((_, _, p)) = words.iter().find(|(w, k, _)| w == s && *k == key) {
+        if let Some((_, _, _, p)) = words.iter().find(|(w, k, c, _)| w == s && *k == key && *c == rgb) {
             return Some(p.clone());
         }
-        let p = word_pixmap(s, px, muted())?;
-        words.push((s.to_string(), key, p.clone()));
+        let p = std::rc::Rc::new(word_pixmap(s, px, rgb)?);
+        words.push((s.to_string(), key, rgb, p.clone()));
         Some(p)
     }
 }
 
 impl Overlay {
+    /// The choices with a word, each with the corners of its icon over its word (each of its
+    /// words: the margin has three) as `draw_ring` lays them upright wherever round the ring
+    /// they are, in units from the choice's middle; and the margin to keep round them (units).
+    /// None where the words are drawn at the menu's own size: there the choices' tiles are as
+    /// they always were. Their words and icons are never drawn smaller than `CHIP_LEAST` of
+    /// their own size at the screen's scaling; on a small menu that is larger than the menu
+    /// itself, and "By hand", "Medium" and "10 s" ran over the edges of their tiles at 50 %.
+    #[allow(clippy::type_complexity)]
+    fn chip_shapes(&self, kind: Kind, grad: bool) -> Option<(Vec<(Btn, Vec<[(f32, f32); 8]>)>, f32, f32)> {
+        let sc = self.ui();
+        let os = geo(kind, grad).sd;
+        let ts = (sc * os).max(CHIP_LEAST * self.scale);
+        if ts <= sc * os * 1.001 {
+            return None;
+        }
+        let words: Vec<(Btn, Vec<String>)> = [Btn::ByHand]
+            .into_iter()
+            .chain(count::SECS.iter().map(|s| Btn::Secs(*s)))
+            .map(|b| (b, vec![chip_face(b, None).1]))
+            .chain([(Btn::BackPad, backdrop::PADS.iter().map(|p| p.to_string()).collect())])
+            .collect();
+        let shapes = words
+            .into_iter()
+            .map(|(b, all)| {
+                let size = chip_face(b, None).2 * ts;
+                let stacks = all
+                    .iter()
+                    .map(|word| {
+                        let (tw, th) = text::measure(word, Font::Small, ts);
+                        let (tw, th) = (tw as f32, th as f32);
+                        let top = -(size + sc + th) / 2.0;
+                        let wt = top + size + sc;
+                        [(-size / 2.0, top), (size / 2.0, top), (-size / 2.0, top + size), (size / 2.0, top + size), (-tw / 2.0, wt), (tw / 2.0, wt), (-tw / 2.0, wt + th), (tw / 2.0, wt + th)].map(|(x, y)| (x / sc, y / sc))
+                    })
+                    .collect();
+                (b, stacks)
+            })
+            .collect();
+        // (4 of the words' units clear of the band's inner and outer edge; 3.5 clear of each
+        // side of the tile, as "By hand" has at 100 %)
+        Some((shapes, 4.0 * ts / sc, 3.5 * ts / sc))
+    }
+
+    /// How thick a band of choices is at the least on a ring of `kind` (units; 0: as drawn):
+    /// every choice's icon and word inside it, 4 of the words' units clear of its edges,
+    /// wherever round the ring it lies (`chip_shapes`).
+    pub(super) fn chip_least(&self, kind: Kind, grad: bool) -> f32 {
+        let Some((shapes, edge, _)) = self.chip_shapes(kind, grad) else { return 0.0 };
+        let g = geo(kind, grad);
+        // (the inner edge of the band the choices lie in: `Ring::radii_of`)
+        let c0 = if kind == Kind::Two { g.b0 } else { g.b1 + OPT_GAP };
+        let mut thick = 0.0f32;
+        // (its middle moves out as it thickens: three rounds settle it)
+        for _ in 0..3 {
+            let rm = c0 + thick / 2.0;
+            let mut half = 0.0f32;
+            for (_, stacks) in &shapes {
+                for pts in stacks {
+                    for k in 0..120 {
+                        half = half.max(chip_reach(pts, k as f32 * 3.0, rm).0);
+                    }
+                }
+            }
+            thick = 2.0 * (half + edge);
+        }
+        thick
+    }
+
+    /// For the tests: the open choices that have a word, each with its tile (from and to, in
+    /// degrees; inner and outer radius, in units) and the corners of its icon and its word as
+    /// `draw_ring` lays them all the way open, in units from the ring's middle.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub fn chip_layout(&self) -> Vec<(Btn, (f32, f32, f32, f32), Vec<(f32, f32)>)> {
+        let Some(r) = self.ring.as_ref() else { return Vec::new() };
+        let Some(o) = r.opts.as_ref().filter(|o| o.cmd.is_some()) else { return Vec::new() };
+        let sc = self.ui();
+        let os = r.g().sd;
+        let (c0, c1) = r.radii_of(true);
+        let rm = (c0 + c1) / 2.0;
+        let mut v = Vec::new();
+        for (b, a0, a1) in &o.segs {
+            let (_, word, size) = chip_face(*b, o.cmd);
+            let word = if *b == Btn::BackPad { self.back_pad_word().to_string() } else { word };
+            if word.is_empty() {
+                continue;
+            }
+            let ts = (sc * os).max(CHIP_LEAST * self.scale);
+            let (tw, th) = text::measure(&word, Font::Small, ts);
+            let am = ((a0 + a1) / 2.0).to_radians();
+            let (x, y) = (am.cos() * rm * sc, am.sin() * rm * sc);
+            let top = y - (size * ts + sc + th as f32) / 2.0;
+            let (ih, wt) = (size * ts / 2.0, top + size * ts + sc);
+            let pts = [(x - ih, top), (x + ih, top), (x - ih, top + 2.0 * ih), (x + ih, top + 2.0 * ih), (x - tw as f32 / 2.0, wt), (x + tw as f32 / 2.0, wt), (x - tw as f32 / 2.0, wt + th as f32), (x + tw as f32 / 2.0, wt + th as f32)];
+            v.push((*b, (*a0, *a1, c0, c1), pts.iter().map(|(px, py)| (px / sc, py / sc)).collect()));
+        }
+        v
+    }
+
     /// One more use of `b`, counted when the capture closes ("Most used").
     pub fn count_use(&mut self, b: Btn) {
         if use_name(b).is_some() {
@@ -1160,9 +1306,15 @@ impl Overlay {
             Some(rank) => by_rank(self.ring_acts(kind), rank),
             None => by_use(self.ring_acts(kind), look.order),
         };
-        let g = geo(kind, look.grad);
+        // (its screen first: the one it opens on, which its size is fitted to)
+        self.ring_at = Some((x, y));
         let sc = self.ui();
-        let m = self.monitor_of(R { l: x, t: y, r: x + 1, b: y + 1 });
+        let m = self.ring_monitor();
+        // (the bands of choices as thick as their words need, which on a small menu are larger
+        // than the menu: `chip_least`)
+        let least = self.chip_least(kind, look.grad);
+        let mut g = geo(kind, look.grad);
+        g.ow = g.ow.max(least);
         // How far it reaches each way: the band of commands, and with two rings the arc of tools
         // beside "Mark up" too.
         let mut ring = Ring {
@@ -1194,12 +1346,15 @@ impl Overlay {
             look,
             fav: None,
             rim: Glide::at(-90.0),
+            least,
+            band: Glide::at(geo(kind, look.grad).ow),
             push: Glide::at(0.0),
             gone: None,
             rested: None,
             rim_on: Glide::at(0.0),
             said: std::cell::RefCell::new((String::new(), None)),
             words: std::cell::RefCell::new(Vec::new()),
+            hub_kept: std::cell::RefCell::new(None),
             under: std::cell::RefCell::new(None),
             was: std::cell::RefCell::new(std::rc::Rc::new(Vec::new())),
             kept: Default::default(),
@@ -1229,9 +1384,10 @@ impl Overlay {
             if let Some(first) = ring.acts.iter().position(|b| trio(*b)).filter(|_| DELAYS) {
                 let (from, st) = (ring.act_angle(first), (36.0f32 / ((g.b0 + g.b1) / 2.0)).to_degrees());
                 let to = from + 2.0 * 360.0 / ring.acts.len().max(1) as f32 + 3.5 * st;
+                let out = g.b1.max(g.b0 + least) + 10.0;
                 for i in 0..=12 {
                     let a = (from - st + (to - from + 2.0 * st) * i as f32 / 12.0).to_radians();
-                    let (ex, ey) = (a.cos() * (g.b1 + 10.0) * sc, a.sin() * (g.b1 + 10.0) * sc);
+                    let (ex, ey) = (a.cos() * out * sc, a.sin() * out * sc);
                     (er, el, eb, et) = (er.max(ex), el.max(-ex), eb.max(ey), et.max(-ey));
                 }
             }
@@ -1370,7 +1526,7 @@ impl Overlay {
         let span = parts.iter().map(|p| p.1).sum::<f32>() + deg(12.0);
         let from = parent.map(|k| r.tool_angle(k)).unwrap_or(-90.0);
         // Kept on the screen: turned round the ring as little as it takes.
-        let m = self.monitor_of(R { l: r.cx, t: r.cy, r: r.cx + 1, b: r.cy + 1 });
+        let m = self.ring_monitor();
         let (cx, cy) = (r.cx as f32, r.cy as f32);
         let fits = |mid: f32| {
             (0..=8).all(|k| {
@@ -1419,15 +1575,17 @@ impl Overlay {
         }
         let anim = self.animate && !crate::ui::anim::reduced();
         let mouse = self.mouse;
+        let shapes = self.ring_kind.and_then(|k| self.chip_shapes(k, self.look.grad));
         let Some(r) = self.ring.as_mut().filter(|r| r.closing.is_none()) else { return };
         let Some(i) = r.acts.iter().position(|b| *b == cmd) else { return };
         if let Some(o) = r.opts.as_mut().filter(|o| o.cmd == Some(cmd)) {
             o.sticky |= sticky;
         } else {
             let (c0, c1) = r.radii_of(true);
+            let rm = (c0 + c1) / 2.0;
             // (the two ways to scroll a whole page are words, not numbers: wider chips; a
             // backdrop's grounds are small samples, its margin a word)
-            let deg = |b: Btn| (chip_units(b) / ((c0 + c1) / 2.0)).to_degrees();
+            let units = |b: Btn| (chip_units(b) / rm).to_degrees();
             let (own, sec) = (r.act_angle(i), 360.0 / r.acts.len().max(1) as f32);
             let mut base = own;
             if r.kind == Kind::One && r.armed && !r.kb && r.dist > DEAD_OUT {
@@ -1437,17 +1595,36 @@ impl Overlay {
                 }
             }
             let chips = chips(cmd);
-            // (the first choice's middle at `base`, the others after it, each as wide as it is)
-            let start = base - chips.first().map(|b| deg(*b)).unwrap_or(0.0) / 2.0;
-            let mut at = start;
-            let segs: Vec<(Btn, f32, f32)> = chips
-                .iter()
-                .map(|b| {
-                    let a0 = at;
-                    at += deg(*b);
-                    (*b, a0, at)
-                })
-                .collect();
+            // (the first choice's middle at `base`, the others after it, each as wide as it is;
+            // on a small menu, as wide as its word and icon need where it lies, `chip_shapes`:
+            // laid out three times, each choice's need looked at where the last left it)
+            let mut deg: Vec<f32> = chips.iter().map(|b| units(*b)).collect();
+            let lay = |deg: &[f32]| {
+                let start = base - deg.first().copied().unwrap_or(0.0) / 2.0;
+                let mut at = start;
+                let segs: Vec<(Btn, f32, f32)> = chips
+                    .iter()
+                    .zip(deg)
+                    .map(|(b, d)| {
+                        let a0 = at;
+                        at += d;
+                        (*b, a0, at)
+                    })
+                    .collect();
+                (start, at, segs)
+            };
+            if let Some((shapes, _, side)) = &shapes {
+                for _ in 0..3 {
+                    let (_, _, segs) = lay(&deg);
+                    for (k, (b, a0, a1)) in segs.iter().enumerate() {
+                        if let Some((_, stacks)) = shapes.iter().find(|(x, _)| x == b) {
+                            let half = stacks.iter().map(|pts| chip_reach(pts, (a0 + a1) / 2.0, rm).1).fold(0.0f32, f32::max);
+                            deg[k] = deg[k].max(2.0 * half + 2.0 * (side / rm).to_degrees());
+                        }
+                    }
+                }
+            }
+            let (start, at, segs) = lay(&deg);
             let wait = if r.kind == Kind::One { OPT_WAIT * (1.0 - r.push.val()).clamp(0.0, 1.0) } else { 0.0 };
             let all = at - start;
             let opts = Opts { tool: Tool::None, style: 0, parent: None, cmd: Some(cmd), owner: i, sticky, segs, mid: start + all / 2.0, from: base, span: all + 1.0, since: anim.then(|| crate::ui::anim::now() + std::time::Duration::from_secs_f32(wait)) };
@@ -2139,7 +2316,7 @@ impl Overlay {
         let (c0, c1) = r.opt_radii();
         let a = ((a0 + a1) / 2.0).to_radians();
         {
-            let m = self.monitor_of(R { l: r.cx, t: r.cy, r: r.cx + 1, b: r.cy + 1 });
+            let m = self.ring_monitor();
             let rm = (c0 + c1) / 2.0 * self.ui();
             let from = (r.cx as f32 + a.cos() * rm, r.cy as f32 + a.sin() * rm);
             if let Some((x, y)) = panel_spot(w, h, from, (a.cos(), a.sin()), &self.ring_keep(), 12.0 * self.ui(), m, self.ux(8.0), self.ui() * 2.0) {
@@ -2151,7 +2328,7 @@ impl Overlay {
         // that opened it, the tool's options (what is being chosen from) as little as can be,
         // the commands next. (It used to go out from the dot, kept on the screen, over whatever
         // lay there, the options too.)
-        let m = self.monitor_of(R { l: r.cx, t: r.cy, r: r.cx + 1, b: r.cy + 1 });
+        let m = self.ring_monitor();
         let e = self.ux(8.0);
         let rm = (c0 + c1) / 2.0 * self.ui();
         let dot = (r.cx as f32 + a.cos() * rm, r.cy as f32 + a.sin() * rm);
@@ -2310,13 +2487,17 @@ impl Overlay {
             match under.as_ref() {
                 Some((k, bd)) if *k == key => bd.clone(),
                 _ => {
-                    let bd = glass::backdrop(pm.as_ref().data(), w as usize, h as usize, box_.l, box_.t, box_.w(), box_.h()).map(std::rc::Rc::new);
+                    let bd = glass::backdrop(pm.as_ref().data(), w as usize, h as usize, box_.l, box_.t, box_.w(), box_.h()).map(|b| {
+                        let st = glass::stats(&b);
+                        std::rc::Rc::new((b, st))
+                    });
                     *under = Some((key, bd.clone()));
                     bd
                 }
             }
         };
         let (bx, by) = (box_.l as f32, box_.t as f32);
+        let bdl = bd.as_deref().map(|(b, st)| (b, *st));
         // (the ring's glass is thin bands and arcs: as a small panel, it keeps what is behind it
         // and needs no calming of a large surface)
         let thin = 60.0 * sc;
@@ -2335,7 +2516,7 @@ impl Overlay {
         let sheen_a: u8 = if theme() == 1 { 70 } else { 12 };
         let glass_band = |pm: &mut PixmapMut, r0: f32, r1: f32, a0: f32, a1: f32| {
             if let Some(path) = band_path(cx, cy, r0 * sc, r1 * sc, a0, a1) {
-                glass::fill_lit(pm, bd.as_deref(), &path, bx, by, thin, thin, sc, 168, Some((cy - r1 * sc, 2.0 * r1 * sc, sheen_a)));
+                glass::fill_lit_with(pm, bdl, &path, bx, by, thin, thin, sc, 168, Some((cy - r1 * sc, 2.0 * r1 * sc, sheen_a)));
             }
         };
         let arc_line = |pm: &mut PixmapMut, rad: f32, a0: f32, a1: f32, rgb: u32, alpha: u8, wd: f32| {
@@ -2380,8 +2561,9 @@ impl Overlay {
         };
         let glint = r.closing.is_none() && p < SWEEP + 0.06 && !look.halo;
         // (kept with what lies under the ring now: anything kept over another picture goes.
-        // At most two are held at a time: with the arc of tools and the options both kept, the
-        // bands alone are not needed until the arc moves again.)
+        // All three are held: the bands stay kept while the arc of tools and the options are,
+        // so that when those fold away the bands are put back, not drawn again: that first
+        // frame of a fold was the slowest of all.)
         let keep = |pm: &mut PixmapMut, same: &mut bool, level: usize| {
             if r.kept_last[level].replace(sigs[level]) != sigs[level] {
                 return;
@@ -2391,19 +2573,22 @@ impl Overlay {
                 r.kept.iter().for_each(|k| *k.borrow_mut() = None);
                 *same = true;
             }
-            *r.kept[level].borrow_mut() = Some((sigs[level], snapshot(pm, box_)));
-            if level == 2 && r.kept[1].borrow().is_some() {
-                *r.kept[0].borrow_mut() = None;
-            }
+            let mut pic = snapshot(pm, box_);
+            let part = changed_part(&mut pic, old, box_);
+            *r.kept[level].borrow_mut() = Some((sigs[level], pic, part));
         };
         // How much of it is there already: the deepest picture kept that still holds.
-        let have = if glint || !same { 0 } else { (0..3).rev().find(|l| matches!(r.kept[*l].borrow().as_ref(), Some((s, _)) if *s == sigs[*l])).map(|l| l + 1).unwrap_or(0) };
+        let have = if glint || !same { 0 } else { (0..3).rev().find(|l| matches!(r.kept[*l].borrow().as_ref(), Some((s, _, _)) if *s == sigs[*l])).map(|l| l + 1).unwrap_or(0) };
         if have > 0 {
-            if let Some((_, kept)) = r.kept[have - 1].borrow().as_ref() {
-                let data = pm.data_mut();
-                for (i, y) in (box_.t..box_.b).enumerate() {
-                    let a = ((y * w + box_.l) * 4) as usize;
-                    data[a..a + row].copy_from_slice(&kept[i * row..(i + 1) * row]);
+            if let Some((_, kept, part)) = r.kept[have - 1].borrow().as_ref() {
+                // (only where it differs from what lies under it: elsewhere the box holds that
+                // already, `same` says so)
+                let (c0, c1) = (((part.l - box_.l) * 4) as usize, ((part.r - box_.l) * 4) as usize);
+                if c1 > c0 {
+                    glass::rows_par(pm.data_mut(), w, [part.l, part.t, part.r, part.b], |i, line| {
+                        let k = (part.t - box_.t) as usize + i;
+                        line.copy_from_slice(&kept[k * row + c0..k * row + c1]);
+                    });
                 }
             }
         }
@@ -2538,7 +2723,7 @@ impl Overlay {
                 .collect();
             glass::shade(pm, &layers, (6.0 * o) as u8);
             if let Some(path) = tile_path(cx, cy, r0 * sc, r1 * sc, a0, a1, 0.0, 12.0 * sc) {
-                glass::fill_lit(pm, bd.as_deref(), &path, bx, by, thin, thin, sc, 168, Some((cy - r1 * sc, 2.0 * r1 * sc, sheen_a)));
+                glass::fill_lit_with(pm, bdl, &path, bx, by, thin, thin, sc, 168, Some((cy - r1 * sc, 2.0 * r1 * sc, sheen_a)));
                 stroke(pm, &path, layer(), hair, 1.0);
             }
         };
@@ -2620,7 +2805,7 @@ impl Overlay {
                     let span = g.tstep * if r.kind == Kind::Two { pop(sub).min(1.0) } else { 1.0 };
                     if let Some(path) = tile_path(cx, cy, (g.b0 + 3.0) * sc, (g.b1 - 3.0) * sc, a - span / 2.0, a + span / 2.0, 3.0 * sc, 7.0 * sc) {
                         if r.kind == Kind::Two {
-                            glass::fill(pm, bd.as_deref(), &path, bx, by, thin, thin, sc, 168);
+                            glass::fill_lit_with(pm, bdl, &path, bx, by, thin, thin, sc, 168, None);
                         }
                         stroke(pm, &path, layer(), (la(46) as f32 * tk) as u8, 1.0);
                     }
@@ -2907,19 +3092,36 @@ impl Overlay {
             }
             let g256 = 256u32;
             let _ = row;
+            // (nothing is drawn further out than `ink`: the pixels beyond it are as they were,
+            // and are not looked at)
+            let ink = (r.reach() + 24.0).max(g.a1 + 46.0) * sc + 3.0;
             rows_par(pm.data_mut(), w, box_, old, |y, line, was| {
                 let fy = y as f32 + 0.5 - cy;
-                for (x, (d, s)) in line.chunks_exact_mut(4).zip(was.chunks_exact(4)).enumerate() {
-                    if *d == *s {
+                if fy.abs() > ink {
+                    return;
+                }
+                let half = (ink * ink - fy * fy).max(0.0).sqrt();
+                let x0 = ((cx - half).floor() as i32 - box_.l).clamp(0, box_.w()) as usize;
+                let x1 = ((cx + half).ceil() as i32 + 1 - box_.l).clamp(0, box_.w()) as usize;
+                // (eight pixels at a time are passed over where they are as they were: most of
+                // them are, and one comparison of the eight is quicker than eight)
+                for (bk, (dd, ss)) in line[x0 * 4..x1 * 4].chunks_mut(32).zip(was[x0 * 4..x1 * 4].chunks(32)).enumerate() {
+                    if dd == ss {
                         continue;
                     }
-                    let fx = (box_.l + x as i32) as f32 + 0.5 - cx;
-                    let k = if fx * fx + fy * fy <= hub_r * hub_r { g256 } else { lut[((fast_angle(fy, fx) + 180.0) as usize).min(359)] as u32 };
-                    if k >= 256 {
-                        continue;
-                    }
-                    for c in 0..4 {
-                        d[c] = ((d[c] as u32 * k + s[c] as u32 * (256 - k)) >> 8) as u8;
+                    for (x, (d, s)) in dd.chunks_exact_mut(4).zip(ss.chunks_exact(4)).enumerate() {
+                        let x = x + x0 + bk * 8;
+                        if *d == *s {
+                            continue;
+                        }
+                        let fx = (box_.l + x as i32) as f32 + 0.5 - cx;
+                        let k = if fx * fx + fy * fy <= hub_r * hub_r { g256 } else { lut[((fast_angle(fy, fx) + 180.0) as usize).min(359)] as u32 };
+                        if k >= 256 {
+                            continue;
+                        }
+                        for c in 0..4 {
+                            d[c] = ((d[c] as u32 * k + s[c] as u32 * (256 - k)) >> 8) as u8;
+                        }
                     }
                 }
             });
@@ -2931,12 +3133,42 @@ impl Overlay {
         // slides up into place).
         let k = 0.55 + 0.45 * pop(p / 0.24);
         let hr = hub_r * k;
-        let mut pb = tiny_skia::PathBuilder::new();
-        pb.push_circle(cx, cy, hr);
-        if let Some(path) = pb.finish() {
-            glass::fill_lit(pm, bd.as_deref(), &path, bx, by, thin, thin, sc, 175, Some((cy - hr, 2.0 * hr, sheen_a)));
+        // (the same glass over the same pixels is put back as it was drawn: the hub is a disc
+        // of glass the size of a toolbar's panel, and was drawn anew for every frame)
+        let hub_box = {
+            let e = (hr + 3.0).ceil() as i32;
+            R { l: (cx as i32 - e).clamp(0, w), t: (cy as i32 - e).clamp(0, h), r: (cx as i32 + e + 1).clamp(0, w), b: (cy as i32 + e + 1).clamp(0, h) }
+        };
+        let hub_key = {
+            use std::hash::{Hash, Hasher};
+            let mut hs = std::collections::hash_map::DefaultHasher::new();
+            (key, bd.as_ref().map(|b| std::rc::Rc::as_ptr(b) as usize), cx.to_bits(), cy.to_bits(), hr.to_bits(), sc.to_bits(), bx.to_bits(), by.to_bits(), theme(), glass_rgb(), layer(), hair).hash(&mut hs);
+            hs.finish()
+        };
+        let under_hub = snapshot(pm, hub_box);
+        let hub_back = match r.hub_kept.borrow().as_ref() {
+            Some((k, b, under, pic)) if *k == hub_key && *b == hub_box && *under == under_hub => Some(pic.clone()),
+            _ => None,
+        };
+        match hub_back {
+            Some(pic) => {
+                let hrow = (hub_box.w() * 4) as usize;
+                let data = pm.data_mut();
+                for (i, y) in (hub_box.t..hub_box.b).enumerate() {
+                    let a = ((y * w + hub_box.l) * 4) as usize;
+                    data[a..a + hrow].copy_from_slice(&pic[i * hrow..(i + 1) * hrow]);
+                }
+            }
+            None => {
+                let mut pb = tiny_skia::PathBuilder::new();
+                pb.push_circle(cx, cy, hr);
+                if let Some(path) = pb.finish() {
+                    glass::fill_lit_with(pm, bdl, &path, bx, by, thin, thin, sc, 175, Some((cy - hr, 2.0 * hr, sheen_a)));
+                }
+                stroke_circle(pm, cx, cy, hr, 1.0, layer(), hair);
+                *r.hub_kept.borrow_mut() = Some((hub_key, hub_box, under_hub, snapshot(pm, hub_box)));
+            }
         }
-        stroke_circle(pm, cx, cy, hr, 1.0, layer(), hair);
         // (the words show once it has opened a little, and fade with it as it closes)
         let words_a = (((p - 0.11) / 0.1).clamp(0.0, 1.0) * if r.closing.is_some() && !reduced { (p / OPEN).clamp(0.0, 1.0) } else { 1.0 }).clamp(0.0, 1.0);
         if words_a >= 0.02 {
@@ -3062,11 +3294,67 @@ pub fn shortcut(b: Btn) -> Option<&'static str> {
     })
 }
 
+/// How far a choice's icon and word (`pts`, its corners in units from its middle, laid
+/// upright) reach when its middle lies `rm` units out at `ang` degrees round the ring: in or
+/// out from that radius, and to either side of that angle (degrees).
+fn chip_reach(pts: &[(f32, f32)], ang: f32, rm: f32) -> (f32, f32) {
+    let a = ang.to_radians();
+    let (cx, cy) = (a.cos() * rm, a.sin() * rm);
+    let (mut across, mut along) = (0.0f32, 0.0f32);
+    for (x, y) in pts {
+        let (px, py) = (cx + x, cy + y);
+        across = across.max((px.hypot(py) - rm).abs());
+        along = along.max(turn(ang, py.atan2(px).to_degrees()).abs());
+    }
+    (across, along)
+}
+
+/// The part of the box `r` where `pic` and `old` (two pictures of it, row after row) differ:
+/// the rows and the columns of the first and the last pixel that do. Empty where none does.
+fn changed_part(pic: &mut [u8], old: &[u8], r: R) -> R {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let (w, h) = (r.w().max(0) as usize, r.h().max(0) as usize);
+    let row = w * 4;
+    if pic.len() != row * h || old.len() != row * h || row == 0 {
+        return R { l: r.l, t: r.t, r: r.l, b: r.t };
+    }
+    // (row by row on all cores; `pic` is only read)
+    let (l, t, rr, b) = (AtomicUsize::new(w), AtomicUsize::new(h), AtomicUsize::new(0), AtomicUsize::new(0));
+    glass::rows_par(pic, w as i32, [0, 0, w as i32, h as i32], |y, p| {
+        let o = &old[y * row..(y + 1) * row];
+        if p == o {
+            return;
+        }
+        let first = p.chunks_exact(4).zip(o.chunks_exact(4)).position(|(a, b)| a != b).unwrap_or(0);
+        let last = w - 1 - p.chunks_exact(4).rev().zip(o.chunks_exact(4).rev()).position(|(a, b)| a != b).unwrap_or(0);
+        l.fetch_min(first, Relaxed);
+        rr.fetch_max(last + 1, Relaxed);
+        t.fetch_min(y, Relaxed);
+        b.fetch_max(y + 1, Relaxed);
+    });
+    let (l, t, rr, b) = (l.into_inner(), t.into_inner(), rr.into_inner(), b.into_inner());
+    if rr <= l {
+        return R { l: r.l, t: r.t, r: r.l, b: r.t };
+    }
+    R { l: r.l + l as i32, t: r.t + t as i32, r: r.l + rr as i32, b: r.t + b as i32 }
+}
+
 /// A copy of the pixels in `r` (kept on the picture), to mix back towards later.
 pub fn snapshot(pm: &mut PixmapMut, r: R) -> Vec<u8> {
     let w = pm.width() as i32;
     let row = (r.w().max(0) * 4) as usize;
-    let mut old = Vec::with_capacity(row * r.h().max(0) as usize);
+    let n = row * r.h().max(0) as usize;
+    // (a large one row by row on all cores: the ring's box at 200 % is millions of pixels)
+    if n >= 600_000 {
+        let mut old = vec![0u8; n];
+        let data = pm.data_mut();
+        glass::rows_par(&mut old, r.w(), [0, 0, r.w(), r.h()], |i, line| {
+            let a = (((r.t + i as i32) * w + r.l) * 4) as usize;
+            line.copy_from_slice(&data[a..a + row]);
+        });
+        return old;
+    }
+    let mut old = Vec::with_capacity(n);
     for y in r.t..r.b {
         let a = ((y * w + r.l) * 4) as usize;
         old.extend_from_slice(&pm.data_mut()[a..a + row]);

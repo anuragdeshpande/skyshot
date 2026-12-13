@@ -2,7 +2,8 @@
 //! the bottom right corner of the screen the mouse is on; it fades in, stays a few seconds
 //! (for as long as the pointer is over it) and fades out. Swiped to the right with the mouse,
 //! it slides off the screen and is gone. It never takes the keyboard and is never in a
-//! screenshot or a recording.
+//! screenshot or a recording: Windows keeps it out of captures, and where Windows refuses that,
+//! it steps aside (hidden) while the screen is taken, and its picture does not fly.
 //!
 //! When the place the picture was taken from is known (`fly_from`), the card does not just
 //! fade in: the picture flies from there into its place on the card, in a window of its own
@@ -65,6 +66,11 @@ struct Thumb {
     fly: Option<Fly>,
     /// How much of the card has grown in (0 to 1; 1 once it is there).
     grown: f32,
+    /// Windows keeps it out of captures (`kept_out`); else it steps aside while the screen is
+    /// taken (`step_aside`).
+    excluded: bool,
+    /// Hidden for a moment: while the screen is taken, or while Mark up opens on its picture.
+    hidden: bool,
 }
 
 /// The picture on its way to the card: a window of its own, as large as the picture is at
@@ -338,11 +344,9 @@ fn show_of(label: &str, img: Image, kind: Kind, file: Option<std::path::PathBuf>
             return;
         }
         // The thumbnail is never in a screenshot or a recording: the next capture, taken while
-        // it still shows, is of the screen without it. (The test switch lets a screen grab
-        // see it, to check its look.)
-        if std::env::var_os("SKYSHOT_SELFTEST_TOAST").is_none() {
-            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-        }
+        // it still shows, is of the screen without it. Where Windows refuses to keep it out,
+        // it steps aside while the screen is taken (`step_aside`), and its picture does not fly.
+        let excluded = kept_out(hwnd);
         let Some(layer) = Layer::new(ww, wh) else {
             DestroyWindow(hwnd);
             return;
@@ -353,9 +357,9 @@ fn show_of(label: &str, img: Image, kind: Kind, file: Option<std::path::PathBuf>
         let (sx, sy) = thumb::slot(small.width(), small.height(), s);
         let to = [(x + sx) as f32, (y + sy) as f32, small.width() as f32, small.height() as f32];
         let path = thumb::flight(from, (img.w, img.h), to, anim::reduced() || crate::test_env("SKYSHOT_FLIGHT_REDUCED").is_some());
-        let fly = path.and_then(|path| fly_window(hinst, hwnd, path, thumb::Sprite::new(full, small.width(), clear), s));
+        let fly = path.filter(|_| excluded).and_then(|path| fly_window(hinst, hwnd, path, thumb::Sprite::new(full, small.width(), clear), s));
         let flies = fly.is_some();
-        let mut t = Thumb { hwnd, layer, bd, s, pos: (x, y), area: wa, img, clear, small, view: View { label: label.to_string(), hover: None }, start: Instant::now(), tracking: false, inside: false, kind, file, press: None, swipe: None, settle: None, shown: 0, enter: None, fly, grown: if flies { 0.0 } else { 1.0 } };
+        let mut t = Thumb { hwnd, layer, bd, s, pos: (x, y), area: wa, img, clear, small, view: View { label: label.to_string(), hover: None }, start: Instant::now(), tracking: false, inside: false, kind, file, press: None, swipe: None, settle: None, shown: 0, enter: None, fly, grown: if flies { 0.0 } else { 1.0 }, excluded, hidden: false };
         t.render();
         t.layer.present(hwnd, x, y, 0);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -389,10 +393,86 @@ unsafe fn fly_window(hinst: HINSTANCE, card: HWND, path: thumb::Flight, sprite: 
     if hwnd.is_null() {
         return None;
     }
-    if std::env::var_os("SKYSHOT_SELFTEST_TOAST").is_none() {
-        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+    // (a picture that could fly into a capture does not fly: the card fades in)
+    if !kept_out(hwnd) {
+        DestroyWindow(hwnd);
+        return None;
     }
     Some(Fly { hwnd, layer, sprite, path, m, _pacer: Pacer::start(card) })
+}
+
+/// Asks Windows to keep a window out of every capture and recording; false when it refused (as
+/// it may: an old Windows, a remote session). The test switch `SKYSHOT_SELFTEST_TOAST` lets a
+/// screen grab see it, to check its look; `SKYSHOT_SELFTEST_NO_EXCLUDE` has Windows refuse.
+unsafe fn kept_out(hwnd: HWND) -> bool {
+    if std::env::var_os("SKYSHOT_SELFTEST_TOAST").is_some() {
+        return true;
+    }
+    if crate::test_env("SKYSHOT_SELFTEST_NO_EXCLUDE").is_some() {
+        return false;
+    }
+    SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0
+}
+
+/// Before the screen is taken: a card that Windows would not keep out of captures is hidden
+/// (and its picture, should it still fly, goes). True when it was: `step_back` shows it again
+/// once the screen is taken.
+pub fn step_aside() -> bool {
+    let hid = THUMB.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return false };
+        let Some(t) = g.as_mut().filter(|t| !t.excluded && !t.hidden) else { return false };
+        t.hide();
+        true
+    });
+    if hid {
+        // (off the screen before it is taken)
+        unsafe {
+            windows_sys::Win32::Graphics::Dwm::DwmFlush();
+            windows_sys::Win32::Graphics::Dwm::DwmFlush();
+        }
+    }
+    hid
+}
+
+/// The card hidden by `step_aside` shows again, as it was.
+pub fn step_back() {
+    THUMB.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            if let Some(t) = g.as_mut() {
+                t.unhide();
+            }
+        }
+    });
+}
+
+impl Thumb {
+    /// Hidden for a moment; a picture still flying in goes, the card is all there for when it
+    /// is back.
+    fn hide(&mut self) {
+        self.fly = None;
+        if self.enter.take().is_some() {
+            self.grown = 1.0;
+            self.start = Instant::now() - std::time::Duration::from_millis(note::FADE_IN as u64);
+            self.render();
+        }
+        self.hidden = true;
+        unsafe {
+            ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+
+    /// Back after `hide`, as see-through as it is now.
+    fn unhide(&mut self) {
+        if !self.hidden {
+            return;
+        }
+        self.hidden = false;
+        if self.place() {
+            unsafe {
+                ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
 }
 
 pub fn is_open() -> bool {
@@ -424,20 +504,10 @@ fn perform(act: Act) {
     match act {
         Act::Close => close(),
         Act::MarkUp => {
-            // The card goes, and the overlay opens on the picture, as "Mark up" in the
-            // history does (history.rs).
-            let Some(mut t) = THUMB.with(|t| t.try_borrow_mut().ok().and_then(|mut g| g.take())) else { return };
-            // (a picture still flying in goes with its card)
-            t.fly = None;
-            unsafe {
-                KillTimer(t.hwnd, 1);
-                DestroyWindow(t.hwnd);
-                // (off the screen before the screen is taken)
-                windows_sys::Win32::Graphics::Dwm::DwmFlush();
-                windows_sys::Win32::Graphics::Dwm::DwmFlush();
-            }
-            if !super::overlay::open_picture(t.img) {
-                crate::notify("Skyshot", "That screenshot could not be opened. Try again.");
+            // The overlay opens on the picture, as "Mark up" in the history does (history.rs),
+            // and the card goes; or it stays, as it was, with one note why.
+            if let Err(why) = mark_up(super::overlay::can_open(), super::overlay::try_open_picture) {
+                crate::notify("Skyshot", why.words());
             }
         }
         Act::Print => {
@@ -504,6 +574,51 @@ fn perform(act: Act) {
     }
 }
 
+/// Mark up from the card: `open` opens the overlay on its picture (`overlay::try_open_picture`)
+/// while the card is hidden, out of the screen that is taken; once it is open the card goes.
+/// When it does not open (or cannot now: `can`), the card is back as it was, with its picture,
+/// for another try, and what is to be said comes back (said once, by the caller).
+fn mark_up(can: bool, open: impl FnOnce(Image) -> Result<(), (super::overlay::Refused, Image)>) -> Result<(), super::overlay::Refused> {
+    use super::overlay::Refused;
+    if !can {
+        return Err(Refused::Busy);
+    }
+    let img = THUMB.with(|c| {
+        let mut g = c.try_borrow_mut().ok()?;
+        let t = g.as_mut()?;
+        t.hide();
+        Some(std::mem::replace(&mut t.img, Image { w: 0, h: 0, px: Vec::new() }))
+    });
+    let Some(img) = img else { return Err(Refused::Empty) };
+    // (off the screen before the screen is taken)
+    unsafe {
+        windows_sys::Win32::Graphics::Dwm::DwmFlush();
+        windows_sys::Win32::Graphics::Dwm::DwmFlush();
+    }
+    let began = Instant::now();
+    match open(img) {
+        Ok(()) => {
+            close();
+            Ok(())
+        }
+        Err((why, img)) => {
+            THUMB.with(|c| {
+                if let Ok(mut g) = c.try_borrow_mut() {
+                    if let Some(t) = g.as_mut() {
+                        if img.w > 0 && img.h > 0 {
+                            t.img = img;
+                        }
+                        // (the time it was away is not counted from what it had left)
+                        t.start += began.elapsed();
+                        t.unhide();
+                    }
+                }
+            });
+            Err(why)
+        }
+    }
+}
+
 /// Drags the card's picture out into another program, as a file: the recording or the PDF it
 /// tells of, or, for a screenshot, a PNG written for it into Skyshot's own temporary folder.
 /// Windows runs the drag (`SHDoDragDrop`) until the button is let go; the card stays.
@@ -511,10 +626,14 @@ fn drag_out(hwnd: HWND) {
     let Some((file, img, clear)) = THUMB.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|t| (t.file.clone(), t.img.clone(), t.clear)))) else { return };
     let path = match file {
         Some(f) if f.exists() => f,
-        _ => {
-            let Some(p) = drag_file(&img, clear) else { return };
-            p
-        }
+        _ => match drag_file(&img, clear) {
+            Some(p) => p,
+            None => {
+                // (the card stays, and can still be copied, saved or pinned)
+                said("Could not drag");
+                return;
+            }
+        },
     };
     unsafe {
         use windows::core::HSTRING;
@@ -707,19 +826,45 @@ pub fn selftest_flight(out: &str) {
     let _ = std::fs::write(out, said.join("\n"));
 }
 
-/// A PNG of the picture in Skyshot's temporary folder, named as a screenshot is, for a drag;
-/// the ones of earlier drags older than a day are taken away first.
-fn drag_file(img: &Image, clear: bool) -> Option<std::path::PathBuf> {
-    let dir = std::env::temp_dir().join("Skyshot drag");
-    let _ = std::fs::create_dir_all(&dir);
-    if let Ok(list) = std::fs::read_dir(&dir) {
-        for e in list.flatten() {
-            let old = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).map(|d| d.as_secs() > 86_400).unwrap_or(false);
-            if old {
-                let _ = std::fs::remove_file(e.path());
-            }
+/// Where the PNGs for drags are written: in a portable copy, "Drag" in its "Skyshot data"
+/// (nothing of it is left on the computer it runs on); else "Skyshot drag" in the temporary
+/// folder.
+fn drag_dir() -> std::path::PathBuf {
+    match crate::config::portable() {
+        Some(d) => d.join("Drag"),
+        None => std::env::temp_dir().join("Skyshot drag"),
+    }
+}
+
+/// Whether a file of that name is one Skyshot wrote for a drag ("Screenshot", the moment in
+/// milliseconds, ".png"): only those are ever taken away.
+fn drag_owned(name: &str) -> bool {
+    name.strip_prefix("Screenshot ").and_then(|n| n.strip_suffix(".png")).is_some_and(|n| !n.is_empty() && n.len() <= 20 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Takes away the PNGs of earlier drags in `dir` older than `age` seconds (what took them has
+/// long read them), and nothing else that is there.
+fn drag_sweep(dir: &std::path::Path, age: u64) {
+    let Ok(list) = std::fs::read_dir(dir) else { return };
+    for e in list.flatten() {
+        let ours = e.file_name().to_str().is_some_and(drag_owned) && e.file_type().is_ok_and(|t| t.is_file());
+        let old = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs() > age);
+        if ours && old {
+            let _ = std::fs::remove_file(e.path());
         }
     }
+}
+
+/// A PNG of the picture for a drag, named as a screenshot is, in `drag_dir`; the ones of
+/// earlier drags older than a day are taken away first. None when it cannot be written (the
+/// card stays as it is).
+fn drag_file(img: &Image, clear: bool) -> Option<std::path::PathBuf> {
+    drag_file_in(&drag_dir(), img, clear)
+}
+
+fn drag_file_in(dir: &std::path::Path, img: &Image, clear: bool) -> Option<std::path::PathBuf> {
+    std::fs::create_dir_all(dir).ok()?;
+    drag_sweep(dir, 86_400);
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let path = dir.join(format!("Screenshot {stamp}.png"));
     let png = output::encode_cut(img, "png", clear)?;
@@ -950,4 +1095,103 @@ pub fn selftest(picture: &str, out: &str) {
     thumb::draw_of(layer.bytes(), lw, lh, s, &View { label, hover }, kind, None, &small);
     let behind: Vec<u8> = [0x3a, 0x34, 0x2e, 0xff].repeat((lw * lh) as usize);
     crate::selftest_save(out, &behind, layer.bytes(), lw, lh);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::win::overlay::Refused;
+
+    fn pic() -> Image {
+        Image { w: 64, h: 40, px: (0..64 * 40).flat_map(|i| [(i % 251) as u8, 90, 200, 255]).collect() }
+    }
+
+    /// A card with no window on the screen (its window handle is none: nothing is shown).
+    fn card(excluded: bool) {
+        let t = Thumb { hwnd: null_mut(), layer: Layer::new(20, 20).unwrap(), bd: None, s: 1.0, pos: (0, 0), area: unsafe { zeroed() }, img: pic(), clear: false, small: Pixmap::new(8, 5).unwrap(), view: View { label: "Copied".into(), hover: None }, start: Instant::now(), tracking: false, inside: false, kind: Kind::Shot, file: None, press: None, swipe: None, settle: None, shown: 0, enter: None, fly: None, grown: 1.0, excluded, hidden: false };
+        THUMB.with(|c| *c.borrow_mut() = Some(t));
+    }
+
+    fn state() -> Option<(bool, Vec<u8>)> {
+        THUMB.with(|c| c.borrow().as_ref().map(|t| (t.hidden, t.img.px.clone())))
+    }
+
+    /// Mark up that does not open leaves the card as it was, with its picture, for another
+    /// try; one that opens takes the card away; and while something else is being captured it
+    /// is not even tried.
+    #[test]
+    fn a_failed_mark_up_keeps_the_card() {
+        let was = pic().px;
+        card(true);
+        let mut asked = false;
+        assert_eq!(mark_up(true, |img| {
+            asked = true;
+            assert!(state().is_some_and(|(hidden, _)| hidden), "the card is not out of the way");
+            Err((Refused::Screen, img))
+        }), Err(Refused::Screen));
+        assert!(asked);
+        assert_eq!(state(), Some((false, was.clone())), "the card or its picture is gone");
+        // (busy: nothing is tried, and the card does not even blink)
+        assert_eq!(mark_up(false, |_| panic!("tried while busy")), Err(Refused::Busy));
+        assert_eq!(state(), Some((false, was.clone())));
+        assert!(!Refused::Busy.words().is_empty() && Refused::Screen.words().contains("Try again"));
+        // (opened: the card goes, its picture with the overlay)
+        assert_eq!(mark_up(true, |img| {
+            assert!(img.px == was);
+            Ok(())
+        }), Ok(()));
+        assert!(state().is_none());
+        // (no card: nothing)
+        assert_eq!(mark_up(true, |_| panic!("no card")), Err(Refused::Empty));
+    }
+
+    /// A card that Windows would not keep out of captures steps aside while the screen is
+    /// taken, and comes back; one that is kept out stays where it is.
+    #[test]
+    fn a_card_not_kept_out_of_captures_steps_aside() {
+        card(true);
+        assert!(!step_aside());
+        assert_eq!(state().map(|s| s.0), Some(false));
+        card(false);
+        assert!(step_aside());
+        assert_eq!(state().map(|s| s.0), Some(true));
+        assert!(!step_aside(), "hidden twice");
+        step_back();
+        assert_eq!(state().map(|s| s.0), Some(false));
+        close();
+        assert!(!step_aside());
+    }
+
+    /// A drag's PNG of a portable copy is written in its "Skyshot data", never in the
+    /// computer's temporary folder; only Skyshot's own old drag files are ever taken away.
+    #[test]
+    fn a_portable_drag_stays_in_skyshot_data() {
+        let root = std::env::temp_dir().join(format!("skyshot-drag-test-{}", std::process::id()));
+        let data = root.join("Skyshot data");
+        std::fs::create_dir_all(&data).unwrap();
+        crate::config::PORTABLE_MADE_UP.with(|p| *p.borrow_mut() = Some(data.clone()));
+        assert_eq!(drag_dir(), data.join("Drag"));
+        let path = drag_file(&pic(), false).expect("a drag file");
+        assert!(path.starts_with(data.join("Drag")) && drag_owned(path.file_name().unwrap().to_str().unwrap()));
+        assert!(output::decode_png(&std::fs::read(&path).unwrap()).is_some_and(|i| (i.w, i.h) == (64, 40)));
+        crate::config::PORTABLE_MADE_UP.with(|p| *p.borrow_mut() = None);
+        // (the sweep: Skyshot's old drag files go; somebody else's, and new ones, stay)
+        let dir = root.join("sweep");
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86_400);
+        for name in ["Screenshot 1700000000000.png", "Screenshot of mine.png", "notes.txt", "Screenshot 1700000000001.png.bak"] {
+            let f = std::fs::File::create(dir.join(name)).unwrap();
+            f.set_modified(old).unwrap();
+        }
+        std::fs::write(dir.join("Screenshot 1800000000000.png"), b"new").unwrap();
+        drag_sweep(&dir, 86_400);
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["Screenshot 1700000000001.png.bak", "Screenshot 1800000000000.png", "Screenshot of mine.png", "notes.txt"]);
+        // (a folder it cannot write: no file, and no panic; the card stays as it is)
+        let blocked = root.join("blocked");
+        std::fs::write(&blocked, b"a file where the folder would be").unwrap();
+        assert!(drag_file_in(&blocked.join("Drag"), &pic(), false).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
