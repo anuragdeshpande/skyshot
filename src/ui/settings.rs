@@ -88,10 +88,10 @@ pub const SHARE_PINS: usize = 10;
 /// The four switches of the menu on the Appearance tab (`MENU_SWITCHES`), after the rest.
 pub const MENU_SW: usize = 11;
 pub const SWITCHES: usize = 20;
-/// "Window captures with shadow", on the Capture tab.
+/// "Shadow on clicked windows", on the Capture tab.
 pub const WIN_SHADOW_SW: usize = 17;
 /// What that switch says.
-pub const WIN_SHADOW: (&str, &str) = ("Window captures with shadow", "Add a shadow to windows you pick by clicking");
+pub const WIN_SHADOW: (&str, &str) = ("Shadow on clicked windows", "A window you capture with a click gets rounded corners and a soft shadow");
 /// "Sharper text recognition", on the Capture tab under the window's shadow (Windows only:
 /// the Snipping Tool's engine).
 pub const SHARPER: bool = cfg!(windows);
@@ -176,7 +176,7 @@ pub enum Item {
     /// "Skyshot" (capture an area) in the right-click menu of the desktop and of the background of
     /// folders (Windows, not the Store copy).
     DesktopMenu,
-    /// "Window captures with shadow" on the Capture tab (`config.window_shadow`).
+    /// "Shadow on clicked windows" on the Capture tab (`config.window_shadow`).
     WinShadow,
     /// "Sounds" on the General tab (`config.sounds`).
     Sounds,

@@ -334,7 +334,7 @@ fn overlay(path: &str, sc: f32) {
                 }
                 // (`backdrop k pad`: that ground with that margin on; `backdrop-open`: its
                 // choices open; `cmd b`: Cmd and that letter, as the keyboard gives them;
-                // `shadow`: "Window captures with shadow" on; `win l t r b round`: a made-up
+                // `shadow`: "Shadow on clicked windows" on; `win l t r b round`: a made-up
                 // window there (points from the middle), its corners that round (points), to
                 // be lit and picked by a click)
                 Some("backdrop") => {

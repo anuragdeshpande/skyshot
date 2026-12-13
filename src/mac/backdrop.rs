@@ -61,7 +61,7 @@ pub fn corner_radius(a: &[u8], w: usize, h: usize) -> Option<f32> {
 /// middle of the screen (`area`) or on the first window lit up, picked by a click (`window`);
 /// a gradient backdrop is chosen and the picture copied; the overlay opens again on the same
 /// place, Transparent is chosen and it is copied again; with `window`, it opens a third time
-/// with no backdrop and "Window captures with shadow" on. After each copy the PNG on the test
+/// with no backdrop and "Shadow on clicked windows" on. After each copy the PNG on the test
 /// pasteboard is looked at: larger than the area by the margin on every side, its corners
 /// solid on a gradient and see-through otherwise. The log says each check
 /// ("backdrop test: ... ok" or "... FAILED"), then "backdrop test: done, all ok" and Skyshot
