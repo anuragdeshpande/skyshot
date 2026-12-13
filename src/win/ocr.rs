@@ -3,6 +3,9 @@
 //! recognition for: a language of the user's profile other than English first (its reader
 //! knows the English letters too, and its own besides), then any other reader of Latin script
 //! that was installed, then the profile's own choice.
+//!
+//! With "Sharper text recognition" on (Settings > Capture), the Snipping Tool's engine reads
+//! instead when it is on this PC (oneocr.rs); Windows' own when it is not, or fails.
 
 use crate::output::Image;
 use crate::ui::words::Word;
@@ -31,6 +34,13 @@ pub fn read(img: Image) -> Read {
     if let Some(f) = crate::test_env("SKYSHOT_OCR_DUMP") {
         if let Some(d) = crate::output::encode_png(&img) {
             let _ = std::fs::write(f, d);
+        }
+    }
+    let sharper = crate::config::get().sharper_ocr;
+    super::oneocr::want(sharper);
+    if sharper {
+        if let Some(r) = read_sharper(&img, ENLARGED, false) {
+            return r;
         }
     }
     // On a thread of its own: the recognition is waited for, and the thread of the windows
@@ -62,7 +72,8 @@ pub fn read_quietly(png: &[u8]) -> Option<String> {
                 SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
             }
             let img = crate::output::decode_png(png).filter(|i| i.w > 0 && i.h > 0)?;
-            match recognise(&img, ENLARGED_QUIETLY).ok()? {
+            let sharper = if super::oneocr::wanted() { read_sharper(&img, ENLARGED_QUIETLY, true) } else { None };
+            match sharper.map_or_else(|| recognise(&img, ENLARGED_QUIETLY).ok(), Some)? {
                 Read::Words(words) => Some(words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ")),
                 Read::Nothing => Some(String::new()),
                 Read::Unavailable => None,
@@ -72,6 +83,18 @@ pub fn read_quietly(png: &[u8]) -> Option<String> {
         .ok()
         .flatten()
     })
+}
+
+/// How many times larger a picture is given to the sharper engine (it reads screen text well
+/// at its own size).
+const SHARPER_TIMES: usize = 1;
+
+/// Reads the picture with the Snipping Tool's engine (oneocr.rs): None when it is not there,
+/// fails or takes too long, and Windows' own is to read.
+pub fn read_sharper(img: &Image, most: usize, quiet: bool) -> Option<Read> {
+    let (given, k, pad) = fit(img, super::oneocr::MAX_SIDE, most, super::oneocr::MIN_SIDE, SHARPER_TIMES);
+    let words = super::oneocr::words_of(&super::oneocr::read(given, quiet)?, k, pad as f32);
+    Some(if words.is_empty() { Read::Nothing } else { Read::Words(words) })
 }
 
 /// The reader to use (see the top of this file).
@@ -109,23 +132,8 @@ fn recognise(img: &Image, most: usize) -> windows::core::Result<Read> {
         return Ok(Read::Words(vec![Word { x: 0.0, y: 0.0, w: 1.0, h: 1.0, text }]));
     }
     let max = OcrEngine::MaxImageDimension()?.max(1) as usize;
-    // Letters that touch the edge of the picture are misread: the picture gets a border, each
-    // side continued outwards.
-    let padded = pad(img, PAD);
-    // Small print reads far better enlarged (text on a screen is small for a reader made for
-    // scans); a picture too large for the reader is made smaller instead. `k` is how many
-    // pixels of what is read there are to one of the picture.
-    let (pw, ph) = (padded.w as usize, padded.h as usize);
     let times = crate::test_env("SKYSHOT_OCR_TIMES").and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).clamp(1, 4);
-    let (given, k) = if times > 1 && pw.max(ph) * times <= max && pw * ph * times * times <= most {
-        (enlarge(&padded, times), times as f32)
-    } else if pw.max(ph) > max {
-        let small = crate::output::shrink(&padded, max as u32, max as u32);
-        let k = small.w as f32 / padded.w as f32;
-        (small, k)
-    } else {
-        (padded, 1.0)
-    };
+    let (given, k, _) = fit(img, max, most, 0, times);
     let writer = DataWriter::new()?;
     writer.WriteBytes(&given.px)?;
     let buffer = writer.DetachBuffer()?;
@@ -143,6 +151,29 @@ fn recognise(img: &Image, most: usize) -> windows::core::Result<Read> {
         }
     }
     Ok(if words.is_empty() { Read::Nothing } else { Read::Words(words) })
+}
+
+/// The picture as a reader is given it: with a border, enlarged `times` while no side is more
+/// than `max` and the whole no more than `most` pixels, else made smaller where a side is more
+/// than `max`. Also how many pixels of it there are to one of the picture (`k`), and how wide
+/// the border is: `PAD`, or more where a side would be less than `least`.
+fn fit(img: &Image, max: usize, most: usize, least: usize, times: usize) -> (Image, f32, usize) {
+    // Letters that touch the edge of the picture are misread: the picture gets a border, each
+    // side continued outwards.
+    let n = PAD.max(least.saturating_sub(img.w.min(img.h) as usize).div_ceil(2));
+    let padded = pad(img, n);
+    // Small print reads far better enlarged (text on a screen is small for a reader made for
+    // scans); a picture too large for the reader is made smaller instead.
+    let (pw, ph) = (padded.w as usize, padded.h as usize);
+    if times > 1 && pw.max(ph) * times <= max && pw * ph * times * times <= most {
+        (enlarge(&padded, times), times as f32, n)
+    } else if pw.max(ph) > max {
+        let small = crate::output::shrink(&padded, max as u32, max as u32);
+        let k = small.w as f32 / padded.w as f32;
+        (small, k, n)
+    } else {
+        (padded, 1.0, n)
+    }
 }
 
 /// The picture with `n` more pixels on every side, each the nearest pixel of the picture.
@@ -185,4 +216,78 @@ fn enlarge(img: &Image, k: usize) -> Image {
         }
     }
     Image { w: nw as u32, h: nh as u32, px }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A made-up picture of `w` x `h`: black lines of text on white, drawn by Skyshot's own text
+    /// (never the screen), and the words on it.
+    fn page(w: u32, h: u32, px: f32) -> (Image, Vec<String>) {
+        let mut img = Image { w, h, px: vec![255; (w * h * 4) as usize] };
+        let lines = ["The quick brown fox jumps over the lazy dog", "Sharper text recognition reads 1234 words", "Copy text from a screenshot with Skyshot"];
+        let mut said = Vec::new();
+        let (mut y, step) = (20, (px * 1.8) as i32);
+        while y + step < h as i32 - 20 {
+            let line = lines[said.len() / 8 % lines.len()];
+            crate::text::draw_px(&mut img.px, w as i32, h as i32, 24, y, line, px, 0x101010);
+            said.extend(line.split(' ').map(String::from));
+            y += step;
+        }
+        (img, said)
+    }
+
+    /// The share of the words drawn that were read back.
+    fn share(read: &Read, said: &[String]) -> f32 {
+        let Read::Words(words) = read else { return 0.0 };
+        let mut left: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+        let hits = said.iter().filter(|s| left.iter().position(|w| w == s).map(|i| left.swap_remove(i)).is_some()).count();
+        hits as f32 / said.len() as f32
+    }
+
+    /// With the Snipping Tool's engine on this PC (else nothing to see), it reads a made-up
+    /// picture of text: the words come back where they were drawn, in the picture's pixels,
+    /// in reading order; a blank picture is "nothing". Also how long both engines take for a
+    /// 1920 x 1080 picture full of text (`cargo test --release -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn the_sharper_engine_reads_a_made_up_picture() {
+        if !super::super::oneocr::found() {
+            eprintln!("the Snipping Tool's engine is not on this PC: nothing to test");
+            return;
+        }
+        let (small, said) = page(640, 120, 18.0);
+        let t = std::time::Instant::now();
+        let read = read_sharper(&small, ENLARGED, false).expect("the engine reads");
+        let first = t.elapsed();
+        assert!(share(&read, &said) > 0.95, "{:.2} of {said:?}", share(&read, &said));
+        let Read::Words(words) = &read else { unreachable!() };
+        // (the first word stands where it was drawn: at x 24, in the first line)
+        let w0 = words.iter().find(|w| w.text == "The").expect("The");
+        assert!((w0.x - 24.0).abs() < 6.0 && w0.y > 10.0 && w0.y < 40.0 && w0.h > 8.0 && w0.h < 30.0, "{w0:?}");
+        assert_eq!(crate::ui::words::Words::arrange(words.clone()).all().lines().next(), Some("The quick brown fox jumps over the lazy dog"));
+        let blank = Image { w: 300, h: 80, px: vec![255; 300 * 80 * 4] };
+        assert!(matches!(read_sharper(&blank, ENLARGED, false), Some(Read::Nothing)));
+        // (a tiny picture gets a wider border, and is read all the same)
+        let (tiny, _) = page(200, 30, 14.0);
+        assert!(read_sharper(&tiny, ENLARGED, false).is_some());
+
+        let (full, said) = page(1920, 1080, 16.0);
+        let t = std::time::Instant::now();
+        let sharp = read_sharper(&full, ENLARGED, false).expect("the engine reads");
+        let sharp_ms = t.elapsed().as_secs_f32() * 1000.0;
+        let t = std::time::Instant::now();
+        let own = recognise(&full, ENLARGED).unwrap_or(Read::Unavailable);
+        let own_ms = t.elapsed().as_secs_f32() * 1000.0;
+        let t = std::time::Instant::now();
+        let quiet = recognise(&full, ENLARGED_QUIETLY).unwrap_or(Read::Unavailable);
+        let quiet_ms = t.elapsed().as_secs_f32() * 1000.0;
+        let t = std::time::Instant::now();
+        let quiet_sharp = read_sharper(&full, ENLARGED_QUIETLY, true).expect("the engine reads");
+        let quiet_sharp_ms = t.elapsed().as_secs_f32() * 1000.0;
+        eprintln!("sharper: load and a small picture {:.0} ms; 1920 x 1080 {sharp_ms:.0} ms ({:.3} of the words), quietly {quiet_sharp_ms:.0} ms ({:.3})", first.as_secs_f32() * 1000.0, share(&sharp, &said), share(&quiet_sharp, &said));
+        eprintln!("Windows' own: 1920 x 1080 {own_ms:.0} ms ({:.3} of the words), quietly {quiet_ms:.0} ms ({:.3})", share(&own, &said), share(&quiet, &said));
+        assert!(share(&sharp, &said) > 0.95);
+    }
 }
