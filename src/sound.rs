@@ -364,6 +364,268 @@ fn finish(mut v: Vec<f32>, peak_db: f32, near: f32) -> Vec<i16> {
     v.iter().map(|x| (x * gain).round() as i16).collect()
 }
 
+/// More shutters to choose from, for listening only (the program's Shutter is the one above):
+/// a phone's quiet "tsk", a mirrorless camera, a rangefinder, an instant camera with its motor
+/// and an airy, glassy one. Test code: nothing of it is in Skyshot.
+/// `SHUTTER_OUT=folder cargo test --release shutter_candidates_to_files -- --ignored` writes them.
+#[cfg(test)]
+mod shutters {
+    use super::*;
+
+    /// The candidates: (file name, length in ms). Each peaks at -14 dB.
+    pub const ALL: [(&str, f32); 5] = [("sh4-phone-soft", 110.0), ("sh5-mirrorless", 80.0), ("sh6-rangefinder", 80.0), ("sh7-polaroid", 285.0), ("sh8-glass", 230.0)];
+
+    /// The same noise every time: a xorshift, from -1 to 1.
+    fn rnd(r: &mut u32) -> f32 {
+        *r ^= *r << 13;
+        *r ^= *r >> 17;
+        *r ^= *r << 5;
+        *r as f32 / u32::MAX as f32 * 2.0 - 1.0
+    }
+
+    /// Noise around one pitch from `start` on, for `len` ms, shaped by `env` (ms in, 0..1 out).
+    #[allow(clippy::too_many_arguments)]
+    fn hiss(v: &mut [f32], start: f32, len: f32, pitch: f32, width: f32, level: f32, seed: u32, mut env: impl FnMut(f32) -> f32) {
+        let from = at(start);
+        let g = (std::f32::consts::PI * pitch / RATE as f32).tan();
+        let k = 1.0 / width;
+        let a1 = 1.0 / (1.0 + g * (g + k));
+        let (a2, mut s1, mut s2, mut r) = (g * a1, 0.0f32, 0.0f32, seed | 1);
+        let a3 = g * a2;
+        for (i, x) in v.iter_mut().enumerate().skip(from) {
+            let ms = (i - from) as f32 * 1000.0 / RATE as f32;
+            if ms > len {
+                break;
+            }
+            let v3 = rnd(&mut r) - s2;
+            let band = a1 * s1 + a2 * v3;
+            let low = s2 + a2 * s1 + a3 * v3;
+            s1 = 2.0 * band - s1;
+            s2 = 2.0 * low - s2;
+            *x += level * env(ms) * band * k;
+        }
+    }
+
+    /// A small room: a few short echoes that feed back and lose their top, `mix` of them.
+    fn room(v: &mut [f32], mix: f32, rt60: f32) {
+        let dry = v.to_vec();
+        for (d_ms, sign) in [(4.7f32, 1.0f32), (7.3, -0.85), (10.9, 0.75), (13.7, -0.65)] {
+            let d = at(d_ms);
+            let g = 10f32.powf(-3.0 * d_ms / rt60);
+            let mut y = vec![0.0f32; v.len()];
+            let mut low = 0.0f32;
+            for i in d..v.len() {
+                low += 0.45 * (y[i - d] - low);
+                y[i] = dry[i - d] + g * low;
+                v[i] += mix * sign * y[i];
+            }
+        }
+    }
+
+    /// The instant camera's motor: a buzzing tone that spins up, runs and slows, with the
+    /// gears' noise beating at a quarter of its speed.
+    fn motor(v: &mut [f32], start: f32, len: f32, level: f32) {
+        let from = at(start);
+        let (mut ph, mut teeth, mut r) = (0.0f32, 0.0f32, 0x5A17u32);
+        let g = (std::f32::consts::PI * 1300.0 / RATE as f32).tan();
+        let a1 = 1.0 / (1.0 + g * (g + 1.0));
+        let (a2, mut s1, mut s2) = (g * a1, 0.0f32, 0.0f32);
+        for (i, x) in v.iter_mut().enumerate().skip(from) {
+            let ms = (i - from) as f32 * 1000.0 / RATE as f32;
+            if ms > len {
+                break;
+            }
+            let p = ms / len;
+            let pitch = 300.0 + 190.0 * (1.0 - (-ms / 22.0).exp()) - 110.0 * p * p;
+            ph += std::f32::consts::TAU * pitch / RATE as f32;
+            teeth += std::f32::consts::TAU * pitch * 0.25 / RATE as f32;
+            // (a soft saw: the first five overtones, falling)
+            let buzz: f32 = (1..=5).map(|n| (ph * n as f32).sin() / (n * n) as f32 * if n == 1 { 0.6 } else { 1.0 }).sum();
+            let v3 = rnd(&mut r) - s2;
+            let band = a1 * s1 + a2 * v3;
+            let low = s2 + a2 * s1 + g * a2 * v3;
+            s1 = 2.0 * band - s1;
+            s2 = 2.0 * low - s2;
+            let grind = band * (0.5 + 0.5 * teeth.sin()).powi(2);
+            let env = rise(ms, 10.0) * rise(len - ms, 35.0);
+            *x += level * env * (0.55 * buzz + 0.9 * grind);
+        }
+    }
+
+    /// Nothing above about 11 kHz (a steep low-pass: Butterworth, eighth order), no standing
+    /// offset, silence at both ends, and -14 dB at its loudest.
+    fn done(mut v: Vec<f32>) -> Vec<i16> {
+        let w0 = std::f32::consts::TAU * 11_000.0 / RATE as f32;
+        for q in [0.5098f32, 0.6013, 0.9000, 2.5629] {
+            let alpha = w0.sin() / (2.0 * q);
+            let (c, a0) = (w0.cos(), 1.0 + alpha);
+            let (b0, b1, a1, a2) = ((1.0 - c) / 2.0 / a0, (1.0 - c) / a0, -2.0 * c / a0, (1.0 - alpha) / a0);
+            let (mut x1, mut x2, mut y1, mut y2) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for x in v.iter_mut() {
+                let y = b0 * *x + b1 * x1 + b0 * x2 - a1 * y1 - a2 * y2;
+                (x2, x1, y2, y1) = (x1, *x, y1, y);
+                *x = y;
+            }
+        }
+        let (mut px, mut py) = (0.0f32, 0.0f32);
+        for x in v.iter_mut() {
+            py = *x - px + 0.995 * py;
+            px = *x;
+            *x = py;
+        }
+        let mean = v.iter().sum::<f32>() / v.len() as f32;
+        let (n, fin, fout) = (v.len(), at(0.4).max(1), at(14.0));
+        for (i, x) in v.iter_mut().enumerate() {
+            *x -= mean;
+            if i < fin {
+                *x *= rise(i as f32, fin as f32);
+            }
+            if n - 1 - i < fout {
+                *x *= rise((n - 1 - i) as f32, fout as f32);
+            }
+        }
+        let peak = v.iter().fold(0.0f32, |m, x| m.max(x.abs())).max(1e-9);
+        let gain = 10f32.powf(-14.0 / 20.0) * 32767.0 / peak;
+        v.iter().map(|x| (x * gain).round() as i16).collect()
+    }
+
+    /// A candidate's samples, by its place in `ALL`.
+    pub fn samples(which: usize) -> Vec<i16> {
+        let mut v = vec![0.0f32; at(ALL[which].1)];
+        match which {
+            // A modern phone's quiet shutter: a soft "ts" breath and a small "k" closing it,
+            // in a hint of room.
+            0 => {
+                burst(&mut v, 2.0, 3000.0, 1.0, 0.7, 0.9, 0x1B3D);
+                hiss(&mut v, 2.0, 40.0, 4300.0, 0.8, 0.4, 0x4E21, |t| rise(t, 1.2) * (-t / 8.0).exp());
+                glide(&mut v, 2.0, 900.0, 700.0, 6.0, 0.6, 0.08);
+                burst(&mut v, 34.0, 2300.0, 1.0, 0.6, 0.45, 0x2F65);
+                glide(&mut v, 34.0, 520.0, 380.0, 4.0, 0.5, 0.06);
+                room(&mut v, 0.08, 60.0);
+            }
+            // A mirrorless camera: one crisp click, a small solenoid's thunk under it and a
+            // faint echo of the curtain 11 ms later; no mirror, dry.
+            1 => {
+                burst(&mut v, 2.0, 4100.0, 1.0, 0.7, 2.4, 0x6A0F);
+                burst(&mut v, 2.0, 2000.0, 0.8, 1.5, 1.2, 0x13C9);
+                burst(&mut v, 2.0, 7200.0, 1.0, 0.35, 0.7, 0x5E83);
+                glide(&mut v, 2.0, 620.0, 340.0, 3.2, 0.4, 0.3);
+                glide(&mut v, 2.0, 5300.0, 5150.0, 4.0, 0.1, 0.035);
+                burst(&mut v, 13.0, 3300.0, 1.0, 0.5, 0.5, 0x3307);
+            }
+            // A rangefinder: a soft, quiet, refined "tk": a rounded tick and a smaller one
+            // 8 ms later, the cloth curtain landing.
+            2 => {
+                burst(&mut v, 2.0, 1800.0, 0.7, 1.6, 2.0, 0x24B5);
+                burst(&mut v, 2.0, 3200.0, 1.0, 0.6, 0.5, 0x7C11);
+                glide(&mut v, 2.0, 350.0, 230.0, 4.0, 0.5, 0.2);
+                burst(&mut v, 10.0, 2400.0, 0.9, 0.5, 0.35, 0x0E6B);
+            }
+            // An instant camera: a click, then the motor that pushes the picture out, and a
+            // soft stop.
+            3 => {
+                burst(&mut v, 2.0, 3000.0, 1.0, 1.0, 2.2, 0x58D3);
+                burst(&mut v, 2.0, 5600.0, 1.0, 0.5, 0.7, 0x2A4F);
+                glide(&mut v, 2.0, 300.0, 200.0, 4.0, 0.5, 0.25);
+                motor(&mut v, 22.0, 235.0, 0.18);
+                burst(&mut v, 258.0, 1600.0, 0.8, 1.6, 0.5, 0x6113);
+                glide(&mut v, 258.0, 230.0, 150.0, 5.0, 0.6, 0.12);
+            }
+            // Glass and air: a "sh" that swells and is cut by a small "k", three high glints
+            // after it, in an airy room. Made, not mechanical.
+            _ => {
+                hiss(&mut v, 1.0, 45.0, 4600.0, 1.0, 0.4, 0x3C9B, |t| rise(t, 9.0) * (-(t - 9.0).max(0.0) / 9.0).exp());
+                hiss(&mut v, 1.0, 45.0, 2800.0, 0.8, 0.3, 0x1D47, |t| rise(t, 9.0) * (-(t - 9.0).max(0.0) / 7.0).exp());
+                burst(&mut v, 20.0, 3600.0, 1.0, 0.6, 1.1, 0x6B05);
+                glide(&mut v, 20.0, 700.0, 520.0, 4.0, 0.4, 0.06);
+                for (at_ms, pitch, fall, loud) in [(22.0, 5200.0, 30.0, 0.06f32), (31.0, 6900.0, 24.0, 0.045), (43.0, 8300.0, 20.0, 0.035)] {
+                    glide(&mut v, at_ms, pitch * 1.01, pitch, fall, 0.3, loud);
+                    // (a quiet overtone, where it stays under 10 kHz)
+                    if pitch * 1.5 < 10_000.0 {
+                        glide(&mut v, at_ms, pitch * 1.52, pitch * 1.5, fall * 0.6, 0.3, loud * 0.3);
+                    }
+                }
+                room(&mut v, 0.22, 170.0);
+            }
+        }
+        done(v)
+    }
+
+    mod tests {
+        use super::*;
+
+        fn db(x: f32) -> f32 {
+            20.0 * (x.max(1e-9) / 32767.0).log10()
+        }
+
+        /// How much of a sound's energy lies near `hz` (a plain DFT over the whole sound).
+        fn near(v: &[i16], hz: f32) -> f64 {
+            let w = std::f64::consts::TAU * hz as f64 / RATE as f64;
+            let (mut re, mut im) = (0.0f64, 0.0f64);
+            for (i, x) in v.iter().enumerate() {
+                re += *x as f64 * (w * i as f64).cos();
+                im += *x as f64 * (w * i as f64).sin();
+            }
+            re * re + im * im
+        }
+
+        /// Each is 80 to 300 ms, -14 dB at its loudest, silent at both ends with no jump, has no
+        /// offset, keeps (from 13 kHz up) at least 40 dB under its body, is the same every
+        /// time and is its own sound, none of them today's.
+        #[test]
+        fn the_candidates_are_whole() {
+            let today = super::super::samples(Sound::Shutter);
+            for (i, (name, ms)) in ALL.iter().enumerate() {
+                let v = samples(i);
+                assert_eq!(v, samples(i), "{name}");
+                assert!((80.0..=300.0).contains(ms) && v.len() == at(*ms), "{name}");
+                let peak = v.iter().map(|x| x.unsigned_abs()).max().unwrap() as f32;
+                assert!((db(peak) + 14.0).abs() < 0.05, "{name} peaks at {}", db(peak));
+                assert_eq!((v[0], *v.last().unwrap()), (0, 0), "{name}");
+                assert!(v[..at(0.2)].iter().all(|x| (x.unsigned_abs() as f32) < peak * 0.08), "{name} starts with a jump");
+                assert!(v[v.len() - at(3.0)..].iter().all(|x| (x.unsigned_abs() as f32) < peak * 0.02), "{name} ends with a jump");
+                let mean = v.iter().map(|x| *x as f64).sum::<f64>() / v.len() as f64;
+                assert!(mean.abs() < 4.0, "{name} has an offset of {mean}");
+                let band = |from: u32, to: u32| (from..to).step_by(100).map(|f| near(&v, f as f32)).sum::<f64>() / ((to - from) / 100) as f64;
+                let top = 10.0 * (band(13_000, 20_000) / band(500, 6000)).log10();
+                assert!(top < -40.0, "{name}: {top} dB above 13 kHz");
+                assert_ne!(v, today, "{name}");
+                for j in i + 1..ALL.len() {
+                    assert_ne!(v, samples(j), "{name}");
+                }
+            }
+        }
+
+        /// For looking at: `cargo test --release shutter_candidates_in_numbers -- --ignored --nocapture`.
+        #[test]
+        #[ignore]
+        fn shutter_candidates_in_numbers() {
+            for (i, (name, _)) in ALL.iter().enumerate() {
+                let v = samples(i);
+                let rms = (v.iter().map(|x| (*x as f64).powi(2)).sum::<f64>() / v.len() as f64).sqrt() as f32;
+                let e: Vec<f32> = v.chunks(at(1.0)).map(|c| (c.iter().map(|x| (*x as f32).powi(2)).sum::<f32>() / c.len() as f32).sqrt()).collect();
+                let top = e.iter().cloned().fold(1e-9, f32::max);
+                let moved: f64 = v.windows(2).map(|w| ((w[1] - w[0]) as f64).powi(2)).sum();
+                let size: f64 = v.iter().map(|x| (*x as f64).powi(2)).sum();
+                println!("{name}: {:.0} ms, rms {:.1} dB, bright {:.3}", v.len() as f32 * 1000.0 / RATE as f32, db(rms), moved / size);
+                // (the loudest millisecond of every four)
+                println!("  {:?}", e.chunks(4).map(|c| (20.0 * (c.iter().cloned().fold(1e-9, f32::max) / top).log10()).round() as i32).collect::<Vec<_>>());
+            }
+        }
+
+        /// Writes them to the folder `SHUTTER_OUT` names.
+        #[test]
+        #[ignore]
+        fn shutter_candidates_to_files() {
+            let dir = std::path::PathBuf::from(std::env::var("SHUTTER_OUT").expect("SHUTTER_OUT: the folder to write to"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for (i, (name, _)) in ALL.iter().enumerate() {
+                std::fs::write(dir.join(format!("{name}.wav")), wav_of(&samples(i))).unwrap();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
