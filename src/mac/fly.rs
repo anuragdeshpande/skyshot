@@ -105,9 +105,14 @@ impl Fly {
         let surface = Surface::new_styled(Kind::Flight, wx, wy, ww, wh, k, LEVEL_OVERLAY + 1, false, false, NONACTIVATING)?;
         // (the mouse goes through it, to whatever it flies over)
         surface.click_through();
-        surface.hide_from_capture();
+        // (`SKYSHOT_FLIGHT_FILMED`, for a test only: left in captures, so that a film of the
+        // screen shows what the eye sees of the flight)
+        let filmed = super::test_env("SKYSHOT_FLIGHT_FILMED").is_some();
+        if !filmed {
+            surface.hide_from_capture();
+        }
         // A picture that could fly into a capture does not fly.
-        if !kept_out(&surface) {
+        if !filmed && !kept_out(&surface) {
             surface.close();
             return None;
         }
@@ -190,9 +195,10 @@ pub fn live_test() {
         let (mx, my) = capture::mouse();
         let sc = capture::screen_at(mx, my);
         // (`test_drag_copy` drags from a quarter of the shot to its middle: that area, in points)
+        let big = super::test_env("SKYSHOT_FLIGHT_BIG").is_some();
         let area = sc.map(|s| {
             let (w, h) = ((s.w * s.scale).round() as i32, (s.h * s.scale).round() as i32);
-            let (l, t, r, b) = (w / 4, h / 4, w / 2, h / 2);
+            let (l, t, r, b) = if big { (w / 8, h / 8, w * 7 / 8, h * 7 / 8) } else { (w / 4, h / 4, w / 2, h / 2) };
             [s.x + l as f64 / s.scale, s.y + t as f64 / s.scale, (r - l) as f64 / s.scale, (b - t) as f64 / s.scale]
         });
         super::overlay::test_drag_copy();
@@ -217,6 +223,8 @@ pub fn live_test() {
         let frames = test_frames();
         say(format!("{} frames drawn", frames.len()));
         let n = frames.len();
+        let gaps: Vec<f32> = frames.windows(2).map(|w| w[1].ms - w[0].ms).collect();
+        say(format!("first frames at (ms) {:?}; longest gap {:.0} ms", frames.iter().take(8).map(|f| f.ms.round()).collect::<Vec<_>>(), gaps.iter().cloned().fold(0.0, f32::max)));
         for (i, f) in frames.iter().enumerate() {
             if i == 0 || i == n - 1 || i % 4 == 0 {
                 say(format!("frame at {:.0} ms: picture {:?}, alpha {}", f.ms, f.picture.map(|v| (v * 10.0).round() / 10.0), f.alpha));

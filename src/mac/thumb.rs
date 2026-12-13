@@ -92,11 +92,16 @@ pub fn show_pdf(img: Image, k: f64, path: &Path) {
 pub fn show_film(label: &str, path: &Path) {
     match super::trim::first_frame(path) {
         Some(img) => show_of(img, 1.0, label, Card::Film, Some(path.to_path_buf()), false),
-        None => super::toast::show_trim(label, path),
+        None => {
+            // (no card: where it would have flown from is for no other)
+            let _ = fly::take_from();
+            super::toast::show_trim(label, path)
+        }
     }
 }
 
 fn show_of(img: Image, k: f64, label: &str, card: Card, file: Option<PathBuf>, clear: bool) {
+    let made = Instant::now();
     close();
     super::toast::close();
     // (said just before, for this card only)
@@ -135,7 +140,7 @@ fn show_of(img: Image, k: f64, label: &str, card: Card, file: Option<PathBuf>, c
         f.surface.show(false);
         t.enter = Some(anim::now());
     }
-    super::log(&format!("thumb: shown ({}), {}", label, if t.fly.is_some() { "flying in" } else { "fading in" }));
+    super::log(&format!("thumb: shown ({}), {}; made in {} ms", label, if t.fly.is_some() { "flying in" } else { "fading in" }, made.elapsed().as_millis()));
     THUMB.with(|c| {
         *c.borrow_mut() = Some(t);
         // (drawn again now that its events find it: had the window drawn itself as it came on

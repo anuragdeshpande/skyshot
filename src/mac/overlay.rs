@@ -1832,7 +1832,9 @@ pub fn test_drag_copy() {
         let h = g.as_mut()?;
         h.ov.animate = false;
         let (w, hh) = (h.ov.shot.w, h.ov.shot.h);
-        let (a, b) = ((w / 4, hh / 4), (w / 2, hh / 2));
+        // (`SKYSHOT_FLIGHT_BIG`: most of the screen, as a large shot is)
+        let big = super::test_env("SKYSHOT_FLIGHT_BIG").is_some();
+        let (a, b) = if big { ((w / 8, hh / 8), (w * 7 / 8, hh * 7 / 8)) } else { ((w / 4, hh / 4), (w / 2, hh / 2)) };
         h.handle(Ev::MouseMove(a.0, a.1));
         h.handle(Ev::MiddleDown(a.0, a.1));
         for i in 1..=5 {
