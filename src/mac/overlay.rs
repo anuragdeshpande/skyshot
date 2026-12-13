@@ -1331,8 +1331,14 @@ pub struct BackdropCopy {
 /// `kind` chosen (None: none, for a window's shadow) and the picture copied.
 pub fn test_backdrop_copy(window: bool, kind: Option<u8>) -> Option<BackdropCopy> {
     let act = OV.with(|o| {
-        let Ok(mut g) = o.try_borrow_mut() else { return None };
-        let h = g.as_mut()?;
+        let Ok(mut g) = o.try_borrow_mut() else {
+            super::log("backdrop test: the overlay was busy");
+            return None;
+        };
+        let Some(h) = g.as_mut() else {
+            super::log("backdrop test: the overlay is not open");
+            return None;
+        };
         h.ov.animate = false;
         if window {
             let r = *h.ov.wins.first()?;
@@ -1349,7 +1355,10 @@ pub fn test_backdrop_copy(window: bool, kind: Option<u8>) -> Option<BackdropCopy
             h.handle(Ev::MouseMove(s.r, s.b));
             h.handle(Ev::MouseUp(s.r, s.b));
         }
-        let s = h.ov.sel?;
+        let Some(s) = h.ov.sel else {
+            super::log(&format!("backdrop test: no area after the drag (shot {} x {}, drag {:?})", h.ov.shot.w, h.ov.shot.h, std::mem::discriminant(&h.ov.drag)));
+            return None;
+        };
         // (Cmd+B as the keyboard sends it)
         h.handle(Ev::Key(super::surface::KeyEv { code: 11, chars: "b".into(), plain: "b".into(), cmd: true, shift: false, ctrl: false, opt: false }));
         super::log(&format!("backdrop test: Cmd+B opened the choices {}", h.ov.chip_focus.is_some()));
