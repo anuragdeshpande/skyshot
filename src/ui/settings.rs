@@ -87,18 +87,24 @@ pub const HISTORY_KEEP: usize = 9;
 pub const SHARE_PINS: usize = 10;
 /// The four switches of the menu on the Appearance tab (`MENU_SWITCHES`), after the rest.
 pub const MENU_SW: usize = 11;
-pub const SWITCHES: usize = 19;
+pub const SWITCHES: usize = 20;
 /// "Window captures with shadow", on the Capture tab.
 pub const WIN_SHADOW_SW: usize = 17;
 /// What that switch says.
 pub const WIN_SHADOW: (&str, &str) = ("Window captures with shadow", "Add a shadow to windows you pick by clicking");
+/// "Sharper text recognition", on the Capture tab under the window's shadow (Windows only:
+/// the Snipping Tool's engine).
+pub const SHARPER: bool = cfg!(windows);
+pub const SHARPER_SW: usize = 19;
+/// What that switch says, and what it says instead while on with no such engine on this PC.
+pub const SHARPER_TEXT: (&str, &str, &str) = ("Sharper text recognition", "Uses Snipping Tool's engine when it is on this PC", "Snipping Tool's engine was not found; using Windows' own");
 /// "Sounds", on the General tab.
 pub const SOUNDS_SW: usize = 18;
 /// What that switch says (short enough to stand beside the switch at 200 %).
 pub const SOUNDS: (&str, &str) = ("Sounds", "When a picture is taken, a countdown ticks and a recording starts or stops");
 /// How many rows of switches the Capture tab's first card has before the desktop's entry:
 /// guide lines and the panel's three, and the window's shadow where this system gives one.
-pub const CAPTURE_ROWS: f32 = if crate::ui::overlay::backdrop::WIN_SHADOW { 5.0 } else { 4.0 };
+pub const CAPTURE_ROWS: f32 = if crate::ui::overlay::backdrop::WIN_SHADOW { 5.0 } else { 4.0 } + if SHARPER { 1.0 } else { 0.0 };
 /// "Graduated sizes", the last of them.
 pub const GRAD_SW: usize = 16;
 /// What that switch says.
@@ -174,11 +180,26 @@ pub enum Item {
     WinShadow,
     /// "Sounds" on the General tab (`config.sounds`).
     Sounds,
+    /// "Sharper text recognition" on the Capture tab (`config.sharper_ocr`).
+    Sharper,
 }
 
 /// The switch of the window's shadow is clicked.
 pub fn toggle_win_shadow() {
     crate::config::update(|c| c.window_shadow = !c.window_shadow);
+}
+
+/// The switch of the sharper text recognition is clicked.
+pub fn toggle_sharper() {
+    let mut on = false;
+    crate::config::update(|c| {
+        c.sharper_ocr = !c.sharper_ocr;
+        on = c.sharper_ocr;
+    });
+    #[cfg(windows)]
+    crate::win::oneocr::want(on);
+    #[cfg(not(windows))]
+    let _ = on;
 }
 
 /// The switch of the sounds is clicked. Switched on, the sounds are made ready and the shutter
@@ -821,7 +842,7 @@ pub fn switches() -> [bool; SWITCHES] {
     let desk = crate::desktop_menu_on();
     #[cfg(not(windows))]
     let desk = c.desktop_menu;
-    [t[0], t[1], t[2], t[3], t[4], t[5], c.guides, c.share_clip, c.share_pictures, c.history_keep, c.share_pins, c.menu_labels, c.menu_keys, c.menu_fav, c.menu_order, desk, c.menu_grad, c.window_shadow, c.sounds]
+    [t[0], t[1], t[2], t[3], t[4], t[5], c.guides, c.share_clip, c.share_pictures, c.history_keep, c.share_pins, c.menu_labels, c.menu_keys, c.menu_fav, c.menu_order, desk, c.menu_grad, c.window_shadow, c.sounds, c.sharper_ocr]
 }
 
 /// A switch of the Menu tab is clicked.
@@ -963,6 +984,9 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             }
             if crate::ui::overlay::backdrop::WIN_SHADOW {
                 it.push((Item::WinShadow, [cx, TOP + 4.0 * ROW, cw, ROW]));
+            }
+            if SHARPER {
+                it.push((Item::Sharper, [cx, TOP + (CAPTURE_ROWS - 1.0) * ROW, cw, ROW]));
             }
             if offers_desktop_menu() {
                 it.push((Item::DesktopMenu, [cx, TOP + CAPTURE_ROWS * ROW, cw, desk]));
@@ -2022,6 +2046,19 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                     labels.push((WIN_SHADOW.1.into(), x + 12.0, y + 24.0, Font::Small, muted()));
                     switch(&mut pm, x, y, w, h, v.knobs[WIN_SHADOW_SW]);
                 }
+                Item::Sharper => {
+                    line(&mut pm, y);
+                    row_light(&mut pm);
+                    // (on, with no such engine here: it says so; not in the unit tests, whose
+                    // frames must not depend on what this PC has)
+                    #[cfg(all(windows, not(test)))]
+                    let missing = v.knobs[SHARPER_SW] > 0.5 && !crate::win::oneocr::found();
+                    #[cfg(any(not(windows), test))]
+                    let missing = false;
+                    labels.push((SHARPER_TEXT.0.into(), x + 12.0, y + 5.0, Font::Body, soft()));
+                    labels.push((if missing { SHARPER_TEXT.2 } else { SHARPER_TEXT.1 }.into(), x + 12.0, y + 24.0, Font::Small, muted()));
+                    switch(&mut pm, x, y, w, h, v.knobs[SHARPER_SW]);
+                }
                 Item::Sounds => {
                     line(&mut pm, y);
                     row_light(&mut pm);
@@ -2278,6 +2315,9 @@ mod tests {
                 }
                 if crate::ui::overlay::backdrop::WIN_SHADOW {
                     old_capture.push(Item::WinShadow);
+                }
+                if SHARPER {
+                    old_capture.push(Item::Sharper);
                 }
                 for i in old_capture {
                     assert!(has(1, i), "{i:?} is gone from the Capture tab");
@@ -2820,6 +2860,48 @@ mod tests {
         assert!(!crate::config::get().sounds && !switches()[SOUNDS_SW]);
         assert!(asked().is_empty());
         crate::config::update(|c| c.sounds = before);
+    }
+
+    /// "Sharper text recognition" is a switch on the Capture tab (Windows only), under the
+    /// window's shadow and over the right-click entry, its words (either line under the title)
+    /// beside the switch at every scaling; off at first, and a click turns it on and off.
+    #[test]
+    fn the_sharper_text_switch_is_on_the_capture_tab() {
+        let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!crate::config::Config::default().sharper_ocr && !crate::config::fresh_config().sharper_ocr);
+        // (a settings file from before it was there: off)
+        assert!(!serde_json::from_str::<crate::config::Config>(r#"{"sounds":true}"#).unwrap().sharper_ocr);
+        assert_eq!(SHARPER, cfg!(windows));
+        let v = View { tab: 1, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
+        let its = items(&v, 1.0);
+        let at = |i: Item| its.iter().find(|(x, _)| *x == i).map(|(_, r)| *r);
+        let Some(row) = at(Item::Sharper) else {
+            assert!(!SHARPER);
+            return;
+        };
+        assert_eq!(row[1], TOP + (CAPTURE_ROWS - 1.0) * ROW);
+        if let Some(shadow) = at(Item::WinShadow) {
+            assert!(row[1] >= shadow[1] + shadow[3] - 0.5);
+        }
+        if let Some(desk) = at(Item::DesktopMenu) {
+            assert!(desk[1] >= row[1] + row[3] - 0.5);
+        }
+        for tab in (0..TABS.len()).filter(|t| *t != 1) {
+            assert!(!items(&View { tab, ..v.clone() }, 1.0).iter().any(|(i, _)| *i == Item::Sharper), "tab {tab}");
+        }
+        let room = content().1 - 12.0 - (12.0 + 36.0 + 12.0);
+        for s in [1.0f32, 1.25, 1.5, 2.0] {
+            for (t, f) in [(SHARPER_TEXT.0, Font::Body), (SHARPER_TEXT.1, Font::Small), (SHARPER_TEXT.2, Font::Small)] {
+                assert!(text::measure(t, f, s).0 as f32 / s <= room, "{t:?} at {s}");
+            }
+        }
+        let before = crate::config::get().sharper_ocr;
+        crate::config::update(|c| c.sharper_ocr = false);
+        toggle_sharper();
+        assert!(crate::config::get().sharper_ocr && switches()[SHARPER_SW]);
+        toggle_sharper();
+        assert!(!crate::config::get().sharper_ocr && !switches()[SHARPER_SW]);
+        crate::config::update(|c| c.sharper_ocr = before);
     }
 
     #[test]
