@@ -15,15 +15,19 @@ CAPTURE
 • Print Screen, then drag. A click without dragging takes the window under the mouse.
 • A magnifier beside the pointer shows the pixels, where you are and the colour (C copies it).
 • Freeform area: draw around what you want; outside the line the picture stays see-through.
-• Whole page: select the visible part of a page and Skyshot scrolls it to the end and joins it into one tall picture.
+• Whole page: Skyshot scrolls a page to the end and joins it into one tall picture. Choose By hand to scroll at your own pace, pause, and finish with a click.
+• Delay capture: give yourself 3, 5 or 10 seconds to open a menu or a tooltip. The menu folds into a countdown, the screen is live again, and at zero the same area is taken again with your marks kept. The red dot, Now, takes it again at once.
 • Quick captures: the same area again, the window in front, or the whole screen straight to your folder.
 
 MARK IT UP
 • Arrow, rectangle, text, numbered steps (1, 2, 3...) and blur, with a size slider and a palette.
 • The toolbar under your selection, or a round menu around the pointer: move towards a command and click. Mark up opens the drawing tools, a tool its shapes, colours and size. Glass or Halo look, your choice.
-• Choose your menu on the welcome page. In Settings > Appearance, set its size from 50% to 150%.
+• Choose your menu on the welcome page, or start from the Calm, Premium or Compact preset. Settings > Appearance shows every change in a live preview, and each menu keeps its own settings.
 • The spectrum dot opens twelve colours and Recent. Sample a pixel with the loupe or mix a tone on the Custom hue ring.
 • Everything placed can be selected, moved, reshaped, recoloured or deleted.
+• Mark up again later: open any picture from the clipboard history, the corner card or a pin and keep drawing.
+• Backdrop (Ctrl+B): a soft gradient, a margin, rounded corners and a shadow, ready to share.
+• Shadow on clicked windows: a window captured with a click keeps its rounded corners and a soft shadow.
 • Hide private details: one key blurs every e-mail address, phone number, card number and IBAN in the picture. The text is read on your computer.
 
 COPY, SAVE, SHARE
@@ -32,13 +36,14 @@ COPY, SAVE, SHARE
 • Pin a screenshot above your windows: move it, zoom it with the wheel or a pinch, and see through it while the pointer is elsewhere.
 
 RECORD
-• Ctrl+Print Screen, then drag: MP4 (H.264, 30 fps) with pause and stop, or an animated GIF.
+• Ctrl+Print Screen, then drag: MP4 (H.264, 30 fps) with pause and stop, or an animated GIF. Start now or after 3, 5 or 10 seconds; when you stop, the menu comes back over the same area.
 • Trim a recording to the part you want, without encoding it again.
 
 MORE
-• Clipboard history (Win+Alt+V): the last things you copied, with pictures, pinned entries and a pinnable window.
+• Clipboard history (Win+Alt+V): the last things you copied, with pictures and pinned entries. Search finds text and the words inside your screenshots, read on your computer.
 • Devices: put your computers in a group with a six-digit code and what you copy is there on the others, directly on your local network.
-• Your own shortcuts, Dark, Light and OLED themes, guide lines, and a short welcome that helps you choose.
+• Your own shortcuts, Dark, Light and OLED themes, guide lines, optional sounds, and a short welcome that helps you choose.
+• Sharper text recognition: with Snipping Tool installed, Skyshot can read text with its engine (Settings > Capture).
 
 If another screenshot tool already uses Print Screen, close it or give Skyshot other shortcuts in Settings > Shortcuts.
 
@@ -46,9 +51,9 @@ If another screenshot tool already uses Print Screen, close it or give Skyshot o
 
 Fast screenshots and screen recording from the tray: press Print Screen, drag, mark it up, copy or save. No account, no upload.
 
-## What’s new in 2.4.0
+## What’s new in 2.5.0
 
-Choose Toolbar, Ring with tools or Compact ring from live previews on the welcome page. The ring lights the command under the pointer and returns beside your mark. Rest on a toolbar tool for its options. Sample a pixel with the colour loupe, make a tone on the Custom hue ring or reuse a Recent ink. Settings > Appearance now scales the menu and colour panel together from 50% to 150%.
+Delay capture: start a screenshot, a video or a GIF now or after 3, 5 or 10 seconds, with a countdown that follows your menu. Whole page By hand: scroll at your own pace. Search the clipboard history for words in your screenshots, and open Mark up from the history, the corner card or a pin. Backdrop adds a gradient, rounded corners and a shadow. Presets, a live preview in Settings, menus that keep their own settings, optional sounds and sharper text recognition.
 
 ## Product features (up to 20, max 200 characters each)
 
@@ -69,6 +74,9 @@ Choose Toolbar, Ring with tools or Compact ring from live previews on the welcom
 15. Set the menu size from 50% to 150% for the toolbar, rings, options and colour panel
 16. Choose from twelve colours and Recent, sample a screen pixel, or make a custom ink on the hue ring
 17. Rest on a drawing tool to open its options, then keep editing from beside your mark
+18. Delay capture: 3, 5 or 10 seconds to open a menu first; recordings can wait too
+19. Search your clipboard history for words inside screenshots, and mark up any picture again
+20. Backdrop: gradient, margin, rounded corners and shadow for a picture ready to share
 
 ## Keywords (up to 7)
 
@@ -83,7 +91,12 @@ screenshot, screen recorder, snipping tool, screen capture, annotate, gif record
 - Copyright: © 2026 Adaptiva
 - System requirements: Windows 10 version 1809 or later, x64
 
-## Trailer (added 11 Dec 2026, goes up with the 2.4.0 submission)
+## Trailer (2.5.0: replace the 2.4 trailer)
+
+For 2.5.0: video `dist/store-2.5.0/skyshot-store.mp4` (1920 x 1080, 38.4 s, scored), thumbnail
+`dist/store-2.5.0/skyshot-store-thumbnail.png` (1920 x 1080), title "Skyshot 2.5".
+
+Earlier (2.4.0):
 
 Partner Center > Store listing > Trailers: the wide promo film and its thumbnail.
 - Video: `marketing/promo-video/out/skyshot-16x9.mp4` (1920 x 1080, 60 fps, H.264 with AAC
@@ -92,17 +105,19 @@ Partner Center > Store listing > Trailers: the wide promo film and its thumbnail
   poster `marketing/promo-video/posters/video-wide.webp`).
 - Title: Skyshot 2.4
 
-## Screenshots (PNG, 1920 x 1080, all of made-up content)
+## Screenshots (PNG, 1920 x 1080, all of made-up content; 2.5.0 set, replaces the 2.4.0 cards)
 
-The ten cards use the same fictional Merrow Sound survey.
+From Codex's 2.5.0 package (`dist/store-2.5.0/`), the same fictional Merrow Sound chart. Captions are on the cards.
 
-1. `1-markup.png` — **Mark it up.** Point to a station, then copy the chart from the ring beside your mark.
-2. `2-panel.png` — **One key away.** Open Skyshot from the tray to capture an area, record a clip or find a recent copy.
-3. `3-history.png` — **All you copied.** Pin a clipboard entry to keep it close when newer copies arrive.
-4. `4-trim.png` — **Keep the good part.** Drag the two handles to save just the section of the recording you need.
-5. `5-print.png` — **On paper.** See how the chart fits the sheet before you send it to the printer.
-6. `6-settings.png` — **Your menu.** Choose the toolbar, the ring with tools or the compact ring and set the size that suits you.
-7. `7-toolbar.png` — **Rest to open.** Rest on Arrow to open its row of shapes, colours and line widths.
-8. `8-ring.png` — **Around the mark.** Choose Mark up to open the tools and point to Arrow for its own arc of options.
-9. `9-colours.png` — **Pick an ink.** Choose from the palette and Recent colours, or mix a tone on the Custom hue ring.
-10. `10-size.png` — **Make it fit.** Compare the same ring at 60% on the left and 140% on the right.
+1. `01-speed.png`: **Speed.** Press Print Screen and drag; Copy is one move away.
+2. `02-intuitiveness.png`: **Intuitiveness.** Point at a tool to see its choices.
+3. `03-fluidity.png`: **Fluidity.** The menu folds into a countdown, and your marks come back on the new picture.
+4. `04-stability.png`: **Stability.** Nothing gets lost; your picture stays until you copy or save it.
+5. `05-delay.png`: **Set a timer.** Delay capture, Record video or Record GIF, now or in 3, 5 or 10 seconds.
+6. `06-whole-page.png`: **Go at your own pace.** Whole page By hand.
+7. `07-history.png`: **Find the words.** Search screenshots by the words on them.
+8. `08-card.png`: **Mark up again.** From the glass card or a pin.
+9. `09-backdrop.png`: **Give it room.** Gradient, margin, corners and shadow.
+10. `10-settings.png`: **See it live.** Each menu keeps its own settings.
+
+Older 2.4.0 cards are kept in `packaging/msix/store-pictures/` for reference.
