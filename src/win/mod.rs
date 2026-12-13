@@ -12,6 +12,7 @@ pub mod flyout;
 pub mod layer;
 pub mod menucap;
 pub mod ocr;
+pub mod oneocr;
 pub mod overlay;
 pub mod pick;
 pub mod pin;
@@ -1247,6 +1248,8 @@ End skyshot.exe in Task Manager, then start Skyshot again.").as_ptr(), wide("Sky
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        // (the sharper text recognition lets go of its model)
+        oneocr::release();
     }
 }
 

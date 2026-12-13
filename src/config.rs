@@ -165,6 +165,9 @@ pub struct Config {
     /// A window captured by a click on it while it is lit goes out with its rounded corners
     /// and a soft shadow, on nothing (Settings > Capture; off by default).
     pub window_shadow: bool,
+    /// Text is read with the Snipping Tool's sharper engine when it is on this PC, else with
+    /// Windows' own (win/oneocr.rs; Settings > Capture; off by default; Windows only).
+    pub sharper_ocr: bool,
     /// Soft sounds when a picture is taken, a countdown ticks and a recording starts or stops
     /// (`crate::sound`; off by default).
     pub sounds: bool,
@@ -448,6 +451,7 @@ impl Default for Config {
             backdrop: 0,
             backdrop_pad: 1,
             window_shadow: false,
+            sharper_ocr: false,
             sounds: false,
         }
     }
@@ -1146,6 +1150,7 @@ mod tests {
             ("config.rs", "APPDATA", "the settings folder of a copy that is not portable"),
             ("win/setup.rs", "ProgramFiles", "where the installer puts the program"),
             ("win/setup.rs", "LOCALAPPDATA", "where versions before 1.0 installed themselves"),
+            ("win/oneocr.rs", "LOCALAPPDATA", "the copy of the Snipping Tool's text recognition (a portable copy's is in its folder)"),
             ("win/setup.rs", "ProgramData", "the Start menu entry of an installed copy"),
             ("win/setup.rs", "APPDATA", "an older Start menu entry, and the settings an uninstall removes"),
             ("win/files.rs", "USERPROFILE", "Pictures and Videos, where a copy that is not portable saves"),
