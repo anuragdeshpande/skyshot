@@ -8386,16 +8386,22 @@ fn now_breathes(kind: radial::Kind, frames: bool) -> Result<(), String> {
     };
     frames_for(&mut o, 250, |_| {});
     let mut seen = Vec::new();
+    // (by the clock, not by the count: on a slow machine 24 looks of 50 ms take much longer)
+    let start = std::time::Instant::now();
     for _ in 0..24 {
         seen.push(light(&o));
         assert_eq!(o.animating(), frames, "{kind:?}: frames go on while it breathes, and only then");
         std::thread::sleep(std::time::Duration::from_millis(50));
         o.tick();
     }
+    let secs = start.elapsed().as_secs_f32();
     let (lo, hi) = (*seen.iter().min().unwrap(), *seen.iter().max().unwrap());
-    // (about once a second: it turns from swelling to fading, or back, two or three times in
-    // 1.2 s, not at every frame)
+    // (about once a second: it turns from swelling to fading, or back, about twice a second,
+    // not at every frame; counted against the time the looks really took. Looks further apart
+    // than a fifth of a second cannot follow it, and only its swing is judged then)
     let turns = seen.windows(3).filter(|w| (w[1] - w[0]).signum() * (w[2] - w[1]).signum() < 0).count();
+    let most = (secs * 2.0).ceil() as usize + 2;
+    let followed = secs / seen.len() as f32 <= 0.2;
     // off it, on the next chip but one: no glow is left round the dot (it breathes round
     // that chip now), and off the seconds the frames end
     let off = polar(&o, (x.segs[2].1 + x.segs[2].2) / 2.0, o.ring.as_ref().unwrap().opts_mid().unwrap());
@@ -8411,8 +8417,8 @@ fn now_breathes(kind: radial::Kind, frames: bool) -> Result<(), String> {
     if theme() != th {
         return Err("the theme changed meanwhile".into());
     }
-    if frames && !(hi > lo + 800 && (1..=4).contains(&turns)) {
-        return Err(format!("{kind:?}: the glow swells and fades about once a second: {turns} turns, {seen:?}"));
+    if frames && !(hi > lo + 800 && (!followed || (1..=most).contains(&turns))) {
+        return Err(format!("{kind:?}: the glow swells and fades about once a second: {turns} turns in {secs:.2} s, {seen:?}"));
     }
     if !frames && lo != hi {
         return Err(format!("{kind:?}: nothing moves: {seen:?}"));
@@ -8429,12 +8435,25 @@ fn now_breathes(kind: radial::Kind, frames: bool) -> Result<(), String> {
 fn a_cancelled_capture_leaves_in_about_a_quarter_of_a_second() {
     assert!((LEAVE - 0.28).abs() < 1e-6);
     let mut o = open_with_frames(Some(radial::Kind::One));
+    // (judged by the clock, not by how long a sleep was meant to be: on a slow machine 140 ms
+    // of sleep took twice that. The leaving began between t0 and t1, so at any look its
+    // place is between what t1 and t0 say)
     let t0 = std::time::Instant::now();
     assert!(o.leave());
+    let t1 = std::time::Instant::now();
     std::thread::sleep(std::time::Duration::from_millis(140));
-    let (q, veil) = (t0.elapsed().as_secs_f32() / LEAVE, o.leave_veil());
-    assert!(!o.left() && (veil - (1.0 - q * q)).abs() < 0.08 && veil > 0.6, "{veil} at {q}");
-    std::thread::sleep(std::time::Duration::from_millis(150));
+    let q_least = (t1.elapsed().as_secs_f32() / LEAVE).min(1.0);
+    let veil = o.leave_veil();
+    let q_most = (t0.elapsed().as_secs_f32() / LEAVE).min(1.0);
+    let (hi, lo) = (1.0 - q_least * q_least, 1.0 - q_most * q_most);
+    assert!(veil <= hi + 0.02 && veil >= lo - 0.02, "{veil} between {lo} and {hi}");
+    // (well before its end it has not left)
+    if q_most < 0.9 {
+        assert!(!o.left(), "left at {q_most}");
+    }
+    while t0.elapsed().as_secs_f32() <= LEAVE + 0.01 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     o.tick();
     assert!(o.left() && o.leave_veil() == 0.0);
 }
