@@ -5666,6 +5666,11 @@ fn ring_route_on_screen(kind: radial::Kind, scale: f32, size: f32, quick: bool) 
     route.push(("outside".into(), (cx - 500, cy - 400)));
     route.push(("middle".into(), (cx, cy)));
     let check = |o: &Overlay, s: &Screen, name: &str| -> Result<(), (bool, String)> {
+        // (a glow that breathes round one of the seconds the pointer came to rest on never
+        // stands still: a whole paint a moment after the last frame is a moment further on)
+        if o.ring.as_ref().and_then(|r| r.beat()).is_some() {
+            return Ok(());
+        }
         let (n, bx) = leftovers(o, &s.shown);
         if n == 0 {
             return Ok(());
@@ -8366,13 +8371,18 @@ fn now_breathes(kind: radial::Kind, frames: bool) -> Result<(), String> {
     // (about once a second: it turns from swelling to fading, or back, two or three times in
     // 1.2 s, not at every frame)
     let turns = seen.windows(3).filter(|w| (w[1] - w[0]).signum() * (w[2] - w[1]).signum() < 0).count();
-    // off it, on the next chip but one: no glow is left, and the frames end
+    // off it, on the next chip but one: no glow is left round the dot (it breathes round
+    // that chip now), and off the seconds the frames end
     let off = polar(&o, (x.segs[2].1 + x.segs[2].2) / 2.0, o.ring.as_ref().unwrap().opts_mid().unwrap());
     o.mouse_move(off.0, off.1);
     assert_eq!(o.ring.as_ref().unwrap().hover, Some(radial::Slot::Opt(2)));
     frames_for(&mut o, 400, |_| {});
-    assert!(!o.animating(), "{kind:?}: at rest again");
+    assert_eq!(o.animating(), frames, "{kind:?}: 5 s breathes now");
     let (a, b) = (light(&o), light(&o));
+    let c = act_at_mid(&o, Btn::Copy);
+    glide_to(&mut o, c);
+    frames_for(&mut o, 700, |_| {});
+    assert!(!o.animating(), "{kind:?}: at rest again");
     if theme() != th {
         return Err("the theme changed meanwhile".into());
     }
@@ -8450,15 +8460,404 @@ fn band_frame_time() {
                 o.mouse_move(p.0, p.1);
                 run(&mut o, 300, &mut Vec::new());
             }
-            if let Some(x) = o.ring.as_ref().and_then(|r| r.opts.clone()).filter(|x| x.segs[0].0 == Btn::Now) {
-                let at = polar(&o, (x.segs[0].1 + x.segs[0].2) / 2.0, o.ring.as_ref().unwrap().opts_mid().unwrap());
-                o.mouse_move(at.0, at.1);
-                run(&mut o, 300, &mut Vec::new());
-                let mut times = Vec::new();
-                run(&mut o, 1100, &mut times);
-                times.sort_by(|a, b| a.total_cmp(b));
-                eprintln!("    the dot of now breathing: {} frames, median {:.1} ms, worst {:.1} ms", times.len(), times[times.len() / 2], times[times.len() - 1]);
+            // (and the glow round 5 s, as round the dot)
+            for j in [0usize, 2] {
+                if let Some(x) = o.ring.as_ref().and_then(|r| r.opts.clone()).filter(|x| x.segs[0].0 == Btn::Now) {
+                    let at = polar(&o, (x.segs[j].1 + x.segs[j].2) / 2.0, o.ring.as_ref().unwrap().opts_mid().unwrap());
+                    o.mouse_move(at.0, at.1);
+                    run(&mut o, 300, &mut Vec::new());
+                    let mut times = Vec::new();
+                    run(&mut o, 1100, &mut times);
+                    times.sort_by(|a, b| a.total_cmp(b));
+                    eprintln!("    {:?} breathing: {} frames, median {:.1} ms, worst {:.1} ms", x.segs[j].0, times.len(), times[times.len() / 2], times[times.len() - 1]);
+                }
             }
         }
     }
+}
+
+// ---------------------------------------------------------------- the calm band, without a tremble
+
+/// A frame of the red commands' chips as drawn (`radial::CHIPS_DRAWN`): each with its middle,
+/// size and how much it shows, and whose chips stand open then.
+type ChipFrame = (Option<Btn>, Vec<(Btn, f32, f32, f32, f32, bool)>, f32);
+
+/// Opens the ring of `kind` at `scale`, menu size `size`, graduated sizes `grad`, on a screen
+/// large enough for it, rests on Delay capture till its seconds are open, then sweeps the
+/// pointer along the commands' middle to Record, to GIF and back, at about 60 frames a
+/// second, resting a moment on each, and gives every frame's chips.
+fn red_chips_film(kind: radial::Kind, scale: f32, size: f32, grad: bool) -> (Overlay, Vec<ChipFrame>) {
+    let (w, h) = ((SW as f32 * scale) as i32, (SH as f32 * scale) as i32);
+    let shot = Shot { x: 0, y: 0, w, h, px: (0..w * h).flat_map(|i| [(i % 251) as u8, (i / w % 241) as u8, ((i * 7) % 239) as u8, 255]).collect() };
+    let mut o = Overlay::new(shot, scale, false, None, Vec::new(), vec![R { l: 0, t: 0, r: w, b: h }], COLORS[0], 5.0);
+    o.animate = true;
+    o.look.size = size;
+    o.look.grad = grad;
+    o.ring_kind = Some(kind);
+    let k = |v: i32| (v as f32 * scale) as i32;
+    select(&mut o, R { l: k(SEL.l), t: k(SEL.t), r: k(SEL.r), b: k(SEL.b) });
+    std::thread::sleep(std::time::Duration::from_millis(560));
+    o.tick();
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+    let p = act_at_mid(&o, Btn::Delay);
+    glide_to(&mut o, p);
+    for _ in 0..50 {
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        o.tick();
+    }
+    assert_eq!(o.ring.as_ref().unwrap().arc(), radial::Arc::Chips(Btn::Delay), "{kind:?}: the seconds are open");
+    let ang = |o: &Overlay, b: Btn| {
+        let r = o.ring.as_ref().unwrap();
+        r.act_angle(r.acts.iter().position(|x| *x == b).unwrap())
+    };
+    let mut film = Vec::new();
+    let mut words: std::collections::HashMap<String, [f32; 2]> = std::collections::HashMap::new();
+    let t0 = std::time::Instant::now();
+    let mut n = 0u32;
+    let mut frame_at = |o: &mut Overlay, film: &mut Vec<ChipFrame>, to: Option<(i32, i32)>| {
+        n += 1;
+        let due = std::time::Duration::from_micros(16_667 * n as u64);
+        if let Some(d) = due.checked_sub(t0.elapsed()) {
+            std::thread::sleep(d);
+        }
+        if let Some(p) = to {
+            o.mouse_move(p.0, p.1);
+        }
+        o.tick();
+        radial::CHIPS_DRAWN.with(|d| d.borrow_mut().clear());
+        radial::WORDS_DRAWN.with(|d| d.borrow_mut().clear());
+        o.compose(&mut buf, o.bounds());
+        let cmd = o.ring.as_ref().unwrap().opts.as_ref().and_then(|x| x.cmd);
+        let mid = radial::ARC_DRAWN.with(|d| d.get());
+        film.push((cmd, radial::CHIPS_DRAWN.with(|d| d.borrow_mut().drain(..).collect()), mid));
+        // (each icon where its word is, wherever the word's whole pixels fall)
+        radial::WORDS_DRAWN.with(|d| {
+            for (b, ix, iy, wx, wy) in d.borrow().iter() {
+                let k = [ix - wx, iy - wy];
+                let first = *words.entry(format!("{b:?}")).or_insert(k);
+                assert!((first[0] - k[0]).abs() < 0.01 && (first[1] - k[1]).abs() < 0.01, "{b:?}: its icon wobbles against its word: {first:?}, then {k:?}");
+            }
+        });
+    };
+    for (a, b) in [(Btn::Delay, Btn::Record), (Btn::Record, Btn::Gif), (Btn::Gif, Btn::Record), (Btn::Record, Btn::Delay)] {
+        let (a0, a1) = (ang(&o, a), ang(&o, b));
+        let d = o.ring.as_ref().unwrap().act_mid();
+        // (a hand going from one command to the next: about a fifth of a second, then resting)
+        for i in 1..=12 {
+            let p = polar(&o, a0 + (a1 - a0) * i as f32 / 12.0, d);
+            frame_at(&mut o, &mut film, Some(p));
+        }
+        for _ in 0..24 {
+            frame_at(&mut o, &mut film, None);
+        }
+        assert_eq!(o.ring.as_ref().unwrap().arc(), radial::Arc::Chips(b), "{kind:?}: {b:?} took the band over");
+    }
+    (o, film)
+}
+
+/// From one red command to the next the band of seconds stays open and only moves over: the
+/// "now" dot and the seconds chips never tremble. Every chip is drawn once where it is (never
+/// two copies of it a little apart, cross-fading), at its own size and distance from the
+/// middle the whole way, its angle only ever going one way at a step no larger than the
+/// arc's own, and the chips that stand open never go back and forth between two commands.
+/// At 100 % and 200 %, menu sizes 60, 100 and 150 %, graduated sizes on and off, both rings.
+#[test]
+fn from_one_red_command_to_the_next_the_seconds_do_not_tremble() {
+    if !DELAYS {
+        return;
+    }
+    let _cfg = config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for kind in [radial::Kind::One, radial::Kind::Two] {
+        for (scale, size, grad) in [(1.0f32, 1.0f32, false), (2.0, 1.0, true), (2.0, 0.6, false), (1.0, 1.5, true), (2.0, 1.5, false), (1.0, 0.6, true)] {
+            let what = format!("{kind:?} at {}%, menu {}%, graduated {grad}", scale * 100.0, size * 100.0);
+            let (o, film) = red_chips_film(kind, scale, size, grad);
+            let r = o.ring.as_ref().unwrap();
+            let (cx, cy) = (r.cx as f32, r.cy as f32);
+            // (whose chips stand open: in order, never back to one just left)
+            let mut seq: Vec<Btn> = Vec::new();
+            for (c, _, _) in &film {
+                if let Some(c) = c {
+                    if seq.last() != Some(c) {
+                        seq.push(*c);
+                    }
+                }
+            }
+            assert_eq!(seq, vec![Btn::Delay, Btn::Record, Btn::Gif, Btn::Record, Btn::Delay], "{what}: the chips went back and forth");
+            // every frame: each chip drawn once, wholly, where (angle, distance) and how large
+            let chips = [Btn::Now, Btn::Secs(3), Btn::Secs(5), Btn::Secs(10)];
+            let mut at: Vec<Vec<(f32, f32, f32)>> = Vec::new();
+            for (f, (_, drawn, _)) in film.iter().enumerate() {
+                at.push(chips.iter().map(|b| {
+                    let seen: Vec<_> = drawn.iter().filter(|d| d.0 == *b && d.4 > 0.02).collect();
+                    assert!(!seen.is_empty(), "{what}, frame {f}: {b:?} is not drawn");
+                    // one picture of it, not two a little apart
+                    for p in &seen {
+                        for q in &seen {
+                            assert!((p.1 - q.1).hypot(p.2 - q.2) < 0.25 && (p.3 - q.3).abs() < 0.05, "{what}, frame {f}: {b:?} drawn twice, apart: {seen:?}");
+                        }
+                    }
+                    let al: f32 = seen.iter().map(|d| d.4).sum::<f32>().min(1.0);
+                    assert!(al > 0.98, "{what}, frame {f}: {b:?} shows only {al}");
+                    let (x, y) = (seen[0].1 - cx, seen[0].2 - cy);
+                    (y.atan2(x).to_degrees(), x.hypot(y), seen[0].3)
+                }).collect());
+            }
+            // from one command to the next: each chip goes one way, at the same pace as its
+            // arc (no step out of turn), never in or out, never larger or smaller
+            let turn = |a: f32, b: f32| (b - a + 540.0).rem_euclid(360.0) - 180.0;
+            let starts: Vec<usize> = (1..film.len()).filter(|f| film[*f].0 != film[f - 1].0).chain([film.len()]).collect();
+            for w in starts.windows(2) {
+                let (f0, f1) = (w[0], w[1]);
+                let arc_all: f32 = (f0..f1).map(|f| turn(film[f - 1].2, film[f].2).abs()).sum();
+                for (j, b) in chips.iter().enumerate() {
+                    let all: f32 = (f0..f1).map(|f| turn(at[f - 1][j].0, at[f][j].0).abs()).sum();
+                    let way = turn(at[f0 - 1][j].0, at[f1 - 1][j].0);
+                    assert!((all - way.abs()).abs() < 0.05, "{what}, frames {f0}..{f1}: {b:?} went back and forth: {all} for {way}");
+                    for f in f0..f1 {
+                        let (step, arc) = (turn(at[f - 1][j].0, at[f][j].0).abs(), turn(film[f - 1].2, film[f].2).abs());
+                        let pace = if arc_all > 0.01 { arc * all / arc_all } else { 0.0 };
+                        assert!((step - pace).abs() < 0.1 + 0.1 * pace, "{what}, frame {f}: {b:?} steps {step} degrees, its arc's pace {pace}");
+                        let ((_, d0, s0), (_, d, s)) = (at[f - 1][j], at[f][j]);
+                        assert!((d - d0).abs() < 0.3 * scale, "{what}, frame {f}: {b:?} moves {} px in or out", d - d0);
+                        assert!((s - s0).abs() < 0.02 * s0, "{what}, frame {f}: {b:?} changes size {s0} to {s}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Pointed at, each of the seconds on the rings has the soft red glow that breathes round the
+/// "now" dot: only the one pointed at, anew for each, also reached by the keys; none without
+/// motion. It breathes: the pixels round it change from one moment to the next.
+#[test]
+fn the_seconds_on_the_rings_breathe_as_the_now_dot_does() {
+    if !DELAYS {
+        return;
+    }
+    let _cfg = config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for kind in [radial::Kind::One, radial::Kind::Two] {
+        let mut o = open_with_frames(Some(kind));
+        let p = act_at_mid(&o, Btn::Delay);
+        glide_to(&mut o, p);
+        frames_for(&mut o, 700, |_| {});
+        let x = o.ring.as_ref().unwrap().opts.clone().expect("the seconds are open");
+        let rm = o.ring.as_ref().unwrap().opts_mid().unwrap();
+        let mut was = None;
+        for (j, (b, a0, a1)) in x.segs.iter().enumerate() {
+            let at = polar(&o, (a0 + a1) / 2.0, rm);
+            glide_to(&mut o, at);
+            o.tick();
+            let beat = o.ring.as_ref().unwrap().beat();
+            assert_eq!(beat.map(|p| p.0), Some(j), "{kind:?}: {b:?} breathes");
+            assert!(beat.map(|p| p.1) != was, "{kind:?}: {b:?} breathes from its own moment");
+            was = beat.map(|p| p.1);
+            if j == 2 {
+                // (the pixels round it, now and half a breath later)
+                let near = |f: &[u8]| -> Vec<u8> {
+                    (at.1 - 30..at.1 + 30).flat_map(|y| (at.0 - 30..at.0 + 30).flat_map(move |x| f[((y * SW + x) * 4) as usize..][..3].to_vec())).collect()
+                };
+                let f0 = frame(&o);
+                frames_for(&mut o, 550, |_| {});
+                let f1 = frame(&o);
+                assert!(near(&f0) != near(&f1), "{kind:?}: the glow round 5 s does not breathe");
+                assert_eq!(o.ring.as_ref().unwrap().beat().map(|p| p.0), Some(j));
+            }
+        }
+        // the keys: the glow goes with them
+        o.chips_focus(1);
+        assert_eq!(o.ring.as_ref().unwrap().beat().map(|p| p.0), Some(1), "{kind:?}: reached by the keys");
+        // without motion: none
+        let mut o = open_with_frames(Some(kind));
+        o.animate = false;
+        let p = act_at_mid(&o, Btn::Delay);
+        glide_to(&mut o, p);
+        frames_for(&mut o, 700, |_| {});
+        let x = o.ring.as_ref().unwrap().opts.clone().expect("the seconds are open");
+        let rm = o.ring.as_ref().unwrap().opts_mid().unwrap();
+        let at = polar(&o, (x.segs[1].1 + x.segs[1].2) / 2.0, rm);
+        glide_to(&mut o, at);
+        o.tick();
+        assert_eq!(o.ring.as_ref().unwrap().beat(), None, "{kind:?}: no glow without motion");
+    }
+}
+
+/// The toolbar's row of seconds matches the rings: "now" is the same solid red dot (no camera,
+/// film or GIF icon), and the dot and the seconds have the same breathing glow when pointed
+/// at or reached by the keys, none without motion. Lying and standing, the row opening below,
+/// above and to either side, at 100 % and 200 %.
+#[test]
+fn the_toolbars_seconds_match_the_rings() {
+    if !DELAYS {
+        return;
+    }
+    let _cfg = config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for scale in [1.0f32, 2.0] {
+        for side in [Side::Below, Side::Above, Side::Right, Side::Left] {
+            let what = format!("{side:?} at {}%", scale * 100.0);
+            let (w, h) = ((SW as f32 * scale) as i32, (SH as f32 * scale) as i32);
+            let shot = Shot { x: 0, y: 0, w, h, px: (0..w * h).flat_map(|i| [(i % 251) as u8, (i / w % 241) as u8, ((i * 7) % 239) as u8, 255]).collect() };
+            let mut o = Overlay::new(shot, scale, false, None, Vec::new(), vec![R { l: 0, t: 0, r: w, b: h }], COLORS[0], 5.0);
+            o.animate = true;
+            o.bar_side = Some(side);
+            let k = |v: i32| (v as f32 * scale) as i32;
+            select(&mut o, R { l: k(500), t: k(250), r: k(1100), b: k(750) });
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            let mut draw = |o: &Overlay| {
+                o.compose(&mut buf, o.bounds());
+                buf.clone()
+            };
+            let ticks = |o: &mut Overlay, n: usize| {
+                for _ in 0..n {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    o.tick();
+                }
+            };
+            let _ = o.key_down(Key::Letter(b'D'), true, false);
+            ticks(&mut o, 30);
+            assert_eq!(o.row_cmd, Some(Btn::Delay), "{what}");
+            let row = o.row_layout().expect("the row of seconds");
+            assert_eq!(row.vertical, matches!(side, Side::Right | Side::Left), "{what}");
+            // "now": the red dot, wholly red in its middle (the camera was lines on glass)
+            let p = spot(&o, Btn::Now);
+            let f = draw(&o);
+            let px = f[((p.1 * w + p.0) * 4) as usize..][..3].to_vec();
+            assert_eq!(px, vec![(RED & 255) as u8, (RED >> 8 & 255) as u8, (RED >> 16) as u8], "{what}: now is the red dot");
+            // pointed at, each breathes from its own moment
+            for (j, b) in [Btn::Now, Btn::Secs(3), Btn::Secs(5), Btn::Secs(10)].into_iter().enumerate() {
+                let q = spot(&o, b);
+                o.mouse_move(q.0, q.1);
+                o.mouse_move(q.0 + 1, q.1);
+                ticks(&mut o, 12);
+                draw(&o);
+                assert_eq!(o.row_beat.get().map(|p| p.0), Some(j), "{what}: {b:?} breathes");
+                assert!(o.animating(), "{what}: frames come while it breathes");
+                if j == 2 {
+                    let r = (24.0 * scale) as i32;
+                    let near = |f: &[u8]| -> Vec<u8> { (q.1 - r..q.1 + r).flat_map(|y| (q.0 - r * 2..q.0 + r * 2).flat_map(move |x| f[((y * w + x) * 4) as usize..][..3].to_vec())).collect() };
+                    let f0 = draw(&o);
+                    ticks(&mut o, 55);
+                    let f1 = draw(&o);
+                    assert!(near(&f0) != near(&f1), "{what}: the glow round 5 s does not breathe");
+                }
+            }
+            // the keys: the one they reach
+            o.chips_focus(3);
+            draw(&o);
+            assert_eq!(o.row_beat.get().map(|p| p.0), Some(3), "{what}: reached by the keys");
+            // without motion: none
+            o.animate = false;
+            draw(&o);
+            assert_eq!(o.row_beat.get(), None, "{what}: no glow without motion");
+        }
+    }
+}
+
+/// Frames of the red commands' seconds at 60 a second, on the film's clock, for a filmstrip
+/// (run alone: `SKYSHOT_STRIP_DIR=folder cargo test --release calm_band_strip -- --ignored
+/// --exact`): on both rings at 200 % the pointer goes from Delay capture to Record to GIF,
+/// then rests on 5 s; on the toolbar it rests on "now", then on 5 s. Made-up screen only.
+#[test]
+#[ignore]
+fn calm_band_strip() {
+    let Ok(dir) = std::env::var("SKYSHOT_STRIP_DIR") else { return };
+    use crate::ui::anim::set_film_time;
+    let (w, h) = (3840, 2160);
+    let mut t = 0u64;
+    let mut step = |o: &mut Overlay, to: Option<(i32, i32)>| {
+        t += 16_667;
+        set_film_time(Some(t));
+        if let Some(p) = to {
+            o.mouse_move(p.0, p.1);
+        }
+        o.tick();
+    };
+    let save = |o: &Overlay, name: &str, k: usize, b: R| {
+        let mut f = vec![0u8; (w * h * 4) as usize];
+        o.compose(&mut f, o.bounds());
+        let full = Shot { x: 0, y: 0, w, h, px: f };
+        if let Some(d) = output::crop(&full, b.l, b.t, b.r, b.b, &[]).as_ref().and_then(output::encode_png) {
+            let _ = std::fs::write(format!("{dir}/{name}-{k:03}.png"), d);
+        }
+    };
+    let new = || {
+        let shot = Shot { x: 0, y: 0, w, h, px: (0..w * h).flat_map(|i| { let (x, y) = (i % w, i / w); [(60 + x / 40 % 2 * 40) as u8, (70 + y / 40 % 2 * 30) as u8, (90 + (x / 40 + y / 40) % 2 * 50) as u8, 255] }).collect() };
+        let mut o = Overlay::new(shot, 2.0, false, None, Vec::new(), vec![R { l: 0, t: 0, r: w, b: h }], COLORS[0], 5.0);
+        o.animate = true;
+        o
+    };
+    set_film_time(Some(0));
+    for kind in [radial::Kind::One, radial::Kind::Two] {
+        let name = if kind == radial::Kind::One { "ring1" } else { "ring2" };
+        let mut o = new();
+        o.ring_kind = Some(kind);
+        select(&mut o, R { l: 1000, t: 500, r: 2000, b: 1200 });
+        for _ in 0..40 {
+            step(&mut o, None);
+        }
+        let p = act_at_mid(&o, Btn::Delay);
+        let from = o.mouse;
+        for k in 1..=6 {
+            step(&mut o, Some((from.0 + (p.0 - from.0) * k / 6, from.1 + (p.1 - from.1) * k / 6)));
+        }
+        for _ in 0..50 {
+            step(&mut o, None);
+        }
+        let ext = o.ring_extent().unwrap();
+        let b = R { l: ext.l - 20, t: ext.t - 20, r: ext.r + 20, b: ext.b + 20 };
+        let ang = |o: &Overlay, c: Btn| {
+            let r = o.ring.as_ref().unwrap();
+            r.act_angle(r.acts.iter().position(|x| *x == c).unwrap())
+        };
+        let mut k = 0;
+        for (a, c) in [(Btn::Delay, Btn::Record), (Btn::Record, Btn::Gif)] {
+            let (a0, a1, d) = (ang(&o, a), ang(&o, c), o.ring.as_ref().unwrap().act_mid());
+            for i in 1..=12 {
+                let q = polar(&o, a0 + (a1 - a0) * i as f32 / 12.0, d);
+                step(&mut o, Some(q));
+                save(&o, &format!("{name}-move"), k, b);
+                k += 1;
+            }
+            for _ in 0..18 {
+                step(&mut o, None);
+                save(&o, &format!("{name}-move"), k, b);
+                k += 1;
+            }
+        }
+        // resting on 5 s: its glow breathes (every 6th frame, 1.1 s)
+        let x = o.ring.as_ref().unwrap().opts.clone().unwrap();
+        let q = polar(&o, (x.segs[2].1 + x.segs[2].2) / 2.0, o.ring.as_ref().unwrap().opts_mid().unwrap());
+        step(&mut o, Some(q));
+        for k in 0..66 {
+            step(&mut o, None);
+            if k % 6 == 0 {
+                save(&o, &format!("{name}-glow5"), k / 6, b);
+            }
+        }
+    }
+    // the toolbar at 200 %: its row of seconds, "now" and 5 s pointed at
+    for side in [Side::Below, Side::Right] {
+        let name = if side == Side::Below { "bar-below" } else { "bar-right" };
+        let mut o = new();
+        o.bar_side = Some(side);
+        select(&mut o, R { l: 1000, t: 500, r: 2000, b: 1200 });
+        let _ = o.key_down(Key::Letter(b'D'), true, false);
+        for _ in 0..30 {
+            step(&mut o, None);
+        }
+        let (bar, row) = (o.layout().unwrap().rect, o.row_layout().unwrap().rect);
+        let b = R { l: bar.l.min(row.l) - 40, t: bar.t.min(row.t) - 40, r: bar.r.max(row.r) + 40, b: bar.b.max(row.b) + 40 };
+        for (c, tag) in [(Btn::Now, "now"), (Btn::Secs(5), "5s")] {
+            let q = spot(&o, c);
+            step(&mut o, Some(q));
+            step(&mut o, Some((q.0 + 1, q.1)));
+            for k in 0..66 {
+                step(&mut o, None);
+                if k % 6 == 0 {
+                    save(&o, &format!("{name}-{tag}"), k / 6, b);
+                }
+            }
+        }
+    }
+    set_film_time(None);
 }

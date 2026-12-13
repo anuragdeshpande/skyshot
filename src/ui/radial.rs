@@ -266,9 +266,20 @@ const LINGER: f32 = 0.2;
 const PASS: f32 = 0.13;
 
 /// "Now", the first of the seconds: how large its dot is (units; a recording's is 5) and how
-/// long one breath of its glow takes while it is pointed at (s).
-const NOW_DOT: f32 = 6.0;
+/// long one breath of its glow takes while it is pointed at (s), as round the seconds after it.
+pub const NOW_DOT: f32 = 6.0;
 const NOW_BEAT: f32 = 1.1;
+
+#[cfg(test)]
+thread_local! {
+    /// For the tests: every chip of the red commands as drawn in the last frames (its choice,
+    /// its middle x and y, its size, how much it shows, whether its arc is the live one).
+    pub static CHIPS_DRAWN: std::cell::RefCell<Vec<(Btn, f32, f32, f32, f32, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// And where each one's icon and word were drawn (icon x, y; word x, y).
+    pub static WORDS_DRAWN: std::cell::RefCell<Vec<(Btn, f32, f32, f32, f32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// And the middle of the open arc as drawn with them (degrees).
+    pub static ARC_DRAWN: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+}
 
 /// The ring that comes back after a drawn mark is put where it covers none of the mark: its
 /// disc is counted this much wider than the band of commands, and it stays this far from the
@@ -459,8 +470,9 @@ pub struct Ring {
     anchor: Option<(f32, f32)>,
     /// The commands were last sent out (`step_out`).
     stepped: bool,
-    /// Since when "now", the first of the seconds, is pointed at: its dot breathes.
-    pulse: Option<Instant>,
+    /// Which of the seconds ("now" or one of the others) is pointed at, and since when: a glow
+    /// breathes round it.
+    pulse: Option<(usize, Instant)>,
     pub look: Look,
     /// The most used command, lit when the ring opens ("Favourite under pointer").
     pub fav: Option<Slot>,
@@ -843,6 +855,12 @@ impl Ring {
         self.sub.go(if up { 1.0 } else { 0.0 }, if up { SUB } else { SUB / 1.7 }, anim);
     }
 
+    /// For the tests: which of the seconds a glow breathes round, and since when.
+    #[cfg(test)]
+    pub fn beat(&self) -> Option<(usize, Instant)> {
+        self.pulse
+    }
+
     /// For the tests: whether the arc of tools (with a tool's options) and an arc of chips
     /// are drawn now.
     #[cfg(test)]
@@ -1201,6 +1219,28 @@ fn secs_words(cmd: Btn, chip: Btn) -> (String, String) {
     (act_words(cmd, false).0.to_string(), sub)
 }
 
+/// The soft red glow that breathes round one of the seconds pointed at, about once a second,
+/// from `at` on: round its dot (`dot`, radius `hw`), or round its icon and word (`hw`, `hh`:
+/// half its width and height). The same on the rings and in the toolbar's row.
+#[allow(clippy::too_many_arguments)]
+pub fn beat_glow(pm: &mut PixmapMut, x: f32, y: f32, hw: f32, hh: f32, dot: bool, at: Instant, sc: f32, al: f32) {
+    let k = 0.5 - 0.5 * (crate::ui::anim::since(at).as_secs_f32() * std::f32::consts::TAU / NOW_BEAT).cos();
+    for (grow, a) in [(5.5, 26.0), (3.6, 44.0), (1.8, 70.0)] {
+        let (g, a) = (grow * sc * (0.45 + 0.55 * k), (a * (0.25 + 0.75 * k) * al) as u8);
+        if dot {
+            fill_circle(pm, x, y, hw + g, lit_colors(true).1, a);
+        } else {
+            stroke_rrect(pm, x - hw - g / 2.0, y - hh - g / 2.0, 2.0 * hw + g, 2.0 * hh + g, hh.min(hw) + g / 2.0, g, lit_colors(true).1, a);
+        }
+    }
+}
+
+/// Whether two sets of chips look the same (the seconds of the three in red): one in place
+/// of the other moves over as it is, instead of cross-fading (`draw_ring`).
+fn same_chips(a: &Opts, b: &Opts) -> bool {
+    a.cmd.is_some() && b.cmd.is_some() && a.segs.len() == b.segs.len() && a.segs.iter().zip(&b.segs).all(|(x, y)| x.0 == y.0 && (x.0 == Btn::Now || chip_face(x.0, a.cmd) == chip_face(y.0, b.cmd)))
+}
+
 /// Whether `b` is one of the commands in red.
 fn red(b: Btn) -> bool {
     matches!(b, Btn::Record | Btn::Gif | Btn::Delay | Btn::Close)
@@ -1263,12 +1303,23 @@ impl Ring {
 
     /// The keys reach choice `k` of the chips that stand open (opened by the command's key):
     /// Left and Right go on from it, Enter runs it, Esc and Up go back to the command.
-    pub(super) fn focus_chip(&mut self, k: usize, mouse: (i32, i32)) {
+    pub(super) fn focus_chip(&mut self, k: usize, mouse: (i32, i32), anim: bool) {
         if let Some(n) = self.opts.as_ref().filter(|o| o.cmd.is_some()).map(|o| o.segs.len()) {
             self.hover = Some(Slot::Opt(k.min(n.saturating_sub(1))));
             self.kb = true;
             self.origin = mouse;
+            self.beat_on(anim, crate::ui::anim::now());
         }
+    }
+
+    /// The glow round the seconds pointed at (or reached by the keys): it breathes from the
+    /// moment one of them is, anew for each; none with less motion asked for.
+    fn beat_on(&mut self, anim: bool, now: Instant) {
+        let on = match (self.hover, self.opts.as_ref()) {
+            (Some(Slot::Opt(j)), Some(o)) if anim && o.segs.get(j).map_or(false, |s| matches!(s.0, Btn::Now | Btn::Secs(_))) => Some(j),
+            _ => None,
+        };
+        self.pulse = on.map(|j| self.pulse.filter(|p| p.0 == j).unwrap_or((j, now)));
     }
 
     /// A name on the ring as a picture, made once and kept (by its size and colour: the
@@ -2071,13 +2122,8 @@ impl Overlay {
             (Some(Slot::Act(i)), Some(o)) if o.cmd.is_some() && o.owner != i && chipped(r.acts[i]) && !r.kb && r.dist > DEAD_OUT && r.rested != Some(2000 + i) => Some(r.acts[i]),
             _ => None,
         };
-        // ("now" pointed at: its dot breathes from this moment on)
-        let on_now = anim && matches!((r.hover, r.opts.as_ref()), (Some(Slot::Opt(j)), Some(o)) if o.segs.get(j).map_or(false, |s| s.0 == Btn::Now));
-        if !on_now {
-            r.pulse = None;
-        } else if r.pulse.is_none() {
-            r.pulse = Some(now);
-        }
+        // (one of the seconds pointed at: a glow breathes round it from this moment on)
+        r.beat_on(anim, now);
         // Moving off a tool's options (to a tool without any, or to a command) shuts them.
         let keep_opts = match (r.hover, r.opts.as_ref()) {
             (_, None) => true,
@@ -3269,13 +3315,29 @@ impl Overlay {
         // much longer or shorter than their own arc it is)
         let swap_q = r.swap_q();
         let rides = |o: &Opts, arc: &(f32, f32, f32)| Some(((arc.0 + arc.1) / 2.0, (arc.1 - arc.0) / o.span.max(1.0)));
+        // (from one red command to the next the chips are the same: none fades, nor travels,
+        // nor pops; each rides the arc once, from where the old one lay to its own place, so
+        // nothing trembles. `calm`: the old ones, where they ride, and how far it has come)
+        let calm = match (r.faded.as_ref().filter(|_| swap_q < 1.0), opt_sets.last()) {
+            // (how far, read off the arc as drawn: the chips keep to their glass exactly)
+            (Some((old, _)), Some((o, q, arc, true))) if same_chips(old, o) => o.was.map(|(w0, w1, _)| {
+                let wm = (w0 + w1) / 2.0;
+                let t = if *q >= 1.0 && (o.mid - wm).abs() > 0.01 { ((arc.0 + arc.1) / 2.0 - wm) / (o.mid - wm) } else { crate::ui::anim::ease_in_out(swap_q) };
+                (old, (wm, (w1 - w0) / old.span.max(1.0)), t.clamp(0.0, 1.0))
+            }),
+            _ => None,
+        };
+        #[cfg(test)]
+        if let Some((_, _, arc, true)) = opt_sets.last() {
+            ARC_DRAWN.with(|d| d.set((arc.0 + arc.1) / 2.0));
+        }
         let mut shown: Vec<(&Opts, f32, f32, bool, f32, Option<(f32, f32)>)> = Vec::new();
-        if let (Some((old, _)), Some((_, q, arc, true))) = (r.faded.as_ref().filter(|_| swap_q < 1.0), opt_sets.last()) {
+        if let (Some((old, _)), Some((_, q, arc, true)), None) = (r.faded.as_ref().filter(|_| swap_q < 1.0), opt_sets.last(), calm) {
             shown.push((old, *q, arc.2, false, 1.0 - swap_q, rides(old, arc)));
         }
         for (o, q, arc, live) in &opt_sets {
             let own = *live && o.was.is_some();
-            shown.push((*o, *q, arc.2, *live, if own { swap_q } else { 1.0 }, if own { rides(o, arc) } else { None }));
+            shown.push((*o, *q, arc.2, *live, if own && calm.is_none() { swap_q } else { 1.0 }, if own { rides(o, arc) } else { None }));
         }
         for (o, q, r1, live, part, ride) in &shown {
             let (c0, c1) = r.radii_of(o.cmd.is_some());
@@ -3283,13 +3345,23 @@ impl Overlay {
             // (with graduated sizes: a tool's options on the compact ring are the smallest
             // step, its seconds a step under the commands)
             let os = if o.cmd.is_some() { g.sd } else { g.so };
-            for (j, (b, a0, a1)) in o.segs.iter().enumerate() {
+            for (j, seg) in o.segs.iter().enumerate() {
+                let (b, a0, a1) = (&seg.0, &seg.1, &seg.2);
                 let l = r.opt_part(j, *q, *r1) * part;
                 if l < 0.05 {
                     continue;
                 }
                 let along = |a: f32| ride.map(|(mid, k)| mid + (a - o.mid) * k).unwrap_or(a);
-                let (a0, a1) = (&along(*a0), &along(*a1));
+                let (mut a0, mut a1) = (along(*a0), along(*a1));
+                // (calm: each goes from where its old one lay to its own place, as the arc does)
+                if let Some((was, (wm, kw), t)) = calm.filter(|_| *live) {
+                    if let Some((_, b0, b1)) = was.segs.get(j) {
+                        let from = |b: f32| wm + (b - was.mid) * kw;
+                        a0 = from(*b0) + (seg.1 - from(*b0)) * t;
+                        a1 = from(*b1) + (seg.2 - from(*b1)) * t;
+                    }
+                }
+                let (a0, a1) = (&a0, &a1);
                 let lit = *live && r.hover == Some(Slot::Opt(j));
                 let (x, y) = place((a0 + a1) / 2.0, rm, l, false);
                 let s = (0.4 + 0.6 * pop(l)) * os;
@@ -3310,13 +3382,12 @@ impl Overlay {
                             // recording's. Pointed at, a soft glow breathes round it about
                             // once a second (not with less motion asked for: `pulse`).
                             let rad = NOW_DOT * sc * s * if lit { 1.12 } else { 1.0 };
-                            if let Some(at) = r.pulse.filter(|_| lit) {
-                                let k = 0.5 - 0.5 * (crate::ui::anim::since(at).as_secs_f32() * std::f32::consts::TAU / NOW_BEAT).cos();
-                                for (grow, a) in [(5.5, 26.0), (3.6, 44.0), (1.8, 70.0)] {
-                                    fill_circle(pm, x, y, rad + grow * sc * (0.45 + 0.55 * k), lit_colors(true).1, (a * (0.25 + 0.75 * k) * al) as u8);
-                                }
+                            if let Some((_, at)) = r.pulse.filter(|p| lit && p.0 == j) {
+                                beat_glow(pm, x, y, rad, rad, true, at, sc, al);
                             }
                             fill_circle(pm, x, y, rad, RED, (255.0 * al) as u8);
+                            #[cfg(test)]
+                            CHIPS_DRAWN.with(|d| d.borrow_mut().push((*b, x, y, rad, al, *live)));
                             continue;
                         }
                         if word.is_empty() {
@@ -3328,10 +3399,23 @@ impl Overlay {
                         let (tw, th) = text::measure(&word, Font::Small, ts);
                         let isz = size * ts * (s / os) * if lit { 1.12 } else { 1.0 };
                         let top = y - (size * ts + 1.0 * sc + th as f32) / 2.0;
-                        icon_alpha(pm, icon, x, top + size * ts / 2.0, isz, rgb, al, -90.0);
+                        // (the word lies on whole pixels, and its icon goes with it: moving
+                        // round the ring, the two never wobble apart)
+                        let (wx, wy) = (x - tw as f32 / 2.0, top + size * ts + 1.0 * sc);
+                        let (dx, dy) = (wx.round() - wx, wy.round() - wy);
+                        // (pointed at, the seconds' glow breathes round it as "now"'s does, round
+                        // where it truly is)
+                        if let Some((_, at)) = r.pulse.filter(|p| red && lit && p.0 == j) {
+                            beat_glow(pm, x, y, (size * ts).max(tw as f32) / 2.0 + sc, (y - top) + sc, false, at, sc, al);
+                        }
+                        icon_alpha(pm, icon, x + dx, top + size * ts / 2.0 + dy, isz, rgb, al, -90.0);
+                        #[cfg(test)]
+                        CHIPS_DRAWN.with(|d| d.borrow_mut().push((*b, x, y, isz, al, *live)));
+                        #[cfg(test)]
+                        WORDS_DRAWN.with(|d| d.borrow_mut().push((*b, x + dx, top + size * ts / 2.0 + dy, wx.round(), wy.round())));
                         if al > 0.3 {
                             // (lit, the word is in the ink of its tile, red under the three in red)
-                            text::draw(pm.data_mut(), w, h, (x - tw as f32 / 2.0).round() as i32, (top + size * ts + 1.0 * sc).round() as i32, &word, Font::Small, if lit { lit_ink(red) } else { ink() }, (al * 255.0) as u8, ts);
+                            text::draw(pm.data_mut(), w, h, wx.round() as i32, wy.round() as i32, &word, Font::Small, if lit { lit_ink(red) } else { ink() }, (al * 255.0) as u8, ts);
                         }
                     }
                     Btn::Back(k) => {
