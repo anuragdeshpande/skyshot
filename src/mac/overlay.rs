@@ -585,7 +585,7 @@ fn perform(act: Action) {
         Action::Copy => {
             // (the overlay stays, with the selection and its marks, until the copy is done)
             // (see-through pixels are kept: a PNG with alpha on the pasteboard)
-            let Some(Made { img, clear, k, .. }) = made() else { return not_made() };
+            let Some(Made { img, clear, k, from, .. }) = made() else { return not_made() };
             let keep = config::get().toasts.then(|| img.clone());
             let copied = if clear { copy_clear(&img, k) } else { copy_out(img, k) };
             if !copied {
@@ -597,7 +597,10 @@ fn perform(act: Action) {
             close();
             config::count(config::Counted::Shot);
             crate::sound::play(crate::sound::Sound::Shutter);
-            // (the thumbnail of what was copied, in place of a note)
+            // (the thumbnail of what was copied, in place of a note, flying in from where it was seen)
+            if keep.is_some() {
+                super::fly::fly_from(from);
+            }
             match keep {
                 Some(img) if clear => super::thumb::show_clear(img, k, "Copied"),
                 Some(img) => super::thumb::show(img, k, "Copied"),
@@ -657,7 +660,7 @@ fn perform(act: Action) {
             });
         }
         Action::Pin => {
-            let Some(Made { img, clear, x, y, k }) = made() else {
+            let Some(Made { img, clear, x, y, k, .. }) = made() else {
                 super::log("pin: nothing made");
                 return not_made();
             };
@@ -681,7 +684,7 @@ fn perform(act: Action) {
             // (made before the question where to: a picture too large for its backdrop is said
             // at once, and nothing is asked)
             // (the overlay stays, with the selection and its marks, until the file is written)
-            let Some(Made { img, clear, k, .. }) = made() else { return not_made() };
+            let Some(Made { img, clear, k, from, .. }) = made() else { return not_made() };
             // Straight into the folder chosen in the panel, under the next free number; or
             // where the save dialog says. (Cancelled there: back to the picture, nothing lost.)
             let ext = if act == Action::SavePdf { "pdf" } else { "png" };
@@ -718,6 +721,9 @@ fn perform(act: Action) {
                 close();
                 config::count(config::Counted::Shot);
                 crate::sound::play(crate::sound::Sound::Shutter);
+                if config::get().toasts {
+                    super::fly::fly_from(from);
+                }
                 if config::get().toasts && ext == "png" && clear {
                     super::thumb::show_clear(img, k, "Saved");
                 } else if config::get().toasts && ext == "png" {
@@ -872,14 +878,17 @@ fn selected_plain() -> Option<output::Image> {
 /// What goes out of the overlay (copied, saved, pinned, printed), made once (`picture_out`):
 /// the picture with its marks, wearing its backdrop or a window's shadow; whether it keeps
 /// see-through pixels (`clear`: copied and saved as a PNG with alpha, pinned so, laid on white
-/// only for paper and a PDF); where its top-left corner lies on the screen (points); and the
-/// screen's pixels to the point.
+/// only for paper and a PDF); where its top-left corner lies on the screen (points); the
+/// screen's pixels to the point; and where it was seen on the screen (points), for its card to
+/// fly in from: a picture shown smaller flies from there at the size it was seen (`shown_out`),
+/// though what goes out keeps its full size.
 struct Made {
     img: output::Image,
     clear: bool,
     x: f64,
     y: f64,
     k: f64,
+    from: [f64; 4],
 }
 
 fn made() -> Option<Made> {
@@ -895,7 +904,9 @@ fn made() -> Option<Made> {
         let pad = if ov.backdrop.is_none() && ov.shaped() { ((img.w as i32 - (s.r.min(ov.shot.w) - s.l.max(0))) / 2).max(0) } else { ov.outset() };
         let k = h.screen.scale;
         let (l, t) = (s.l.max(0) - pad, s.t.max(0) - pad);
-        Some(Made { clear: ov.clear(), img, x: h.screen.x + l as f64 / k, y: h.screen.y + t as f64 / k, k })
+        let (x, y) = (h.screen.x + l as f64 / k, h.screen.y + t as f64 / k);
+        let from = ov.shown_out().map(|r| [h.screen.x + r.l as f64 / k, h.screen.y + r.t as f64 / k, r.w() as f64 / k, r.h() as f64 / k]).unwrap_or([x, y, img.w as f64 / k, img.h as f64 / k]);
+        Some(Made { clear: ov.clear(), img, x, y, k, from })
     })
 }
 

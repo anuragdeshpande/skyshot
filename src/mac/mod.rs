@@ -9,6 +9,7 @@ pub mod ffi;
 pub mod files;
 pub mod history;
 pub mod markup;
+pub mod fly;
 pub mod flyout;
 pub mod overlay;
 pub mod rec;
@@ -500,6 +501,7 @@ pub fn dispatch(kind: Kind, ev: Ev) {
         Kind::Welcome => welcome::event(ev),
         Kind::Pinned(id) => pin::event(id, ev),
         Kind::Thumb => thumb::event(ev),
+        Kind::Flight => thumb::fly_event(ev),
         Kind::Trim => trim::event(ev),
         Kind::Pick => pick::event(ev),
         Kind::Print => print::event(ev),
@@ -681,6 +683,7 @@ pub fn full_save() {
     if ok {
         config::count(config::Counted::Shot);
         crate::sound::play(crate::sound::Sound::Shutter);
+        fly::fly_from([screen.x, screen.y, screen.w, screen.h]);
         thumb::show(img, screen.scale, "Saved");
     } else {
         crate::sound::play(crate::sound::Sound::Error);
@@ -1342,6 +1345,12 @@ fn tests(args: &[String]) {
                 welcome::close();
                 quit();
             });
+        }
+        // `SKYSHOT_CARD_FLIGHT_TEST=1` (with `SKYSHOT_PASTEBOARD`): an area copied from the
+        // overlay, and its card's picture flying in from it; the log says where the flying
+        // window starts and ends and whether it is kept out of captures (see fly.rs).
+        if test_env("SKYSHOT_CARD_FLIGHT_TEST").is_some() {
+            fly::live_test();
         }
         if test_env("SKYSHOT_RCLICK_TEST").is_some() {
             later(1.0, || {

@@ -45,7 +45,8 @@ pub fn repeat_area() {
     }
     let Some(img) = output::crop(&shot, l, t, r, b, &[]) else { return };
     super::log(&format!("quick: the last area again, {} x {} px", img.w, img.h));
-    deliver(img, screen.scale);
+    let k = screen.scale;
+    deliver(img, k, [screen.x + l as f64 / k, screen.y + t as f64 / k, (r - l) as f64 / k, (b - t) as f64 / k]);
 }
 
 /// The window in front (of the app in front, not Skyshot), as it is on the screen.
@@ -70,7 +71,7 @@ pub fn active_window() {
         let img = output::Image { w: w as u32, h: h as u32, px };
         let k = w as f64 / rc.size.width.max(1.0);
         super::log(&format!("quick: the window in front, whole, {} x {} px", img.w, img.h));
-        deliver(img, k);
+        deliver(img, k, [rc.origin.x, rc.origin.y, rc.size.width, rc.size.height]);
         return;
     }
     let x0 = rc.origin.x.max(screen.x);
@@ -95,7 +96,7 @@ pub fn active_window() {
     };
     let k = img.w as f64 / (x1 - x0).max(1.0);
     super::log(&format!("quick: the window in front, {} x {} px", img.w, img.h));
-    deliver(img, k);
+    deliver(img, k, [x0, y0, x1 - x0, y1 - y0]);
 }
 
 /// A whole screen, with the pointer in it when `cursor` ("Capture the cursor in screenshots"):
@@ -108,8 +109,9 @@ fn whole_screen(screen: &capture::Screen, cursor: bool) -> Option<(i32, i32, Vec
     }
 }
 
-/// Copies the picture and shows its thumbnail (nothing else shows that it was taken).
-fn deliver(img: output::Image, k: f64) {
+/// Copies the picture and shows its thumbnail (nothing else shows that it was taken), flying
+/// in from `from`, where it lies on the screen (points).
+fn deliver(img: output::Image, k: f64, from: [f64; 4]) {
     let keep = img.clone();
     if !super::overlay::copy_out(img, k) {
         crate::sound::play(crate::sound::Sound::Error);
@@ -120,6 +122,7 @@ fn deliver(img: output::Image, k: f64) {
     crate::sound::play(crate::sound::Sound::Shutter);
     // (as after any copy: with "Show a note after copying and saving" on)
     if config::get().toasts {
+        super::fly::fly_from(from);
         super::thumb::show(keep, k, "Copied");
     }
 }

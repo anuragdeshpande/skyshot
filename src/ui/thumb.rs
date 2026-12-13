@@ -656,7 +656,6 @@ pub fn mask(buf: &mut [u8], lw: i32, lh: i32, r: [f32; 4], feather: f32) {
 
 /// The flying picture, kept at every half of its size down to the card's: a frame is drawn
 /// from the nearest one above its size, so that each costs what it shows and no more.
-#[cfg_attr(not(windows), allow(dead_code))]
 pub struct Sprite {
     levels: Vec<Pixmap>,
     /// A freeform area: see-through outside its shape, and without a shadow (which would be
@@ -664,7 +663,6 @@ pub struct Sprite {
     pub shaped: bool,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
 impl Sprite {
     /// `full` is the picture as it is drawn (`ui::pin::prepare`); it lands `least` pixels wide.
     pub fn new(full: Pixmap, least: u32, shaped: bool) -> Sprite {
@@ -712,7 +710,6 @@ fn mix_px(a: u32, b: u32, w: u32) -> u32 {
 /// Draws a frame of the flight into the top left `win` (w, h) pixels of a premultiplied
 /// buffer `bw` pixels wide: the picture `src` made `pic` ([x, y, w, h], within `win`) large,
 /// and around it a soft shadow of strength `shadow` (0 to 1). Everything else is cleared.
-#[cfg_attr(not(windows), allow(dead_code))]
 pub fn paint(buf: &mut [u8], bw: i32, win: (i32, i32), pic: [i32; 4], src: &Pixmap, shadow: f32, s: f32) {
     let [px, py, pw, ph] = pic;
     if pw < 1 || ph < 1 || px < 0 || py < 0 || px + pw > win.0 || py + ph > win.1 || win.0 > bw {
