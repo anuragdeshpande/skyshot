@@ -4,7 +4,8 @@
 //! on the picture pins it; its buttons copy it again, save it, and close it. It stays while
 //! the pointer is over it. The same card shows after a PDF (its buttons: the file in its
 //! folder, Close) and after a recording (its first picture; Trim, the folder, Close; a click
-//! on the picture trims it too).
+//! on the picture trims it too). A screenshot's card has Mark up: its picture opens in the
+//! capture overlay (markup.rs), the card stepping aside meanwhile and going once it is open.
 
 use super::capture;
 use super::surface::{Ev, Kind, Surface, LEVEL_FLOAT, NONACTIVATING};
@@ -44,6 +45,8 @@ struct Thumb {
     track: (Instant, f32, f32),
     /// Let go: sliding off the screen (true) or back into place, from `dx`, since then.
     settle: Option<(f32, bool, Instant)>,
+    /// Stepped aside while its picture opens in the overlay (`mark_up`): its time stands still.
+    hidden: bool,
 }
 
 /// Where the pointer is (points); a test puts it somewhere of its own instead.
@@ -100,7 +103,7 @@ fn show_of(img: Image, k: f64, label: &str, card: Card, file: Option<PathBuf>, c
     let m = M as f64;
     let Some(surface) = Surface::new_styled(Kind::Thumb, x - m, y - m, W as f64 + 2.0 * m, H as f64 + 2.0 * m, screen.scale, LEVEL_FLOAT, false, false, NONACTIVATING) else { return };
     surface.hide_from_capture();
-    let mut t = Thumb { surface, img, clear, k, small, bd, view: View { label: label.into(), hover: None }, s, x, y, start: Instant::now(), card, file, press: None, gesture: None, dx: 0.0, track: (Instant::now(), 0.0, 0.0), settle: None };
+    let mut t = Thumb { surface, img, clear, k, small, bd, view: View { label: label.into(), hover: None }, s, x, y, start: Instant::now(), card, file, press: None, gesture: None, dx: 0.0, track: (Instant::now(), 0.0, 0.0), settle: None, hidden: false };
     t.render();
     t.surface.set_alpha(0);
     t.surface.show(false);
@@ -156,6 +159,10 @@ pub fn tick() {
     let over = THUMB.with(|c| {
         let Ok(mut g) = c.try_borrow_mut() else { return false };
         let Some(t) = g.as_mut() else { return false };
+        // (stepped aside for Mark up: nothing fades nor goes until it is back, or gone)
+        if t.hidden {
+            return false;
+        }
         // (let go after a swipe: it slides off the screen, or back into place)
         if let Some((from, gone, at)) = t.settle {
             match thumb::settle_at(from, gone, at.elapsed().as_millis()) {
@@ -349,8 +356,15 @@ fn perform(item: Item) {
                 super::trim::open(&f);
             }
         }
-        // (no Mark up on the card here yet: `ui::thumb::MARKS_UP`)
-        Item::Trim | Item::MarkUp => {}
+        Item::Trim => {}
+        // The overlay opens on the picture, as "Mark up" in the history does, and the card
+        // goes; or it stays, as it was, with one note why.
+        Item::MarkUp if card == Card::Shot => {
+            if let Err(why) = mark_up() {
+                crate::notify("Skyshot", why.words());
+            }
+        }
+        Item::MarkUp => {}
         Item::Print => {
             // (the card goes; Skyshot's print window opens on the picture)
             let Some(img) = THUMB.with(|c| c.borrow().as_ref().map(|t| if t.clear { output::on_white(&t.img) } else { t.img.clone() })) else { return };
@@ -425,6 +439,50 @@ fn perform(item: Item) {
             });
         }
     }
+}
+
+/// Mark up from the card: the card steps aside (it is never in a capture, but it is in the
+/// way), the overlay opens on its picture, and once it is open the card goes. When it does not
+/// open, or cannot now (asked first, so nothing even flickers), the card is back as it was, with
+/// its picture and the time it had left; the reason comes back, to be said once.
+fn mark_up() -> Result<(), super::markup::Refused> {
+    use super::markup::Refused;
+    super::overlay::can_open()?;
+    let img = THUMB.with(|c| {
+        let mut g = c.try_borrow_mut().ok()?;
+        let t = g.as_mut()?;
+        t.hidden = true;
+        Some(std::mem::replace(&mut t.img, Image { w: 0, h: 0, px: Vec::new() }))
+    });
+    let Some(img) = img else { return Err(Refused::Empty) };
+    let began = Instant::now();
+    let hide = || {
+        THUMB.with(|c| {
+            if let Some(t) = c.borrow().as_ref() {
+                super::markup::step_aside(&t.surface);
+            }
+        })
+    };
+    let back = |img: Image| {
+        THUMB.with(|c| {
+            if let Some(t) = c.borrow_mut().as_mut() {
+                if img.w > 0 && img.h > 0 {
+                    t.img = img;
+                }
+                t.hidden = false;
+                // (the time it was away is not counted from what it had left)
+                t.start += began.elapsed();
+                super::markup::step_back(&t.surface, false, true);
+            }
+        })
+    };
+    super::markup::mark_up(img, hide, super::overlay::try_open_picture, close, back)
+}
+
+/// For the live tests: whether the card is on the screen now.
+pub fn test_shown() -> bool {
+    use objc2::msg_send;
+    THUMB.with(|c| c.borrow().as_ref().map(|t| unsafe { msg_send![&*t.surface.win, isVisible] }).unwrap_or(false))
 }
 
 /// For the tests: what kind of card shows, and the file it names.

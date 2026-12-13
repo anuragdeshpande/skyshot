@@ -97,6 +97,44 @@ pub fn read(img: Image) -> Read {
     }
 }
 
+extern "C" {
+    /// Sets the calling thread's quality of service (what macOS gives it of the processor).
+    fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
+}
+
+/// The lowest quality of service: work nobody waits for, done when nothing else wants the
+/// processor (QOS_CLASS_BACKGROUND).
+const QOS_BACKGROUND: u32 = 0x09;
+
+/// The words on a picture (its PNG), in reading order with a space between them, for the
+/// search of the history's window (src/history.rs `read_pictures`): empty when it holds none,
+/// None when it could not be read. The same recognition as `read`, on a thread of its own that
+/// macOS runs only while nothing else wants the processor. What was read is told to nobody but
+/// the caller: not to a log, not to a file.
+#[cfg_attr(test, allow(dead_code))]
+pub fn read_quietly(png: &[u8]) -> Option<String> {
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            // SAFETY: a quality of service macOS knows, for the calling thread itself.
+            unsafe {
+                pthread_set_qos_class_self_np(QOS_BACKGROUND, 0);
+            }
+            // (Vision's objects let go of here, picture by picture, not at the end of the pass)
+            objc2::rc::autoreleasepool(|_| {
+                let img = crate::output::decode_png(png).filter(|i| i.w > 0 && i.h > 0)?;
+                match read(img) {
+                    Read::Words(words) => Some(Words::arrange(words).all()),
+                    Read::Nothing => Some(String::new()),
+                    Read::Unavailable => None,
+                }
+            })
+        })
+        .join()
+        .ok()
+        .flatten()
+    })
+}
+
 /// The words of a line (split at white space), with where each begins (in bytes).
 fn split_words(line: &str) -> Vec<(usize, &str)> {
     let mut out = Vec::new();
@@ -135,8 +173,20 @@ unsafe fn cg_image(img: &Image) -> Option<Ref> {
 }
 
 /// For the tests: `skyshot --selftest-ocr out.txt` reads the PNG named by `SKYSHOT_OCR_IN` and
-/// writes what was found (or "(nothing)" / "(unavailable)").
+/// writes what was found (or "(nothing)" / "(unavailable)"). With `SKYSHOT_OCR_QUIET=1` it is
+/// read as the history's search reads it (`read_quietly`, on a thread of its own).
 pub fn selftest(out: &str) {
+    if std::env::var_os("SKYSHOT_OCR_QUIET").is_some() {
+        let Some(png) = std::env::var("SKYSHOT_OCR_IN").ok().and_then(|p| std::fs::read(p).ok()) else { return };
+        let t0 = std::time::Instant::now();
+        let text = match read_quietly(&png) {
+            Some(t) if t.is_empty() => "(nothing)".into(),
+            Some(t) => t,
+            None => "(unavailable)".into(),
+        };
+        let _ = std::fs::write(out, format!("{text}\n-- {:.0} ms, quietly\n", t0.elapsed().as_secs_f64() * 1000.0));
+        return;
+    }
     let Some(img) = std::env::var("SKYSHOT_OCR_IN").ok().and_then(|p| std::fs::read(p).ok()).and_then(|d| crate::output::decode_png(&d)) else { return };
     let t0 = std::time::Instant::now();
     let text = match read(img) {

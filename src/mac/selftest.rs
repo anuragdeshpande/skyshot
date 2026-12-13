@@ -102,6 +102,7 @@ pub fn run(flag: &str, path: &str) -> bool {
         "--selftest-devices" => devices(path, s),
         "--selftest-history" => history(path, s),
         "--selftest-card" => card(path, s),
+        "--selftest-pin" => pinned(path, s),
         "--selftest-settings" => settings(path, s),
         "--selftest-welcome" => welcome(path, s),
         "--selftest-guides-time" => guides_time(path),
@@ -149,6 +150,22 @@ fn overlay(path: &str, sc: f32) {
     let (w, h) = ((pw * sc / 2.0) as i32 * 2, (ph * sc / 2.0) as i32 * 2);
     let shot = Shot { x: 0, y: 0, w, h, px: desktop(w, h, sc) };
     let screen = R { l: 0, t: 0, r: w, b: h };
+    // (`SKYSHOT_SELFTEST_LAID="w h"`: a made-up picture of that many pixels opened to be marked
+    // up again, as the overlay's `try_open_picture` lays it: in the middle of the screen without
+    // a menu bar of 25 points and a Dock of 70; the menu open on it, drawn at its end)
+    if let Some((lw, lh)) = std::env::var("SKYSHOT_SELFTEST_LAID").ok().and_then(|v| {
+        let n: Vec<u32> = v.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+        (n.len() == 2).then(|| (n[0], n[1]))
+    }) {
+        let px = (0..lw * lh).flat_map(|i| if (i % lw / 40 + i / lw / 40) % 2 == 0 { [235, 235, 235, 255] } else { [60, 150, 210, 255] }).collect();
+        let area = R { l: 0, t: (25.0 * sc) as i32, r: w, b: h - (70.0 * sc) as i32 };
+        let mut ov = Overlay::with_picture(shot, crate::output::Image { w: lw, h: lh, px }, area, sc, Vec::new(), vec![screen], 0xff3b30, 5.0);
+        ov.animate = false;
+        let mut frame = vec![0u8; (w * h * 4) as usize];
+        ov.compose(&mut frame, ov.bounds());
+        save(path, w, h, frame);
+        return;
+    }
     let mut ov = Overlay::new(shot, sc, false, None, Vec::new(), vec![screen], 0xff3b30, 5.0);
     let s = R { l: w / 5, t: h / 5, r: w * 4 / 5, b: h * 7 / 10 };
     ov.sel = Some(s);
@@ -810,7 +827,10 @@ fn keychain(path: &str) {
 }
 
 /// The clipboard history window with made-up entries (SKYSHOT_HISTORY_EMPTY: none), over the
-/// made-up desktop.
+/// made-up desktop. `SKYSHOT_HISTORY_MARKUP=row|pen`: two of the rows are pictures, and the
+/// pointer is on the first of them, or on its "Mark up". `SKYSHOT_HISTORY_SEARCH=words`: the
+/// window searched for those words, its field with the keyboard (the pictures have made-up
+/// words on them).
 fn history(path: &str, s: f32) {
     use crate::history::Entry;
     use crate::ui::history::{draw, Item, View, H, M, W};
@@ -832,9 +852,36 @@ fn history(path: &str, s: f32) {
     } else {
         texts.iter().map(|(t, f, ago)| Entry { text: t.to_string(), at: now - ago, from: f.to_string(), ..Default::default() }).collect()
     };
+    let mut entries = entries;
+    let markup = std::env::var("SKYSHOT_HISTORY_MARKUP").ok();
+    let search = std::env::var("SKYSHOT_HISTORY_SEARCH").ok();
+    if markup.is_some() || search.is_some() {
+        for (i, size) in [(1usize, (2880, 1800)), (3, (640, 400))] {
+            if let Some(e) = entries.get_mut(i) {
+                (e.text, e.image, e.size) = (String::new(), format!("made-up-{i}"), size);
+            }
+        }
+    }
+    if let Some(q) = &search {
+        for (e, words) in entries.iter_mut().filter(|e| e.is_image()).zip(["Račun 2026-118 · Šišanje i brijanje · ukupno 24,00 EUR", "Thursday plan: meeting notes, budget, release"]) {
+            e.words = Some(words.into());
+        }
+        crate::ui::history::set_query(q);
+        crate::ui::history::set_focus(true);
+        entries = crate::ui::history::Found::of(entries).shown();
+    }
+    // (the pills count these made-up rows, not what this computer's history holds)
+    crate::ui::history::count_shown();
     // (`SKYSHOT_HISTORY_PINNED`: the window pinned, with the sign of a paste on its second row)
     let pinned = std::env::var_os("SKYSHOT_HISTORY_PINNED").is_some();
-    let view = View { entries, scroll: 0, selected: 0, hover: if pinned { None } else { Some(Item::Row(1)) }, this: "This Mac", pinned, flash: pinned.then_some((1, 0.2, crate::ui::history::Did::Pasted)) };
+    let hover = match markup.as_deref() {
+        _ if search.is_some() => None,
+        Some("pen") => Some(Item::RowEdit(1)),
+        Some(_) => Some(Item::Row(1)),
+        None if pinned => None,
+        None => Some(Item::Row(1)),
+    };
+    let view = View { entries, scroll: 0, selected: if markup.is_some() && search.is_none() { 1 } else { 0 }, hover, this: "This Mac", pinned, flash: pinned.then_some((1, 0.2, crate::ui::history::Did::Pasted)) };
     let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
     let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
     let mut base = desktop(ww, wh, s);
@@ -857,20 +904,39 @@ fn history(path: &str, s: f32) {
     save(path, ww, wh, base);
 }
 
-/// `--selftest-card out.png`: the capture's card ("Copied") over the made-up desktop, its glass
-/// taken from what is behind it, as the card in the corner draws it.
+/// A made-up screenshot for the card and the pin: a frame and stripes.
+fn made_up_shot(w: u32, h: u32) -> crate::output::Image {
+    let px = (0..w * h).flat_map(|i| if (i % w / 40 + i / w / 40) % 2 == 0 { [235, 235, 235, 255] } else { [210, 150, 60, 255] }).collect();
+    crate::output::Image { w, h, px }
+}
+
+/// `--selftest-card out.png`: a screenshot's card, over the made-up desktop, with the pointer on
+/// its pen ("Mark up").
 fn card(path: &str, s: f32) {
-    use crate::ui::thumb::{draw_of, small_of, Kind, View, H, M, W};
+    use crate::ui::thumb::{draw_of, small_of, Item, Kind, View, H, M, W};
+    let Some(small) = small_of(&made_up_shot(1280, 800), s, false) else { return };
     let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
     let (pw, ph, m) = ((W * s).round() as i32, (H * s).round() as i32, (M * s).round() as i32);
     let mut base = desktop(ww, wh, s);
     let bd = glass::backdrop(&base, ww as usize, wh as usize, m, m, pw, ph);
-    // (the picture on the card: a part of the made-up desktop, larger than the card)
-    let (iw, ih) = ((900.0 * s) as i32, (560.0 * s) as i32);
-    let shot = crate::output::Image { w: iw as u32, h: ih as u32, px: desktop(iw, ih, s) };
-    let Some(small) = small_of(&shot, s, false) else { return };
     let mut layer = vec![0u8; (ww * wh * 4) as usize];
-    draw_of(&mut layer, ww, wh, s, &View { label: "Copied".into(), hover: None }, Kind::Shot, bd.as_ref(), &small);
+    draw_of(&mut layer, ww, wh, s, &View { label: "Copied".into(), hover: Some(Item::MarkUp) }, Kind::Shot, bd.as_ref(), &small);
+    over(&mut base, &layer);
+    save(path, ww, wh, base);
+}
+
+/// `--selftest-pin out.png`: a pinned picture, over the made-up desktop, with the pointer on its
+/// pen ("Mark up" on its plate).
+fn pinned(path: &str, s: f32) {
+    use crate::ui::pin::{draw_with, prepare, size, Item, View, M};
+    let img = made_up_shot(640, 400);
+    let Some(pm) = prepare(&img) else { return };
+    let (pw, ph) = size(img.w, img.h, 1.0);
+    let m = (M * s).round() as i32;
+    let (ww, wh) = (pw + 2 * m, ph + 2 * m);
+    let mut base = desktop(ww, wh, s);
+    let mut layer = vec![0u8; (ww * wh * 4) as usize];
+    draw_with(&mut layer, ww, wh, s, pw, ph, &View { pm: &pm, zoom: 1.0, over: true, hover: Some(Item::MarkUp), send: false }, false);
     over(&mut base, &layer);
     save(path, ww, wh, base);
 }

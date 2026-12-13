@@ -1085,7 +1085,7 @@ pub fn start() {
     drop(list());
     // (and the pictures are read from now on, where this system's window searches them: those
     // an earlier version left unread first, a few seconds after the start, then each new one)
-    #[cfg(all(windows, not(test)))]
+    #[cfg(all(any(windows, target_os = "macos"), not(test)))]
     if crate::ui::history::SEARCH {
         read_pictures(Box::new(crate::ocr::read_quietly), READ_FIRST, READ_PAUSE);
     }
@@ -1102,9 +1102,9 @@ pub const MAX_WORDS: usize = 16 * 1024;
 pub const MAX_READ_PIXELS: u64 = 20_000_000;
 /// How long after the start the first picture is read, and how long the reader rests between
 /// two pictures: the pass over a history that was never read is not to be felt.
-#[cfg(all(windows, not(test)))]
+#[cfg(all(any(windows, target_os = "macos"), not(test)))]
 const READ_FIRST: std::time::Duration = std::time::Duration::from_secs(4);
-#[cfg(all(windows, not(test)))]
+#[cfg(all(any(windows, target_os = "macos"), not(test)))]
 const READ_PAUSE: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// What reads the words on a picture (its PNG): the system's text recognition, on this

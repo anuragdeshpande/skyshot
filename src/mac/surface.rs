@@ -381,6 +381,33 @@ impl Surface {
         true
     }
 
+    /// Lets a window that never takes the keyboard (a `NONACTIVATING` panel) take it now, or no
+    /// longer (`on`): the pinned history's search field. A panel of that kind takes it without
+    /// bringing Skyshot forward, so the app in front stays the one in front.
+    pub fn take_keys(&self, on: bool) {
+        self.win.ivars().key.set(on);
+        if on {
+            unsafe {
+                let _: () = msg_send![&*self.win, makeKeyWindow];
+                let _: bool = msg_send![&*self.win, makeFirstResponder: &*self.view];
+            }
+        }
+    }
+
+    /// The keyboard taken by `take_keys` goes back to the app in front: the window stops taking
+    /// it, and is taken off the screen and put back at once, which is what makes macOS give the
+    /// keys to the app's own window again (nothing is drawn in between).
+    pub fn give_keys_back(&self) {
+        self.win.ivars().key.set(false);
+        unsafe {
+            let key: bool = msg_send![&*self.win, isKeyWindow];
+            if key {
+                let _: () = msg_send![&*self.win, orderOut: std::ptr::null::<AnyObject>()];
+                let _: () = msg_send![&*self.win, orderFrontRegardless];
+            }
+        }
+    }
+
     /// Puts the window on screen; with `key` it also takes the keyboard.
     pub fn show(&self, key: bool) {
         unsafe {
