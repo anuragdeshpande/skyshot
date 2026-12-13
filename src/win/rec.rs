@@ -5,6 +5,7 @@
 //! and a control that can only lie over the area shows once the first frame is taken.
 
 use crate::glass::Layer;
+use super::overlay::Again;
 use crate::ui::overlay::count::{self, Handoff};
 use crate::ui::recpill::{self, button_at, Button, PH, PM, PW};
 use crate::{output, wide};
@@ -49,6 +50,8 @@ struct Rec {
     intro: Option<Intro>,
     /// Set by the recording once its first frame is taken.
     first: Arc<AtomicBool>,
+    /// Begun by a countdown: the overlay comes back over the area once it is saved.
+    again: Option<Again>,
 }
 
 /// The way from a countdown into a recording: since when, the countdown's shape, the thin
@@ -132,6 +135,8 @@ pub fn recording_somewhere() -> bool {
 thread_local! {
     static REC: RefCell<Option<Rec>> = const { RefCell::new(None) };
     static LEAVING: RefCell<Option<Leaving>> = const { RefCell::new(None) };
+    /// The overlay that comes back once the control has left (`wrap_up`).
+    static BACK: std::cell::Cell<Option<Again>> = const { std::cell::Cell::new(None) };
 }
 
 pub fn active() -> bool {
@@ -153,7 +158,9 @@ pub fn start_from(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
         crate::notify("Skyshot is being updated", "Record again once the new version has started.");
         return;
     }
-    // (the control of the recording before, if it is still on its way out, goes now)
+    // (the control of the recording before, if it is still on its way out, goes now, and
+    // the overlay that was to come back after it does not)
+    BACK.with(|b| b.set(None));
     leave_now();
     let (w, h) = ((r - l) & !1, (b - t) & !1);
     if w < 32 || h < 32 {
@@ -295,6 +302,7 @@ pub fn start_from(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
             paused_since: None,
             paused_total: std::time::Duration::ZERO,
             first,
+            again: None,
             intro: from.map(|from| {
                 use super::count::Pane;
                 Intro { t0: Instant::now(), from, strips: [Pane::new(true), Pane::new(true), Pane::new(true), Pane::new(true)], area: (l, t, w, h), start: count::box_near(l as f32, t as f32, w as f32, h as f32, from.x as f32, from.y as f32) }
@@ -324,6 +332,12 @@ pub fn start_from(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
     }
 }
 
+/// The recording that runs was begun by a countdown: once it is saved, the overlay comes back
+/// over `a` (`wrap_up`).
+pub fn come_back(a: Again) {
+    REC.with(|c| c.borrow_mut().as_mut().map(|r| r.again = Some(a)));
+}
+
 /// Asks the recording to finish; `finished` follows once the file is written.
 pub fn stop() {
     REC.with(|c| {
@@ -340,6 +354,11 @@ pub fn stop() {
 /// A recording was saved: its card in the corner, with its first picture, Trim and its
 /// folder (thumb.rs). When no picture of it can be read, the note with the Trim button.
 fn saved(path: &std::path::Path) {
+    // (a test sees it saved, and no card is shown)
+    #[cfg(test)]
+    if seen_saved(path) {
+        return;
+    }
     let p = path.to_path_buf();
     // (Media Foundation is used on a thread of its own, not on the one with the windows)
     let first = if crate::trim::is_gif(path) { crate::trim::gif_frame(path, 0) } else { std::thread::spawn(move || super::film::frame(&p, 0)).join().ok().flatten() };
@@ -432,8 +451,15 @@ fn finish(ok: bool, quiet: bool) {
         }
         return;
     }
+    wrap_up(ok, std::mem::take(&mut rec.path), rec.again.take());
+}
+
+/// What follows once a recording's file is written: it is saved (its sound, its card), or
+/// said why not. One begun by a countdown (`again`) then has the overlay back over its area,
+/// once the control has left: on a fresh picture of the screen, with nothing of Skyshot in it.
+pub(super) fn wrap_up(ok: bool, path: PathBuf, again: Option<Again>) {
     if ok {
-        match output::ask_where_recording(std::mem::take(&mut rec.path)) {
+        match output::ask_where_recording(path) {
             Some(path) => {
                 crate::config::count(crate::config::Counted::Recording);
                 crate::sound::play(crate::sound::Sound::RecordStop);
@@ -442,10 +468,38 @@ fn finish(ok: bool, quiet: bool) {
             None => crate::notify("Recording discarded", ""),
         }
     } else {
-        let _ = std::fs::remove_file(&rec.path);
+        let _ = std::fs::remove_file(&path);
         crate::sound::play(crate::sound::Sound::Error);
         crate::notify("Skyshot", "The recording could not be saved. Try a smaller area.");
     }
+    if let Some(a) = again {
+        if LEAVING.with(|l| l.borrow().is_some()) {
+            BACK.with(|b| b.set(Some(a)));
+        } else {
+            back_now(a);
+        }
+    }
+}
+
+/// The overlay comes back after a recording, once the screen was put together without the
+/// recording's own windows.
+fn back_now(a: Again) {
+    unsafe {
+        windows_sys::Win32::Graphics::Dwm::DwmFlush();
+    }
+    super::overlay::open_again(a);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The recordings a test saw saved (`saved`), in place of their cards.
+    pub(super) static SAVED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn seen_saved(path: &std::path::Path) -> bool {
+    SAVED.with(|s| s.borrow_mut().push(path.to_path_buf()));
+    true
 }
 
 /// A control still on its way out goes at once (another recording begins, or ends).
@@ -479,6 +533,9 @@ fn leave_frame() -> bool {
     });
     if done {
         leave_now();
+        if let Some(a) = BACK.with(|b| b.take()) {
+            back_now(a);
+        }
     }
     done
 }
@@ -885,6 +942,54 @@ mod mf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Not a test: pictures of a recording's stop for a look at the way back to the menu
+    /// (`cargo test --release -- --ignored pictures_of_the_stop`), over a made-up screen
+    /// (`SKYSHOT_SELFTEST_SCREEN`), into `SKYSHOT_STRIP_DIR`: the control saving, then leaving
+    /// (`stop-ms.png`). `SKYSHOT_STRIP_AREA` is the area (l t r b), `SKYSHOT_STRIP_SCALE` the
+    /// scale.
+    #[test]
+    #[ignore]
+    fn pictures_of_the_stop() {
+        let (Ok(f), Ok(dir)) = (std::env::var("SKYSHOT_SELFTEST_SCREEN"), std::env::var("SKYSHOT_STRIP_DIR")) else { return };
+        let screen = output::decode_png(&std::fs::read(f).unwrap()).unwrap();
+        let s: f32 = std::env::var("SKYSHOT_STRIP_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+        let a: Vec<i32> = std::env::var("SKYSHOT_STRIP_AREA").unwrap().split_whitespace().map(|v| v.parse().unwrap()).collect();
+        let (l, t, r, b) = (a[0], a[1], a[2], a[3]);
+        let (ww, wh) = (((PW + 2.0 * PM) * s).round() as i32, ((PH + 2.0 * PM) * s).round() as i32);
+        let (px, py, _) = crate::ui::hand::place((l, t, r, b), (0, 0, screen.w as i32, screen.h as i32), ww, wh, true);
+        // (a premultiplied picture laid over the screen at x, y)
+        let lay = |img: &mut output::Image, buf: &[u8], x: i32, y: i32, w: i32, h: i32, alpha: u8| {
+            for j in 0..h {
+                for i in 0..w {
+                    let (k, d) = (((j * w + i) * 4) as usize, (((y + j) * img.w as i32 + x + i) * 4) as usize);
+                    let al = buf[k + 3] as u32 * alpha as u32 / 255;
+                    for c in 0..3 {
+                        img.px[d + c] = ((buf[k + c] as u32 * alpha as u32 / 255) + img.px[d + c] as u32 * (255 - al) / 255).min(255) as u8;
+                    }
+                }
+            }
+        };
+        let g = (4.0 * s).ceil() as i32;
+        let (w, h) = ((r - l) & !1, (b - t) & !1);
+        let (fw, fh) = (w + 2 * g, h + 2 * g);
+        let mut frame = vec![0u8; (fw * fh * 4) as usize];
+        recpill::render_frame(&mut frame, fw, fh, g, w, h, s);
+        for ms in [-1, 0, 40, 80, 120, 160] {
+            let mut img = output::Image { w: screen.w, h: screen.h, px: screen.px.clone() };
+            let mut pill = vec![0u8; (ww * wh * 4) as usize];
+            if ms < 0 {
+                // (Stop pressed: saving, the frame still there)
+                lay(&mut img, &frame, l - g, t - g, fw, fh, 255);
+                recpill::render(&mut pill, ww, wh, s, 0, false, false, true, None);
+                lay(&mut img, &pill, px, py, ww, wh, 255);
+            } else if ms < 160 {
+                let alpha = count::pill_leave(&mut pill, ww, wh, s, ms as f32 / 1000.0 / LEAVE, false);
+                lay(&mut img, &pill, px, py, ww, wh, alpha);
+            }
+            std::fs::write(format!("{dir}/stop{ms}.png"), output::encode_png(&img).unwrap()).unwrap();
+        }
+    }
 
     /// Where the system leaves the stop control out of captures it stands where it always did
     /// (under the area, above it, or inside at its bottom) and may flow out of the countdown.
