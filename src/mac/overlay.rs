@@ -1466,7 +1466,7 @@ pub fn test_backdrop_copy(window: bool, kind: Option<u8>) -> Option<BackdropCopy
         };
         // (Cmd+B as the keyboard sends it)
         h.handle(Ev::Key(super::surface::KeyEv { code: 11, chars: "b".into(), plain: "b".into(), cmd: true, shift: false, ctrl: false, opt: false }));
-        super::log(&format!("backdrop test: Cmd+B opened the choices {}", h.ov.chip_focus.is_some()));
+        super::log(&format!("backdrop test: Cmd+B opened the choices {} (on the {})", h.ov.chips_of() == Some(crate::ui::overlay::Btn::Backdrop), if h.ov.ring_mode() { "ring" } else { "toolbar" }));
         match kind {
             Some(k) => h.ov.backdrop_pick(k),
             None => h.ov.backdrop = None,
