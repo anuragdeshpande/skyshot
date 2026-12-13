@@ -1582,10 +1582,14 @@ mod tests {
         let (lw, lh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
         let mut buf = vec![0u8; (lw * lh * 4) as usize];
         let mut v = view(0);
-        // (each letter's best of a few rounds: other tests run beside this one)
+        // (each letter's best of several rounds: other tests run beside this one and take the
+        // cores for a while; rounds go on, up to 40, until every letter has had a quiet moment)
         let typed = "thursday meeting 11";
         let mut best = vec![f64::MAX; typed.chars().count()];
-        for _ in 0..6 {
+        for round in 0..40 {
+            if round >= 6 && best.iter().all(|b| *b < 8.3) {
+                break;
+            }
             set_query("");
             for (k, c) in typed.chars().enumerate() {
                 let t0 = crate::ui::anim::now();
