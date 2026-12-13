@@ -70,7 +70,7 @@ pub const PRESET_TITLE: &str = "Presets";
 pub const PRESET_SUB: &str = "One click sets the menu and how it looks";
 /// Under the presets: what choosing one sets again (so that nobody loses a size or a
 /// countdown set by hand without having been told), and where each is set by hand.
-pub const PRESET_FOOT: [&str; 2] = ["A preset sets the menu again: its look and size, what goes see-through, the favourite,", "most used first and the countdown. Your theme stays. Each is set by hand on Appearance."];
+pub const PRESET_FOOT: [&str; 2] = ["A preset sets the menu again: its look and size, what goes see-through, the favourite,", "most used first and the countdown. Your theme stays. Set each by hand on Appearance."];
 /// Whether this system's Settings window gives frames while something of it moves (it must
 /// draw again for every frame while `animating()` says so): the options of the Appearance tab
 /// then slide open and shut. Where it does not yet, they are there or gone at once.

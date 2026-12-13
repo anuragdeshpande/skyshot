@@ -8189,7 +8189,14 @@ fn the_band_of_options_does_not_carry_over_from_the_tools_to_the_commands() {
     o.mouse_move(p.0, p.1);
     let r = o.ring.as_ref().unwrap();
     assert!(matches!(r.hover, Some(radial::Slot::Act(_))) && r.opts.is_some(), "they stay for a moment");
-    frames_for(&mut o, 150, |o| assert!(o.ring.as_ref().unwrap().opts.is_some(), "for a fifth of a second"));
+    // (judged by the clock: fifteen sleeps of 10 ms and the frames between them can take longer
+    // than the 0.2 s they stay, on a Mac they did)
+    let t0 = std::time::Instant::now();
+    frames_for(&mut o, 150, |o| {
+        if t0.elapsed().as_millis() < 150 {
+            assert!(o.ring.as_ref().unwrap().opts.is_some(), "for a fifth of a second");
+        }
+    });
     frames_for(&mut o, 450, |_| {});
     let r = o.ring.as_ref().unwrap();
     assert!(r.opts.is_none() && r.radii_now().2.is_none(), "then they have folded away");
