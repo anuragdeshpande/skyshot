@@ -31,6 +31,8 @@ use std::time::{Duration, Instant};
 /// How far down the page the window shows it (pixels): set by whoever moves the page, drawn by
 /// the main thread at its next frame.
 static AT: AtomicUsize = AtomicUsize::new(0);
+/// Where the window last drew the page (pixels), once it has been handed to the screen.
+static DRAWN: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// The speed of the page scrolled "by hand", in points a second.
 const SPEED: f64 = 200.0;
 
@@ -75,18 +77,29 @@ fn view_of(w: usize, h: usize, at: usize) -> Vec<u8> {
 /// when nearly all its pixels are, give or take a little colour matching on the way to the
 /// screen and back).
 fn like_page(img: &Image) -> usize {
-    let w = img.w as usize;
-    img.px
-        .chunks_exact(w * 4)
+    like_page_at(&img.px, img.w as usize, 0)
+}
+
+/// How many rows of a picture `w` px wide are the page scrolled to `at`, row for row.
+fn like_page_at(px: &[u8], w: usize, at: usize) -> usize {
+    px.chunks_exact(w * 4)
         .enumerate()
         .filter(|(y, row)| {
             let near = row.chunks_exact(4).enumerate().filter(|(x, p)| {
-                let v = grey(*x, *y) as i32;
+                let v = grey(*x, at + *y) as i32;
                 (0..3).all(|c| (p[c] as i32 - v).abs() <= 8)
             });
             near.count() * 100 >= w * 95
         })
         .count()
+}
+
+/// How many rows of a picture `w` px wide are, to the byte, those of the page scrolled to
+/// `at` as the window was given them. (Only for what the log says: a screen in other colours
+/// than sRGB may change them a little, and both pictures the joining compares alike.)
+fn exact_rows(px: &[u8], w: usize, at: usize) -> usize {
+    let page = view_of(w, px.len() / (w * 4).max(1), at);
+    px.chunks_exact(w * 4).zip(page.chunks_exact(w * 4)).filter(|(a, b)| a.chunks_exact(4).zip(b.chunks_exact(4)).all(|(p, q)| p[..3] == q[..3])).count()
 }
 
 /// Begins: the page's window, then Auto over it.
@@ -131,10 +144,17 @@ fn look() {
     let Some((n, (x, y, w, h), ph)) = PAGE.with(|p| p.borrow().as_ref().map(|pg| (pg.surface.number() as u32, pg.area, pg.h))) else { return finish() };
     let (visible, sharing): (bool, usize) = PAGE.with(|p| p.borrow().as_ref().map(|pg| unsafe { (msg_send![&*pg.surface.win, isVisible], msg_send![&*pg.surface.win, sharingType]) }).unwrap_or((false, 9)));
     let listed = capture::listed(n);
-    let seen = Lens::new(x, y, w, h).shoot().map(|(pw, rh, px)| like_page(&Image { w: pw as u32, h: rh as u32, px }));
+    let mut lens = Lens::new(x, y, w, h);
+    // (and how many are the page's to the byte, as the joining needs them)
+    let seen = lens.shoot().map(|(pw, rh, px)| (like_page(&Image { w: pw as u32, h: rh as u32, px: px.clone() }), exact_rows(&px, pw as usize, 0)));
+    // (and the same as the screen shows it, turned into sRGB afterwards: the way Auto looked
+    // before it always went through a filter)
+    let plain = capture::capture_points(x, y, w, h).map(|(pw, _, px)| (like_page_at(&px, pw as usize, 0), exact_rows(&px, pw as usize, 0)));
+    super::log(&format!("whole page test: first look as the screen shows it: {}", plain.map(|(r, e)| format!("{r} of {ph} rows the page's ({e} to the byte)")).unwrap_or("no picture".into())));
     super::log(&format!(
-        "whole page test: first look: {} of {ph} rows are the page's; its window {n}: visible {visible}, sharing type {sharing}, kept out of Skyshot's captures {}, among the windows the system can capture {listed:?}",
-        seen.map(|r| r.to_string()).unwrap_or("none (no picture)".into()),
+        "whole page test: first look: {} of {ph} rows are the page's; through a filter {}; its window {n}: visible {visible}, sharing type {sharing}, kept out of Skyshot's captures {}, among the windows the system can capture {listed:?}",
+        seen.map(|(r, e)| format!("{r} ({e} to the byte)")).unwrap_or("none (no picture)".into()),
+        lens.filtered(),
         capture::kept_out_of_captures(n)
     ));
     auto();
@@ -142,9 +162,9 @@ fn look() {
 
 /// The page's frame: drawn again when it was moved.
 fn tick() {
-    let going = PAGE.with(|p| {
+    let drawn = PAGE.with(|p| {
         let mut g = p.borrow_mut();
-        let Some(pg) = g.as_mut() else { return false };
+        let pg = g.as_mut()?;
         let at = AT.load(Ordering::SeqCst).min(pg.rows - pg.h);
         if at != pg.drawn {
             pg.drawn = at;
@@ -153,9 +173,27 @@ fn tick() {
             let n = px.len().min(pg.surface.buf.len());
             pg.surface.buf[..n].copy_from_slice(&px[..n]);
             pg.surface.invalidate(None);
+            return Some(at);
         }
-        true
+        None
     });
+    // Drawn now, not at some later turn of the run loop, and handed to the window server:
+    // only then does Auto's page (`Own::wheel`) count as moved. (Outside the borrow: the
+    // drawing asks the page for its buffer.)
+    if let Some(at) = drawn {
+        PAGE.with(|p| {
+            if let Ok(g) = p.try_borrow() {
+                if let Some(pg) = g.as_ref() {
+                    unsafe {
+                        let _: () = msg_send![&*pg.surface.view, displayIfNeeded];
+                        let _: () = msg_send![objc2::class!(CATransaction), flush];
+                    }
+                }
+            }
+        });
+        DRAWN.store(at, Ordering::SeqCst);
+    }
+    let going = PAGE.with(|p| p.borrow().is_some());
     if going {
         super::later(1.0 / 60.0, tick);
     }
@@ -172,18 +210,36 @@ struct Own {
 }
 
 impl hand::Pager for Own {
+    /// The page is moved, and the wheel turned only once the window has drawn it there (as a
+    /// real page has scrolled by the time its program has handled the wheel).
     fn wheel(&mut self, notches: i32) {
-        let to = AT.load(Ordering::SeqCst) as i64 + notches as i64 * self.notch as i64;
-        AT.store(to.clamp(0, self.end as i64) as usize, Ordering::SeqCst);
+        let to = (AT.load(Ordering::SeqCst) as i64 + notches as i64 * self.notch as i64).clamp(0, self.end as i64) as usize;
+        AT.store(to, Ordering::SeqCst);
+        let asked = Instant::now();
+        while DRAWN.load(Ordering::SeqCst) != to && asked.elapsed() < Duration::from_millis(500) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        super::log(&format!("whole page test: auto: the page moved {notches} notch(es) to {to} px; drawn there {} after {} ms", DRAWN.load(Ordering::SeqCst) == to, asked.elapsed().as_millis()));
     }
     fn wait(&mut self, ms: u64) {
         std::thread::sleep(Duration::from_millis(ms));
     }
+    /// A look at the area, and (for the log) whether it shows the page where it was drawn.
     fn grab(&mut self) -> Option<Vec<u8>> {
         if let Some(first) = self.first.take() {
             return Some(first);
         }
-        self.lens.shoot().map(|(_, _, px)| px)
+        let (pw, _, px) = self.lens.shoot()?;
+        let (at, drawn) = (AT.load(Ordering::SeqCst), DRAWN.load(Ordering::SeqCst));
+        let rows = px.len() / (pw as usize * 4).max(1);
+        super::log(&format!(
+            "whole page test: auto look: the page at {at} px (drawn at {drawn}); rows of the picture that are the page there {} of {rows} ({} to the byte), the page at its top {}; through a filter {}",
+            like_page_at(&px, pw as usize, drawn.min(at)),
+            exact_rows(&px, pw as usize, drawn.min(at)),
+            like_page_at(&px, pw as usize, 0),
+            self.lens.filtered()
+        ));
+        Some(px)
     }
     fn stops(&mut self) -> Option<&'static str> {
         unsafe { CGEventSourceKeyState(0, 53) }.then_some("Esc")
@@ -357,5 +413,30 @@ mod tests {
         // (the page from further down is not the page from its top)
         let lower = Image { w: w as u32, h: h as u32, px: view_of(w, h, 37) };
         assert!(like_page(&lower) < h / 10);
+    }
+
+    /// Why the area is always looked at through a filter (capture.rs `Lens`): pictures whose
+    /// pixels are a step off here and there by where they lie on the screen (a picture turned
+    /// into sRGB after it was taken) do not line up once the page has moved, the very page
+    /// whose true pictures do. That is what Auto did in the first live trial on the Mac.
+    #[test]
+    fn a_step_lines_up_only_when_moved_rows_are_the_same_bytes() {
+        let (w, h) = (960, 720);
+        let off = |mut px: Vec<u8>| {
+            for (i, p) in px.chunks_exact_mut(4).enumerate() {
+                let (x, y) = (i % w, i / w);
+                if (x * 7 + y * 13) % 3 == 0 && (x / 7 + y) % 2 == 0 {
+                    p[0] = p[0].saturating_add(1);
+                }
+            }
+            px
+        };
+        let mut j = hand::Joiner::new(view_of(w, h, 0), w, h, 2.0, 60_000, false);
+        assert_eq!(j.push(view_of(w, h, 80), Some(200)), hand::Step::Added(80));
+        let mut j = hand::Joiner::new(off(view_of(w, h, 0)), w, h, 2.0, 60_000, false);
+        assert_ne!(j.push(off(view_of(w, h, 80)), Some(200)), hand::Step::Added(80));
+        // (the page's rows to the byte, and not with a step off)
+        assert_eq!(exact_rows(&view_of(w, h, 80), w, 80), h);
+        assert!(exact_rows(&off(view_of(w, h, 80)), w, 80) < h / 10);
     }
 }
