@@ -284,7 +284,33 @@ pub fn fill(pm: &mut PixmapMut, bd: Option<&Pixmap>, path: &Path, x: f32, y: f32
 /// the larger menu sizes on a 4K screen that was most of a frame of the ring's opening and of
 /// the toolbar.) The result is what the three fills gave, to within a rounding.
 pub fn fill_lit(pm: &mut PixmapMut, bd: Option<&Pixmap>, path: &Path, x: f32, y: f32, w: f32, h: f32, sc: f32, tint: u8, sheen: Option<(f32, f32, u8)>) {
-    let Some(bd) = bd else {
+    fill_lit_with(pm, bd.map(|b| (b, stats(b))), path, x, y, w, h, sc, tint, sheen)
+}
+
+/// What the glass takes from a backdrop before it draws on it: the average of its colours, and
+/// how bright it is.
+#[derive(Clone, Copy)]
+pub struct Stats {
+    avg: [u32; 4],
+    lum: u32,
+}
+
+/// The `Stats` of a backdrop: worked out once where one backdrop serves several shapes (the
+/// round menu's bands, arcs and hub), and not again for each of them.
+pub fn stats(bd: &Pixmap) -> Stats {
+    let d = bd.data();
+    let n = (d.len() / 4).max(1) as u32;
+    let (mut m, mut lum) = ([0u64; 3], 0u32);
+    for q in d.as_chunks::<4>().0 {
+        m = [m[0] + q[0] as u64, m[1] + q[1] as u64, m[2] + q[2] as u64];
+        lum += (q[0] as u32 + q[1] as u32 * 2 + q[2] as u32) / 4;
+    }
+    Stats { avg: [(m[0] / n as u64) as u32, (m[1] / n as u64) as u32, (m[2] / n as u64) as u32, 255], lum: lum / n }
+}
+
+/// `fill_lit` with the backdrop's `Stats` already worked out.
+pub fn fill_lit_with(pm: &mut PixmapMut, bd: Option<(&Pixmap, Stats)>, path: &Path, x: f32, y: f32, w: f32, h: f32, sc: f32, tint: u8, sheen: Option<(f32, f32, u8)>) {
+    let Some((bd, st)) = bd else {
         pm.fill_path(path, &paint(solid_rgb(), 255), FillRule::Winding, Transform::identity(), None);
         if let Some((top, height, a)) = sheen {
             let stops = vec![GradientStop::new(0.0, col(0xffffff, a)), GradientStop::new(0.4, col(0xffffff, 0))];
@@ -299,21 +325,15 @@ pub fn fill_lit(pm: &mut PixmapMut, bd: Option<&Pixmap>, path: &Path, x: f32, y:
         return;
     };
     let d = bd.data();
-    let n = (d.len() / 4).max(1) as u32;
     // A large surface is calmed: its colours are pulled towards their average, so that
     // a bright window or a strong colour behind it shows as a hint and not as a cloud.
     // A small panel keeps what is behind it. (Measured in units, not pixels: the same
     // on every screen.)
     let keep = (1.0 - (w.min(h) / sc - 192.0) / 288.0).clamp(0.22, 1.0);
-    let (mut m, mut lum) = ([0u64; 3], 0u32);
-    for q in d.as_chunks::<4>().0 {
-        m = [m[0] + q[0] as u64, m[1] + q[1] as u64, m[2] + q[2] as u64];
-        lum += (q[0] as u32 + q[1] as u32 * 2 + q[2] as u32) / 4;
-    }
-    let avg = [(m[0] / n as u64) as u32, (m[1] / n as u64) as u32, (m[2] / n as u64) as u32, 255];
+    let avg = st.avg;
     let calm = if keep < 1.0 { ((1.0 - keep) * 255.0) as u32 } else { 0 };
     // Over a bright page the tint gets denser, so the text keeps its contrast.
-    let lum = lum / n;
+    let lum = st.lum;
     // (the light theme does the opposite: denser over a dark page)
     let lum = if theme() == 1 { 255 - lum } else { lum };
     let tint = if theme() == 2 {
@@ -368,32 +388,40 @@ pub fn fill_lit(pm: &mut PixmapMut, bd: Option<&Pixmap>, path: &Path, x: f32, y:
         let (ra, rb) = ((v0.clamp(0, bh - 1) * bw) as usize * 4, ((v0 + 1).clamp(0, bh - 1) * bw) as usize * 4);
         let lit = sheen.map(|(top, height, a)| (a as f32 * (1.0 - ((yy as f32 + 0.5 - top) / height.max(0.001)).max(0.0) / 0.4)).max(0.0).round() as u32).unwrap_or(0);
         let cov = &cover[i * mw..(i + 1) * mw];
-        for (j, (px, &c)) in line.chunks_exact_mut(4).zip(cov).enumerate() {
-            if c == 0 {
+        // (eight pixels the shape does not touch are passed over at once: a band of the ring
+        // is a thin curve, and most of its box is none of it)
+        for (n, (px8, c8)) in line.chunks_mut(32).zip(cov.chunks(8)).enumerate() {
+            if c8.iter().all(|c| *c == 0) {
                 continue;
             }
-            let u = ((l + j as i32) as f32 + 0.5 - x) / DOWN as f32 - 0.5;
-            let (u0, fx) = (u.floor() as i32, ((u - u.floor()) * 256.0) as u32);
-            let (ca, cb) = (u0.clamp(0, bw - 1) as usize * 4, (u0 + 1).clamp(0, bw - 1) as usize * 4);
-            let mut back = [0u32; 4];
-            for k in 0..3 {
-                let top = d[ra + ca + k] as u32 * (256 - fx) + d[ra + cb + k] as u32 * fx;
-                let low = d[rb + ca + k] as u32 * (256 - fx) + d[rb + cb + k] as u32 * fx;
-                back[k] = (top * (256 - fy) + low * fy + 32768) >> 16;
-            }
-            back[3] = 255;
-            let c = c as u32;
-            if c == 255 {
-                px.copy_from_slice(&[back[0] as u8, back[1] as u8, back[2] as u8, 255]);
-            } else {
-                toward(px, &back, c);
-            }
-            if calm > 0 {
-                over(px, &avg_pre, calm, c);
-            }
-            over(px, &glass_pre, tint, c);
-            if lit > 0 {
-                toward(px, &[255; 4], mul(lit, c));
+            for (q, (px, &c)) in px8.chunks_exact_mut(4).zip(c8).enumerate() {
+                let j = n * 8 + q;
+                if c == 0 {
+                    continue;
+                }
+                let u = ((l + j as i32) as f32 + 0.5 - x) / DOWN as f32 - 0.5;
+                let (u0, fx) = (u.floor() as i32, ((u - u.floor()) * 256.0) as u32);
+                let (ca, cb) = (u0.clamp(0, bw - 1) as usize * 4, (u0 + 1).clamp(0, bw - 1) as usize * 4);
+                let mut back = [0u32; 4];
+                for k in 0..3 {
+                    let top = d[ra + ca + k] as u32 * (256 - fx) + d[ra + cb + k] as u32 * fx;
+                    let low = d[rb + ca + k] as u32 * (256 - fx) + d[rb + cb + k] as u32 * fx;
+                    back[k] = (top * (256 - fy) + low * fy + 32768) >> 16;
+                }
+                back[3] = 255;
+                let c = c as u32;
+                if c == 255 {
+                    px.copy_from_slice(&[back[0] as u8, back[1] as u8, back[2] as u8, 255]);
+                } else {
+                    toward(px, &back, c);
+                }
+                if calm > 0 {
+                    over(px, &avg_pre, calm, c);
+                }
+                over(px, &glass_pre, tint, c);
+                if lit > 0 {
+                    toward(px, &[255; 4], mul(lit, c));
+                }
             }
         }
     });
@@ -428,17 +456,26 @@ pub fn shade(pm: &mut PixmapMut, layers: &[Path], alpha: u8) {
     let covers: Vec<Mask> = covers.into_iter().filter_map(|m| m.into_inner().ok().flatten()).collect();
     let alpha = alpha as u32;
     rows_par(pm.data_mut(), pw, [l, t, r, b], |i, line| {
-        for m in &covers {
-            let cov = &m.data()[i * mw..(i + 1) * mw];
-            for (px, &c) in line.chunks_exact_mut(4).zip(cov) {
-                if c == 0 {
-                    continue;
-                }
-                // (the arithmetic of the fills this stands for, to the last bit: a whole pixel
-                // takes the layer as it is, a part of one its share)
-                let a = if c == 255 { alpha } else { (alpha * c as u32 + 255) >> 8 };
-                for (c, add) in px.iter_mut().zip([0, 0, 0, a as u8]) {
-                    *c = (((*c as u32 * (255 - a) + 255) >> 8) as u8).saturating_add(add);
+        let rows: Vec<&[u8]> = covers.iter().map(|m| &m.data()[i * mw..(i + 1) * mw]).collect();
+        // (eight pixels no layer touches are passed over at once: a shadow is a thin rim, and
+        // most of its box is none of it; each pixel takes the layers in their order)
+        for (j, px8) in line.chunks_mut(32).enumerate() {
+            let (c0, c1) = (j * 8, (j * 8 + 8).min(mw));
+            if rows.iter().all(|cov| cov[c0..c1].iter().all(|c| *c == 0)) {
+                continue;
+            }
+            for (q, px) in px8.chunks_exact_mut(4).enumerate() {
+                for cov in &rows {
+                    let c = cov[c0 + q];
+                    if c == 0 {
+                        continue;
+                    }
+                    // (the arithmetic of the fills this stands for, to the last bit: a whole
+                    // pixel takes the layer as it is, a part of one its share)
+                    let a = if c == 255 { alpha } else { (alpha * c as u32 + 255) >> 8 };
+                    for (c, add) in px.iter_mut().zip([0, 0, 0, a as u8]) {
+                        *c = (((*c as u32 * (255 - a) + 255) >> 8) as u8).saturating_add(add);
+                    }
                 }
             }
         }
