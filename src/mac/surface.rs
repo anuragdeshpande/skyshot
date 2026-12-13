@@ -37,6 +37,8 @@ pub enum Kind {
     Pick,
     /// Skyshot's print window.
     Print,
+    /// The control of a whole page scrolled by hand.
+    Hand,
 }
 
 /// What happened in a window. Positions are in pixels of its buffer, from the top-left.

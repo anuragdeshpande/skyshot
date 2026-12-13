@@ -81,6 +81,8 @@ extern "C" {
     pub fn CFMachPortCreateRunLoopSource(alloc: Ref, port: Ref, order: isize) -> Ref;
     pub fn CFRunLoopGetMain() -> Ref;
     pub fn CFRunLoopAddSource(rl: Ref, src: Ref, mode: Ref);
+    pub fn CFRunLoopRemoveSource(rl: Ref, src: Ref, mode: Ref);
+    pub fn CFMachPortInvalidate(port: Ref);
     pub static kCFRunLoopCommonModes: Ref;
 }
 
@@ -88,6 +90,10 @@ extern "C" {
 extern "C" {
     pub fn CGEventTapCreate(tap: u32, place: u32, options: u32, mask: u64, callback: extern "C" fn(Ref, u32, Ref, *mut c_void) -> Ref, user: *mut c_void) -> Ref;
     pub fn CGEventTapEnable(tap: Ref, on: bool);
+    pub fn CGEventTapPostEvent(proxy: Ref, e: Ref);
+    pub fn CGEventGetFlags(e: Ref) -> u64;
+    pub fn CGEventGetIntegerValueField(e: Ref, field: u32) -> i64;
+    pub fn CGEventSetIntegerValueField(e: Ref, field: u32, value: i64);
     pub static kCGColorSpaceSRGB: Ref;
     pub fn CGColorSpaceCreateWithName(name: Ref) -> Ref;
     pub fn CGColorSpaceRelease(s: Ref);
