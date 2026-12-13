@@ -1,15 +1,59 @@
 //! The small see-through windows a countdown is shown in while the screen is live (ui/count.rs),
 //! and the thin ones along the edges of an area: above everything, never taking the keyboard,
-//! and left out of what is captured or recorded.
+//! and left out of what is captured or recorded, where the system can (`left_out`). Where it
+//! cannot, nothing of them is ever in a picture all the same: the countdown's windows are
+//! hidden before the area is taken at zero, and a recording that follows a countdown begins
+//! only once they are off the screen (win/rec.rs).
 
 use crate::glass::Layer;
 use crate::wide;
 use std::mem::zeroed;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Once;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+/// Whether a countdown's window was ever not left out of what is captured (`left_out`): then a
+/// recording that follows a countdown waits for the screen to be drawn without it first.
+static SEEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether every countdown window so far was left out of what is captured.
+pub fn all_left_out() -> bool {
+    !SEEN.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For the tests: the system refuses to leave windows out of captures (on this thread).
+    pub static REFUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Asks for the window to be left out of what is captured, and reads back whether it is. Before
+/// Windows 10 2004 it cannot be (asking blackens the window in the picture instead: there, and
+/// wherever the answer is no, the request is taken back, so that the window shows as it is).
+pub fn left_out(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    unsafe {
+        #[cfg(test)]
+        if REFUSE.with(|r| r.get()) {
+            SetWindowDisplayAffinity(hwnd, WDA_NONE);
+            return false;
+        }
+        let mut has = 0u32;
+        let ok = super::menucap::leaves_out_of_captures(super::menucap::windows_build())
+            && SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0
+            && GetWindowDisplayAffinity(hwnd, &mut has) != 0
+            && has == WDA_EXCLUDEFROMCAPTURE;
+        if !ok {
+            SetWindowDisplayAffinity(hwnd, WDA_NONE);
+        }
+        ok
+    }
+}
 
 /// One such window with its picture.
 pub struct Pane {
@@ -52,8 +96,11 @@ impl Pane {
             });
             let ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | if through { WS_EX_TRANSPARENT } else { 0 };
             let hwnd = CreateWindowExW(ex, class.as_ptr(), std::ptr::null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hinst, null_mut());
-            if !hwnd.is_null() {
-                SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            // (the answer is looked at: where the window is in captures, it is hidden before
+            // anything is taken, see the module's note)
+            let out = left_out(hwnd);
+            if !hwnd.is_null() && !out {
+                SEEN.store(true, Ordering::SeqCst);
             }
             Pane { hwnd, layer: None, through, shown: false }
         }
@@ -110,5 +157,33 @@ impl Drop for Pane {
                 DestroyWindow(self.hwnd);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A countdown's window asks to be left out of captures and looks at the answer: where the
+    /// system refuses, the window says so, is not blackened in pictures (the request is taken
+    /// back) and a recording after a countdown knows to wait for the screen without it.
+    #[test]
+    fn a_countdown_window_knows_whether_it_is_left_out_of_captures() {
+        let can = super::super::menucap::leaves_out_of_captures(super::super::menucap::windows_build());
+        let pane = Pane::new(true);
+        assert!(!pane.hwnd.is_null());
+        let mut has = 0u32;
+        unsafe { GetWindowDisplayAffinity(pane.hwnd, &mut has) };
+        assert_eq!(has == WDA_EXCLUDEFROMCAPTURE, can);
+        assert_eq!(left_out(pane.hwnd), can);
+        drop(pane);
+        REFUSE.with(|r| r.set(true));
+        let pane = Pane::new(true);
+        assert!(!left_out(pane.hwnd));
+        REFUSE.with(|r| r.set(false));
+        let mut has = 1u32;
+        unsafe { GetWindowDisplayAffinity(pane.hwnd, &mut has) };
+        assert_eq!(has, WDA_NONE, "a refused request is taken back");
+        assert!(!all_left_out());
     }
 }
