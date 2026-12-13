@@ -22,7 +22,7 @@ pub enum Sound {
     RecordStart,
     /// A recording was stopped and saved.
     RecordStop,
-    /// "Copy text" put the text on the clipboard: the shutter's first click alone, lighter.
+    /// "Copy text" put the text on the clipboard: one light click.
     TextCopied,
     /// Something did not work: one low, soft tone, not an alarm.
     Error,
@@ -52,8 +52,7 @@ impl Sound {
     /// Its loudest sample, in dB below full scale: low, so that it sits under whatever plays.
     fn peak_db(self) -> f32 {
         match self {
-            Sound::Shutter => -12.0,
-            Sound::Error | Sound::Tick | Sound::LastTick => -14.0,
+            Sound::Shutter | Sound::Error | Sound::Tick | Sound::LastTick => -14.0,
             Sound::RecordStart | Sound::RecordStop => -15.0,
             Sound::TextCopied => -16.0,
         }
@@ -238,7 +237,7 @@ fn beep(v: &mut [f32], pitch: f32, len: f32, out: f32) {
 /// The sound's samples.
 pub fn samples(s: Sound) -> Vec<i16> {
     let ms = match s {
-        Sound::Shutter => 130.0,
+        Sound::Shutter => 110.0,
         Sound::Tick => 72.0,
         Sound::LastTick => 142.0,
         Sound::TextCopied => 50.0,
@@ -247,19 +246,21 @@ pub fn samples(s: Sound) -> Vec<i16> {
     };
     let mut v = vec![0.0f32; at(ms)];
     match s {
-        // A camera's "click-clack": the shutter snaps open (sharp, with a crisp edge on top),
-        // and 46 ms later falls shut (lower, softer, a little longer).
+        // A modern phone's soft shutter, a "tsk": a small click with a soft "ts" breath, and a
+        // smaller "k" 32 ms later that closes it, in a hint of room.
         Sound::Shutter => {
-            click(&mut v, 2.0, 3200.0, 3.0, 230.0, 1.0, 0x51A7);
-            burst(&mut v, 2.0, 5600.0, 0.8, 1.4, 1.2, 0x2C91);
-            click(&mut v, 48.0, 1900.0, 5.0, 170.0, 0.42, 0x0B5E);
-            burst(&mut v, 48.0, 3800.0, 0.8, 2.2, 0.27, 0x6D03);
+            burst(&mut v, 2.0, 3000.0, 1.0, 0.7, 0.9, 0x1B3D);
+            hiss(&mut v, 2.0, 40.0, 4300.0, 0.8, 0.4, 0x4E21, |t| rise(t, 1.2) * (-t / 8.0).exp());
+            glide(&mut v, 2.0, 900.0, 700.0, 6.0, 0.6, 0.08);
+            burst(&mut v, 34.0, 2300.0, 1.0, 0.6, 0.45, 0x2F65);
+            glide(&mut v, 34.0, 520.0, 380.0, 4.0, 0.5, 0.06);
+            room(&mut v, 0.08, 60.0);
         }
         // A camera self-timer's beep, 70 ms at 2 kHz.
         Sound::Tick => beep(&mut v, 2000.0, 70.0, 28.0),
         // (the last: a minor third higher and twice as long)
         Sound::LastTick => beep(&mut v, 2380.0, 140.0, 45.0),
-        // The first half of the shutter, without its crisp edge: a lighter click.
+        // One light click.
         Sound::TextCopied => click(&mut v, 2.0, 3200.0, 3.0, 230.0, 1.0, 0x51A7),
         // Two short notes of a small struck bar, a fifth apart (D and A), the second softer:
         // up to begin, down to end.
@@ -274,7 +275,7 @@ pub fn samples(s: Sound) -> Vec<i16> {
         // One low, soft "dunk".
         Sound::Error => boop(&mut v, 235.0, 150.0, 36.0, 5.0),
     }
-    finish(v, s.peak_db(), if matches!(s, Sound::Shutter) { 1.0 } else { 0.0 })
+    finish(v, s.peak_db(), matches!(s, Sound::Shutter))
 }
 
 /// The sample at a time in milliseconds.
@@ -335,36 +336,95 @@ fn burst(v: &mut [f32], start: f32, pitch: f32, width: f32, fall: f32, level: f3
     }
 }
 
-/// What every sound gets at the end: (the shutter only) the first thing that comes back from
-/// a table top, the top above what a small speaker says taken off, no standing offset, silence
-/// at both ends, and its loudness. No room and no tail: dry.
-fn finish(mut v: Vec<f32>, peak_db: f32, near: f32) -> Vec<i16> {
-    if near > 0.0 {
-        let dry = v.clone();
-        for (ms, loud) in [(2.3, 0.16f32), (3.7, -0.10), (5.9, 0.06)] {
-            let d = at(ms);
-            let mut low = 0.0f32;
-            for i in d..v.len() {
-                low += 0.45 * (dry[i - d] - low);
-                v[i] += near * loud * low;
+/// The same noise every time: a xorshift, from -1 to 1.
+fn rnd(r: &mut u32) -> f32 {
+    *r ^= *r << 13;
+    *r ^= *r >> 17;
+    *r ^= *r << 5;
+    *r as f32 / u32::MAX as f32 * 2.0 - 1.0
+}
+
+/// Noise around one pitch from `start` on, for `len` ms, shaped by `env` (ms in, 0..1 out).
+#[allow(clippy::too_many_arguments)]
+fn hiss(v: &mut [f32], start: f32, len: f32, pitch: f32, width: f32, level: f32, seed: u32, mut env: impl FnMut(f32) -> f32) {
+    let from = at(start);
+    let g = (std::f32::consts::PI * pitch / RATE as f32).tan();
+    let k = 1.0 / width;
+    let a1 = 1.0 / (1.0 + g * (g + k));
+    let (a2, mut s1, mut s2, mut r) = (g * a1, 0.0f32, 0.0f32, seed | 1);
+    let a3 = g * a2;
+    for (i, x) in v.iter_mut().enumerate().skip(from) {
+        let ms = (i - from) as f32 * 1000.0 / RATE as f32;
+        if ms > len {
+            break;
+        }
+        let v3 = rnd(&mut r) - s2;
+        let band = a1 * s1 + a2 * v3;
+        let low = s2 + a2 * s1 + a3 * v3;
+        s1 = 2.0 * band - s1;
+        s2 = 2.0 * low - s2;
+        *x += level * env(ms) * band * k;
+    }
+}
+
+/// A small room: a few short echoes that feed back and lose their top, `mix` of them, dying
+/// by 60 dB in `rt60` ms.
+fn room(v: &mut [f32], mix: f32, rt60: f32) {
+    let dry = v.to_vec();
+    for (d_ms, sign) in [(4.7f32, 1.0f32), (7.3, -0.85), (10.9, 0.75), (13.7, -0.65)] {
+        let d = at(d_ms);
+        let g = 10f32.powf(-3.0 * d_ms / rt60);
+        let mut y = vec![0.0f32; v.len()];
+        let mut low = 0.0f32;
+        for i in d..v.len() {
+            low += 0.45 * (y[i - d] - low);
+            y[i] = dry[i - d] + g * low;
+            v[i] += mix * sign * y[i];
+        }
+    }
+}
+
+/// What every sound gets at the end: the top above what a small speaker says taken off (the
+/// shutter, `steep`: nothing above about 11 kHz, cut sharply), no standing offset, silence at
+/// both ends, and its loudness.
+fn finish(mut v: Vec<f32>, peak_db: f32, steep: bool) -> Vec<i16> {
+    if steep {
+        // (Butterworth, eighth order, at 11 kHz)
+        let w0 = std::f32::consts::TAU * 11_000.0 / RATE as f32;
+        for q in [0.5098f32, 0.6013, 0.9000, 2.5629] {
+            let alpha = w0.sin() / (2.0 * q);
+            let (c, a0) = (w0.cos(), 1.0 + alpha);
+            let (b0, b1, a1, a2) = ((1.0 - c) / 2.0 / a0, (1.0 - c) / a0, -2.0 * c / a0, (1.0 - alpha) / a0);
+            let (mut x1, mut x2, mut y1, mut y2) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for x in v.iter_mut() {
+                let y = b0 * *x + b1 * x1 + b0 * x2 - a1 * y1 - a2 * y2;
+                (x2, x1, y2, y1) = (x1, *x, y1, y);
+                *x = y;
             }
         }
     }
-    // The top taken off, twice over (gently above 9 kHz), then anything standing still
+    // (else the top taken off, twice over, gently above 9 kHz) Then anything standing still
     // (below 35 Hz) taken out.
     let c = 1.0 - (-std::f32::consts::TAU * 9000.0 / RATE as f32).exp();
     let (mut l1, mut l2, mut px, mut py) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     for x in v.iter_mut() {
-        l1 += c * (*x - l1);
-        l2 += c * (l1 - l2);
-        py = l2 - px + 0.995 * py;
-        px = l2;
+        let l = if steep {
+            *x
+        } else {
+            l1 += c * (*x - l1);
+            l2 += c * (l1 - l2);
+            l2
+        };
+        py = l - px + 0.995 * py;
+        px = l;
         *x = py;
     }
+    let mean = if steep { v.iter().sum::<f32>() / v.len() as f32 } else { 0.0 };
     // Silence at both ends: in over 0.4 ms (the notes bring their own, slower start), out over
     // the last 14 ms.
     let (n, fin, fout) = (v.len(), at(0.4).max(1), at(14.0));
     for (i, x) in v.iter_mut().enumerate() {
+        *x -= mean;
         if i < fin {
             *x *= rise(i as f32, fin as f32);
         }
@@ -444,7 +504,12 @@ mod tests {
             let v = samples(s);
             let moved: f64 = v.windows(2).map(|w| ((w[1] - w[0]) as f64).powi(2)).sum();
             let size: f64 = v.iter().map(|x| (*x as f64).powi(2)).sum();
-            let most = if matches!(s, Sound::RecordStart | Sound::RecordStop | Sound::Error) { 0.03 } else { 0.3 };
+            // (the shutter's soft "ts" breath sits higher, around 4 kHz: up to 0.55)
+            let most = match s {
+                Sound::RecordStart | Sound::RecordStop | Sound::Error => 0.03,
+                Sound::Shutter => 0.55,
+                _ => 0.3,
+            };
             assert!(moved / size < most, "{s:?} is bright: {}", moved / size);
         }
     }
@@ -468,8 +533,8 @@ mod tests {
                 Sound::TextCopied => top + 25,
                 // (a tick is a held beep: down by the end of its time, the last 6 ms left for it)
                 Sound::Tick | Sound::LastTick => e.len() - 6,
-                // (the shutter: after its second click, which comes within 60 ms of the first)
-                Sound::Shutter => top + 60 + 30,
+                // (the shutter: after its "k", which comes within 40 ms of the first click)
+                Sound::Shutter => top + 40 + 30,
                 Sound::RecordStart | Sound::RecordStop | Sound::Error => e.len() * 4 / 5,
             };
             let left = e[from..].iter().cloned().fold(-200.0, f32::max);
@@ -479,24 +544,26 @@ mod tests {
         }
     }
 
-    /// The shutter is a "click-clack": two short clicks 30 to 60 ms apart, the first the
-    /// louder, with all but silence between them and no more than 200 ms in all.
+    /// The shutter is a phone's soft "tsk": a click with its breath, 10 dB down within
+    /// 12 ms and 20 within 22, and a smaller "k" 25 to 40 ms after it, 3 to 12 dB softer, with a quiet stretch
+    /// between them; a hint of room after, 30 dB down by 70 ms, and no more than 120 ms in all.
     #[test]
-    fn the_shutter_is_two_clicks() {
+    fn the_shutter_is_a_soft_tsk() {
         let e = loudness(Sound::Shutter);
-        assert!(e.len() <= 200 && e.len() >= 120, "{} ms", e.len());
+        assert!((100..=120).contains(&e.len()), "{} ms", e.len());
         let first = e.iter().position(|x| *x == 0.0).unwrap();
-        assert!(first < 8, "the first click comes at {first} ms");
-        let (second, loud) = e.iter().enumerate().skip(first + 20).fold((0, -200.0f32), |m, (i, x)| if *x > m.1 { (i, *x) } else { m });
-        assert!((30..=60).contains(&(second - first)), "the clicks are {} ms apart", second - first);
-        assert!((-12.0..-2.0).contains(&loud), "the second click is at {loud} dB of the first");
-        let gap = e[first + 15..second - 3].iter().cloned().fold(0.0, f32::min);
-        assert!(gap < loud - 12.0, "between the clicks: {gap} dB");
-        // (each is short: 20 dB down within 12 ms, the softer second within 15)
-        assert!(e[first + 12] < -20.0 && e[second + 15] < loud - 20.0, "{} {}", e[first + 12], e[second + 15]);
+        assert!(first < 8, "it comes at {first} ms");
+        assert!(e[first + 12] < -10.0 && e[first + 22] < -20.0, "{} {}", e[first + 12], e[first + 22]);
+        let (k, loud) = e.iter().enumerate().skip(first + 20).fold((0, -200.0f32), |m, (i, x)| if *x > m.1 { (i, *x) } else { m });
+        assert!((25..=40).contains(&(k - first)), "the k comes {} ms after", k - first);
+        assert!((-12.0..-3.0).contains(&loud), "the k is at {loud} dB");
+        let gap = e[first + 18..k - 3].iter().cloned().fold(0.0, f32::min);
+        assert!(gap < loud - 10.0, "before the k: {gap} dB");
+        assert!(e[70..].iter().all(|x| *x < -30.0), "{:?}", &e[70..]);
     }
 
-    /// The lighter click is the shutter's first, and the last tick sits above the tick.
+    /// The light click is softer and duller than the shutter, and the last tick sits above
+    /// the tick.
     #[test]
     fn the_clicks_are_related() {
         // (where a sound's energy sits: the same measure as the harshness)
@@ -505,9 +572,8 @@ mod tests {
             moved / v.iter().map(|x| (*x as f64).powi(2)).sum::<f64>()
         };
         assert!(bright(&samples(Sound::LastTick)) > bright(&samples(Sound::Tick)) * 1.1);
-        // (the same click, without the shutter's crisp edge)
         assert!(bright(&samples(Sound::TextCopied)) < bright(&samples(Sound::Shutter)[..at(40.0)]));
-        assert!(Sound::TextCopied.peak_db() < Sound::Shutter.peak_db() - 3.0);
+        assert!(Sound::TextCopied.peak_db() < Sound::Shutter.peak_db());
         assert!(samples(Sound::TextCopied).len() < samples(Sound::Shutter).len() / 2);
         // (the last tick: twice as long)
         assert_eq!((samples(Sound::Tick).len(), samples(Sound::LastTick).len()), (at(72.0), at(142.0)));
