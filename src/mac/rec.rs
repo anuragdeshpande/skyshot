@@ -191,6 +191,9 @@ struct Rec {
     /// Begun by a countdown: where it came from, and the overlay comes back over that area
     /// once the recording is saved (`come_back`).
     again: Option<super::overlay::Again>,
+    /// The area recorded (x, y, w, h in points): the recording's card flies in from there, as
+    /// on Windows.
+    area: [f64; 4],
     /// Held locked while recording: the installer of another copy sees it and leaves this one
     /// running (see `recording_elsewhere`).
     _busy: Option<std::fs::File>,
@@ -438,7 +441,7 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool) {
         return;
     };
     pill.hide_from_capture();
-    let mut rec = Rec { shared, stream, _sink: sink, path, frame, pill, started: Instant::now(), scale: s, hover: None, stopping: false, again: None, _busy: busy };
+    let mut rec = Rec { shared, stream, _sink: sink, path, frame, pill, started: Instant::now(), scale: s, hover: None, stopping: false, again: None, area: [x, y, w, h], _busy: busy };
     rec.render();
     rec.pill.show(false);
     REC.with(|c| *c.borrow_mut() = Some(rec));
@@ -529,7 +532,9 @@ pub fn finished(ok: bool) {
             Some(path) => {
                 crate::config::count(crate::config::Counted::Recording);
                 crate::sound::play(crate::sound::Sound::RecordStop);
-                // (its card in the corner: its first picture, Trim, its folder)
+                // (its card in the corner: its first picture, Trim, its folder, flying in from
+                // the area recorded)
+                super::fly::fly_from(rec.area);
                 super::thumb::show_film("Recording saved", &path)
             }
             None => crate::notify("Recording discarded", ""),
