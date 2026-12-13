@@ -16,7 +16,7 @@ pub enum Sound {
     Shutter,
     /// One second of a countdown.
     Tick,
-    /// Its last second: a touch higher.
+    /// Its last second: higher and longer, so that it says "now".
     LastTick,
     /// A recording begins.
     RecordStart,
@@ -53,10 +53,9 @@ impl Sound {
     fn peak_db(self) -> f32 {
         match self {
             Sound::Shutter => -12.0,
-            Sound::Error => -14.0,
+            Sound::Error | Sound::Tick | Sound::LastTick => -14.0,
             Sound::RecordStart | Sound::RecordStop => -15.0,
-            Sound::LastTick | Sound::TextCopied => -16.0,
-            Sound::Tick => -17.0,
+            Sound::TextCopied => -16.0,
         }
     }
 }
@@ -212,11 +211,24 @@ fn boop(v: &mut [f32], pitch_from: f32, pitch_to: f32, fall: f32, attack: f32) {
     glide(v, 0.0, pitch_from * 2.0, pitch_to * 2.0, fall * 0.55, attack, 0.16);
 }
 
+/// A camera self-timer's beep: a clean tone that comes in over 6 ms, holds for `len` ms while
+/// it dies a little, and goes over the last `out` ms, with two quiet overtones.
+fn beep(v: &mut [f32], pitch: f32, len: f32, out: f32) {
+    for (i, x) in v.iter_mut().enumerate() {
+        let t = i as f32 / RATE as f32;
+        let ms = t * 1000.0;
+        let sum: f32 = [(1.0f32, 1.0f32), (2.0, 0.05), (3.0, 0.015)].iter().map(|&(times, loud)| loud * (std::f32::consts::TAU * pitch * times * t).sin()).sum();
+        *x += rise(ms, 6.0) * rise((len - ms).max(0.0), out) * (-ms / 260.0).exp() * sum;
+    }
+}
+
 /// The sound's samples.
 pub fn samples(s: Sound) -> Vec<i16> {
     let ms = match s {
         Sound::Shutter => 130.0,
-        Sound::Tick | Sound::LastTick | Sound::TextCopied => 50.0,
+        Sound::Tick => 72.0,
+        Sound::LastTick => 142.0,
+        Sound::TextCopied => 50.0,
         Sound::RecordStart | Sound::RecordStop => 260.0,
                 Sound::Error => 180.0,
     };
@@ -230,10 +242,10 @@ pub fn samples(s: Sound) -> Vec<i16> {
             click(&mut v, 48.0, 1900.0, 5.0, 170.0, 0.42, 0x0B5E);
             burst(&mut v, 48.0, 3800.0, 0.8, 2.2, 0.27, 0x6D03);
         }
-        // A clock's tick: one small click.
-        Sound::Tick => click(&mut v, 1.0, 2300.0, 2.2, 420.0, 1.0, 0x71C4),
-        // (the same, a touch higher)
-        Sound::LastTick => click(&mut v, 1.0, 2900.0, 2.2, 520.0, 1.0, 0x71C4),
+        // A camera self-timer's beep, 70 ms at 2 kHz.
+        Sound::Tick => beep(&mut v, 2000.0, 70.0, 28.0),
+        // (the last: a minor third higher and twice as long)
+        Sound::LastTick => beep(&mut v, 2380.0, 140.0, 45.0),
         // The first half of the shutter, without its crisp edge: a lighter click.
         Sound::TextCopied => click(&mut v, 2.0, 3200.0, 3.0, 230.0, 1.0, 0x51A7),
         // Two short notes of a small struck bar, a fifth apart (D and A), the second softer:
@@ -440,7 +452,9 @@ mod tests {
             let e = loudness(s);
             let top = e.iter().position(|x| *x == 0.0).unwrap();
             let from = match s {
-                Sound::Tick | Sound::LastTick | Sound::TextCopied => top + 25,
+                Sound::TextCopied => top + 25,
+                // (a tick is a held beep: down by the end of its time, the last 6 ms left for it)
+                Sound::Tick | Sound::LastTick => e.len() - 6,
                 // (the shutter: after its second click, which comes within 60 ms of the first)
                 Sound::Shutter => top + 60 + 30,
                 Sound::RecordStart | Sound::RecordStop | Sound::Error => e.len() * 4 / 5,
@@ -482,13 +496,33 @@ mod tests {
         assert!(bright(&samples(Sound::TextCopied)) < bright(&samples(Sound::Shutter)[..at(40.0)]));
         assert!(Sound::TextCopied.peak_db() < Sound::Shutter.peak_db() - 3.0);
         assert!(samples(Sound::TextCopied).len() < samples(Sound::Shutter).len() / 2);
-        assert_eq!(samples(Sound::Tick).len(), samples(Sound::LastTick).len());
+        // (the last tick: twice as long)
+        assert_eq!((samples(Sound::Tick).len(), samples(Sound::LastTick).len()), (at(72.0), at(142.0)));
         // (a recording's two notes: up to begin, down to end; counted by how often they cross)
         let crossings = |v: &[i16]| v.windows(2).filter(|w| (w[0] < 0) != (w[1] < 0)).count();
         for (s, up) in [(Sound::RecordStart, true), (Sound::RecordStop, false)] {
             let v = samples(s);
             let (a, b) = (crossings(&v[at(5.0)..at(45.0)]), crossings(&v[at(110.0)..at(150.0)]));
             assert!(if up { b > a } else { b < a }, "{s:?}: {a} then {b}");
+        }
+    }
+
+    /// A tick is a self-timer's beep: one clean tone, 2 kHz (its last a minor third higher, at
+    /// 2.38 kHz), held near full loudness for most of its time, never a click.
+    #[test]
+    fn a_tick_is_a_self_timers_beep() {
+        for (s, hz, held) in [(Sound::Tick, 2000.0, 40.0), (Sound::LastTick, 2380.0, 85.0)] {
+            let v = samples(s);
+            // (its pitch, from how often it crosses the middle while held)
+            let part = &v[at(10.0)..at(50.0)];
+            let crossings = part.windows(2).filter(|w| (w[0] < 0) != (w[1] < 0)).count() as f32;
+            let pitch = crossings / 2.0 / 0.040;
+            assert!((pitch - hz).abs() < hz * 0.02, "{s:?} is at {pitch} Hz");
+            // (held: within 3 dB of its loudest from 8 ms to `held`)
+            let e = loudness(s);
+            assert!(e[8..held as usize].iter().all(|x| *x > -3.0), "{s:?}: {:?}", &e[8..held as usize]);
+            // (and it comes in gently: the first millisecond well under it)
+            assert!(e[0] < -6.0, "{s:?} starts at {} dB", e[0]);
         }
     }
 
