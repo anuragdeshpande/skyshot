@@ -220,17 +220,22 @@ struct State {
     spare_fade: Vec<u8>,
     /// The panel's glass, filled for the highest the panel is and kept by what it is filled
     /// from (`draw`).
-    glass: Option<(u64, Vec<u8>)>,
+    glass: Vec<(u64, u8, Vec<u8>)>,
     /// How many rows of the made-up screen lie above what the panel shows (pixels).
     crop: i32,
     /// The buffer the panel was last drawn into, what panel that was, and a sum over what was
     /// left in it (`draw`): a buffer that holds something else is drawn whole.
     last: Option<((usize, usize), u64, u64)>,
     dirty: bool,
+    /// The part of the buffer the last `draw` changed, where it was not all of it (`drew_part`).
+    part: Option<[i32; 4]>,
+    /// A change seen at a frame, and when: the new picture is made at the next (`advance`).
+    later: Option<Instant>,
 }
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
+
 }
 
 /// A made-up page of w x h pixels (ui/preview.rs draws it: a wallpaper and one window of an
@@ -378,6 +383,7 @@ impl Scene {
         if self.ov.count.is_none() {
             return &self.frame;
         }
+
         let (fw, fh) = (self.ov.shot.w, self.ov.shot.h);
         let veil = (self.ov.count_veil().clamp(0.0, 1.0) * 256.0) as u32;
         self.full.resize(self.frame.len(), 0);
@@ -402,18 +408,25 @@ impl Scene {
             buf.clear();
             buf.resize((r.w() * r.h() * 4) as usize, 0);
             paint(&mut buf);
-            for y in r.t.max(0)..r.b.min(fh) {
-                for x in r.l.max(0)..r.r.min(fw) {
-                    let (i, j) = (((y * fw + x) * 4) as usize, (((y - r.t) * r.w() + x - r.l) * 4) as usize);
-                    let k = 255 - buf[j + 3] as u32;
+            // (laid over the picture, the rows shared out over the cores: the countdown's
+            // shape is large while it bursts)
+            let (l, t, rr, b) = (r.l.max(0), r.t.max(0), r.r.min(fw), r.b.min(fh));
+            if rr <= l || b <= t {
+                return;
+            }
+            let src = &buf;
+            glass::rows_par(full, fw, [l, t, rr, b], |i, line| {
+                let j = ((((t + i as i32) - r.t) * r.w() + (l - r.l)) * 4) as usize;
+                for (d, p) in line.chunks_exact_mut(4).zip(src[j..].chunks_exact(4)) {
+                    let k = 255 - p[3] as u32;
                     if k == 255 {
                         continue;
                     }
                     for c in 0..3 {
-                        full[i + c] = (buf[j + c] as u32 + (full[i + c] as u32 * k + 127) / 255).min(255) as u8;
+                        d[c] = (p[c] as u32 + (d[c] as u32 * k + 127) / 255).min(255) as u8;
                     }
                 }
-            }
+            });
         };
         let ov = &self.ov;
         if let Some(strips) = ov.count_strips() {
@@ -449,11 +462,19 @@ fn advance(st: &mut State, spec: Spec, w: i32, h: i32, least: i32, s: f32) -> bo
             // has room for: after a drag one picture fades into the other.
             let fits = st.scene.as_ref().map(|sc| fits(&spec, sc.zoom, uw, uh)).unwrap_or(false);
             if off && !(held && fits) {
+                // (a step by the keys, or the slider let go: made at the next frame, as a
+                // change is below; not while it is dragged, which is followed every frame)
+                let at = st.later.take();
+                if at.is_none() && !held && st.scene.as_ref().map(|sc| sc.drawn).unwrap_or(false) {
+                    st.later = Some(anim::now());
+                    st.dirty = true;
+                    return false;
+                }
                 let mut px = std::mem::take(&mut st.spare_fade);
                 if let Some(old) = st.scene.as_mut().filter(|sc| was == Some(spec) && !reduced && sc.drawn) {
                     let (ow, oh, oo) = (old.w, old.h, old.over);
                     shrink(old.picture(), ow, oh, oo, &mut px);
-                    st.fade = Some((px, anim::now(), 0.0, 0.25));
+                    st.fade = Some((px, at.unwrap_or_else(anim::now), 0.0, 0.25));
                 }
                 if let Some(old) = st.scene.take() {
                     old.retire(st);
@@ -475,7 +496,16 @@ fn advance(st: &mut State, spec: Spec, w: i32, h: i32, least: i32, s: f32) -> bo
                 st.play = None;
             }
         } else {
-            // What it showed fades into what it shows now; then what was changed plays.
+            // What it showed fades into what it shows now; then what was changed plays. (Made
+            // at the frame after the change: the frame of the click draws the Settings window
+            // alone, and shows the change there at once. Nothing of the new picture would show
+            // in it anyway: the fade begins with the old one whole. Its clock is the click's.)
+            let at = st.later.take();
+            if at.is_none() && st.scene.as_ref().map(|sc| sc.drawn).unwrap_or(false) {
+                st.later = Some(anim::now());
+                st.dirty = true;
+                return false;
+            }
             let what = was.filter(|_| same_size).and_then(|b| spec.changed(&b));
             if same_size && !reduced {
                 let mut px = std::mem::take(&mut st.spare_fade);
@@ -492,6 +522,14 @@ fn advance(st: &mut State, spec: Spec, w: i32, h: i32, least: i32, s: f32) -> bo
             st.scene = Some(Scene::build(st, spec, w, h, least, s, !reduced));
             if let Some(o) = what {
                 start(st, o, false, s);
+            }
+            if let Some(at) = at {
+                if let Some(f) = st.fade.as_mut() {
+                    f.1 = at;
+                }
+                if let Some(p) = st.play.as_mut() {
+                    p.1 = at;
+                }
             }
             changed = true;
         }
@@ -672,6 +710,12 @@ fn shrink(src: &[u8], w: i32, h: i32, over: i32, out: &mut Vec<u8>) {
     }
 }
 
+/// The part of its buffer (left, top, right, bottom) the last `draw` that changed it changed,
+/// where that was not all of it: only that part need be shown again.
+pub fn drew_part() -> Option<[i32; 4]> {
+    STATE.with(|st| st.try_borrow().ok().and_then(|st| st.part))
+}
+
 /// Settings tells which option its pointer is on (None: none): the one it came onto plays.
 pub fn point(o: Option<Opt>, s: f32) {
     STATE.with(|st| {
@@ -751,7 +795,7 @@ pub fn animating() -> bool {
 pub fn rest() {
     STATE.with(|st| {
         let Ok(mut st) = st.try_borrow_mut() else { return };
-        (st.play, st.fade, st.pointed, st.hand, st.dirty) = (None, None, None, None, false);
+        (st.play, st.fade, st.pointed, st.hand, st.dirty, st.later) = (None, None, None, None, false, None);
         if let Some(g) = st.slide.as_mut() {
             *g = Glide::at(0.0);
         }
@@ -780,6 +824,99 @@ fn stage_rect(w: f32, hh: f32, s: f32, right: bool) -> (f32, R) {
     (x0, R { l: x0.round() as i32 + u(PAD), t: u(M + HEAD), r: x0.round() as i32 + u(w - PAD), b: u(M + hh - PAD) })
 }
 
+/// The panel's glass for the theme as it is, filled when it is not kept: one for each theme,
+/// for the panel at `place` (changing the theme then fills none: `warm` fills the others).
+#[allow(clippy::too_many_arguments)]
+fn fill_glass(st: &mut State, place: u64, lw: i32, lh: i32, bd: Option<&Pixmap>, x0: f32, y0: f32, pw: f32, s: f32) {
+    let th = theme();
+    let n = (lw * lh * 4) as usize;
+    if st.glass.iter().any(|(p, t, px)| *p == place && *t == th && px.len() == n) {
+        return;
+    }
+    st.glass.retain(|(p, t, _)| *p == place && *t != th);
+    st.glass.push((place, th, glass::panel_glass(lw, lh, bd, x0, y0, pw, crate::ui::settings::H * s, 14.0 * s, s, 132)));
+}
+
+/// Fills ahead the panel's glass for a theme that has none yet (the panel as `draw` was last
+/// given it: `lw` x `lh`, `w` units wide, at the right or the left, over `bd`), one theme a
+/// call; while nothing in it moves. True while more is left.
+pub fn warm(lw: i32, lh: i32, s: f32, right: bool, w: f32, bd: Option<&Pixmap>) -> bool {
+    STATE.with(|st| {
+        let Ok(mut st) = st.try_borrow_mut() else { return false };
+        use std::hash::{Hash, Hasher};
+        let mut hs = std::collections::hash_map::DefaultHasher::new();
+        (lw, lh, s.to_bits(), right, w.to_bits(), sum_of(bd)).hash(&mut hs);
+        let place = hs.finish();
+        let x0 = if right { GAP } else { M } * s;
+        let now = theme();
+        for th in [(now + 1) % 3, (now + 2) % 3] {
+            if !st.glass.iter().any(|(p, t, _)| *p == place && *t == th) {
+                set_theme(th);
+                fill_glass(&mut st, place, lw, lh, bd, x0, M * s, w * s, s);
+                set_theme(now);
+                return true;
+            }
+        }
+        false
+    })
+}
+
+/// How many rows at the top and at the foot of the picture's bed have its rounded corners
+/// (`bed`): those the picture is blended into (`draw`), and a few more.
+fn bed_rows(s: f32) -> i32 {
+    (9.0 * s).ceil() as i32 + 5
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For the tests: the bed filled whole, as it was, to compare with.
+    static BED_WHOLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The picture's bed, a shade darker than the panel with a hairline, under `stage`. Only what
+/// of it shows is filled: the rows of its rounded corners, and the ring round the picture
+/// between them (the picture covers the rest). Filled whole it was most of the time a frame of
+/// the panel took while the Settings window's height glided. The same pixels as the whole fill
+/// where they show: the bed's sides lie on whole pixels, so between its corners its ring is
+/// covered whole, as a plain rectangle covers it.
+fn bed(px: &mut [u8], lw: i32, lh: i32, stage: R, s: f32) {
+    let (x, y, w, h, r) = (stage.l as f32 - 1.0, stage.t as f32 - 1.0, stage.w() as f32 + 2.0, stage.h() as f32 + 2.0, 9.0 * s + 1.0);
+    let Some(path) = rrect(x, y, w, h, r) else { return };
+    let p = paint(0x000000, la(60));
+    let n = bed_rows(s);
+    #[cfg(test)]
+    let whole = BED_WHOLE.with(|b| b.get());
+    #[cfg(not(test))]
+    let whole = false;
+    if whole || stage.h() < 4 * n || stage.w() < 40 {
+        if let Some(mut pm) = PixmapMut::from_bytes(px, lw as u32, lh as u32) {
+            pm.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
+        }
+        return;
+    }
+    // (the rows of the corners: the path filled in a picture of just those rows)
+    for (a, b) in [(stage.t - 1, stage.t + n), (stage.b - n, stage.b + 1)] {
+        let (a, b) = (a.clamp(0, lh), b.clamp(0, lh));
+        if b <= a {
+            continue;
+        }
+        if let Some(mut pm) = PixmapMut::from_bytes(&mut px[(a * lw * 4) as usize..(b * lw * 4) as usize], lw as u32, (b - a) as u32) {
+            pm.fill_path(&path, &p, FillRule::Winding, Transform::from_translate(0.0, -a as f32), None);
+        }
+    }
+    // (the ring between them: a column of a pixel at either side)
+    let (a, b) = ((stage.t + n).clamp(0, lh), (stage.b - n).clamp(0, lh));
+    if b > a {
+        if let Some(mut pm) = PixmapMut::from_bytes(&mut px[(a * lw * 4) as usize..(b * lw * 4) as usize], lw as u32, (b - a) as u32) {
+            for col in [stage.l - 1, stage.r] {
+                if let Some(rect) = tiny_skia::Rect::from_xywh(col as f32, 0.0, 1.0, (b - a) as f32) {
+                    pm.fill_rect(rect, &p, Transform::identity(), None);
+                }
+            }
+        }
+    }
+}
+
 /// A quick sum of the blurred screen behind a panel, to tell one from another.
 fn sum_of(bd: Option<&Pixmap>) -> u64 {
     bd.map(|b| b.data().iter().step_by(61).fold(b.data().len() as u64, |a, &x| a.wrapping_mul(31).wrapping_add(x as u64))).unwrap_or(0)
@@ -801,6 +938,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, right: bool, w: f32, hh: f
     STATE.with(|st| {
         let mut st = st.borrow_mut();
         st.dirty = false;
+        st.part = None;
         let high = crate::ui::settings::H;
         let hh = hh.min(high);
         let (x0, stage) = stage_rect(w, hh, s, right);
@@ -816,7 +954,8 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, right: bool, w: f32, hh: f
         };
         use std::hash::Hash;
         let behind = sum_of(bd);
-        let glass_key = hash(&|hs| (lw, lh, s.to_bits(), right, w.to_bits(), theme(), behind).hash(hs));
+        let place = hash(&|hs| (lw, lh, s.to_bits(), right, w.to_bits(), behind).hash(hs));
+        let glass_key = hash(&|hs| (place, theme()).hash(hs));
         let key = hash(&|hs| (glass_key, hh.to_bits()).hash(hs));
         // (the same buffer as at the last frame, with the same panel in it: only the picture's
         // bed is put back, since the picture is laid over it again)
@@ -829,17 +968,15 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, right: bool, w: f32, hh: f
             // (its glass is filled once, for the highest it is: `glass::panel_kept` cuts it to
             // the height it has now, which glides with the Settings window's)
             let (y0, pw) = (M * s, w * s);
-            if !matches!(&st.glass, Some((k, px)) if *k == glass_key && px.len() == buf.len()) {
-                st.glass = Some((glass_key, glass::panel_glass(lw, lh, bd, x0, y0, pw, high * s, 14.0 * s, s, 132)));
-            }
+            fill_glass(&mut st, place, lw, lh, bd, x0, y0, pw, s);
             let mut px = st.chrome.take().map(|(_, px)| px).unwrap_or_default();
             px.clear();
             px.resize(buf.len(), 0);
-            if let (Some(mut pm), Some((_, kept))) = (PixmapMut::from_bytes(&mut px, lw as u32, lh as u32), st.glass.as_ref()) {
+            let th = theme();
+            if let (Some(mut pm), Some((_, _, kept))) = (PixmapMut::from_bytes(&mut px, lw as u32, lh as u32), st.glass.iter().find(|(p, t, _)| *p == place && *t == th)) {
                 glass::panel_kept(&mut pm, kept, x0, y0, pw, hh * s, 14.0 * s, s);
-                // (the picture's bed: a shade darker, with a hairline)
-                fill_rrect(&mut pm, stage.l as f32 - 1.0, stage.t as f32 - 1.0, stage.w() as f32 + 2.0, stage.h() as f32 + 2.0, 9.0 * s + 1.0, 0x000000, la(60));
             }
+            bed(&mut px, lw, lh, stage, s);
             let tx = (x0 + 16.0 * s).round() as i32;
             text::draw(&mut px, lw, lh, tx, ((M + 11.0) * s).round() as i32, TITLE, Font::Body, ink(), 255, s);
             let room = w - 32.0;
@@ -859,7 +996,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, right: bool, w: f32, hh: f
         let crop = ((whole.h() - stage.h()) / 2).max(0);
         let moved = advance(&mut st, spec, stage.w(), whole.h().max(stage.h()), least, s) || st.crop != crop;
         st.crop = crop;
-        let State { scene, view, fade, chrome, last, spare_fade, .. } = &mut *st;
+        let State { scene, view, fade, chrome, last, spare_fade, part, .. } = &mut *st;
         let Some(sc) = scene.as_mut() else { return !same };
         let fading = fade.is_some();
         if fade.as_ref().map(|(old, since, hold, time)| old.len() != (sc.w * sc.h * 4) as usize || anim::since(since).as_secs_f32() >= hold + time).unwrap_or(false) {
@@ -872,6 +1009,8 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, right: bool, w: f32, hh: f
             *last = Some((at, key, sample(buf)));
             return false;
         }
+        // (over the frame before, only the picture and the ring round it change)
+        *part = same.then_some([stage.l - 2, stage.t - 2, stage.r + 2, stage.b + 2]);
         if let Some((_, px)) = chrome.as_ref() {
             if same {
                 // (round its bed, where the hairline of the picture lies half outside it, and
@@ -1128,6 +1267,8 @@ mod tests {
                         solid("on its way", s);
                         // (one picture fades into the next)
                         crate::config::update(|c| c.menu_look = 1 - c.menu_look.min(1));
+                        // (the frame of the change shows the picture as it was; the next makes it)
+                        solid("the frame of a change", s);
                         solid("fading into another look", s);
                         assert!(STATE.with(|st| st.borrow().fade.is_some() || anim::reduced()));
                         std::thread::sleep(std::time::Duration::from_millis(40));
@@ -1281,10 +1422,13 @@ mod tests {
                     for (what, change) in changes {
                         let saved = crate::config::get();
                         crate::config::update(|c| change(c));
+                        // (made at the frame after the change)
+                        drawn(S);
                         drawn(S);
                         let shows = STATE.with(|st| st.borrow().scene.as_ref().map(|sc| (sc.spec.menu, sc.spec.look)) == Some((Spec::now().menu, Spec::now().look)));
                         let differs = rested() != plain;
                         crate::config::update(|c| *c = saved.clone());
+                        drawn(S);
                         drawn(S);
                         if !shows || !differs {
                             return Err(what);
@@ -1434,6 +1578,74 @@ mod tests {
             },
         );
         reset();
+    }
+
+    /// A change is made at the frame after it: the frame of the change keeps the picture as
+    /// it was (the Settings window shows the change in it alone) and asks for the next, which
+    /// makes the new picture with the change's own clock, so the fade runs as it did.
+    #[test]
+    fn a_change_is_made_at_the_frame_after_it() {
+        let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        with(
+            |c| (c.capture_menu, c.menu_look, c.menu_focus) = (1, 0, 1),
+            || {
+                reset();
+                let (lw, lh) = window(420.0, crate::ui::settings::H, S);
+                let mut buf = vec![0u8; (lw * lh * 4) as usize];
+                draw(&mut buf, lw, lh, S, true, 420.0, 600.0, None);
+                let t0 = Instant::now();
+                while animating() && t0.elapsed().as_secs_f32() < 20.0 {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    draw(&mut buf, lw, lh, S, true, 420.0, 600.0, None);
+                }
+                draw(&mut buf, lw, lh, S, true, 420.0, 600.0, None);
+                let before = buf.clone();
+                let spec = || STATE.with(|st| st.borrow().scene.as_ref().map(|sc| sc.spec.look.halo));
+                assert_eq!(spec(), Some(false));
+                crate::config::update(|c| c.menu_look = 1);
+                let changed = draw(&mut buf, lw, lh, S, true, 420.0, 600.0, None);
+                assert!(!changed && buf == before, "the frame of the change drew the preview");
+                assert!(animating(), "no frame is asked for after the change");
+                let asked = STATE.with(|st| st.borrow().later).expect("the change is waiting");
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                draw(&mut buf, lw, lh, S, true, 420.0, 600.0, None);
+                assert_eq!(spec(), Some(true), "the next frame did not make the new picture");
+                if !anim::reduced() {
+                    assert_eq!(STATE.with(|st| st.borrow().fade.as_ref().map(|f| f.1)), Some(asked), "the fade does not run from the change");
+                }
+            },
+        );
+        reset();
+    }
+
+    /// The picture's bed, filled only where it shows, is pixel for pixel the bed filled whole
+    /// there: everywhere but under the picture between its corners. And the picture is blended
+    /// into no more rows of it at its corners than are filled.
+    #[test]
+    fn the_bed_is_filled_where_it_shows_as_it_was_filled_whole() {
+        for s in [1.0f32, 1.25, 2.0] {
+            for (w, hh) in [(420.0f32, 600.0f32), (NARROW, 380.5), (533.0, 47.0 + HEAD)] {
+                for right in [true, false] {
+                    let (lw, lh) = window(w, crate::ui::settings::H, s);
+                    let (_, stage) = stage_rect(w, hh, s, right);
+                    let base: Vec<u8> = (0..lw * lh * 4).map(|i| if i % 4 == 3 { 230 } else { (i % 211) as u8 }).collect();
+                    let (mut part, mut whole) = (base.clone(), base.clone());
+                    bed(&mut part, lw, lh, stage, s);
+                    BED_WHOLE.with(|b| b.set(true));
+                    bed(&mut whole, lw, lh, stage, s);
+                    BED_WHOLE.with(|b| b.set(false));
+                    let n = bed_rows(s);
+                    assert!((9.0 * s).ceil() as i32 + 2 <= n, "the corners the picture is blended into are filled");
+                    for y in 0..lh {
+                        for x in 0..lw {
+                            let under = x >= stage.l && x < stage.r && y >= stage.t + n && y < stage.b - n;
+                            let i = ((y * lw + x) * 4) as usize;
+                            assert!(under || part[i..i + 4] == whole[i..i + 4], "scale {s}, {w} x {hh}, right {right}: the pixel at {x}, {y}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// The panel slides out for the Appearance tab and back; with less motion it is there or

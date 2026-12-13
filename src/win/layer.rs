@@ -3,9 +3,9 @@
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::null_mut;
-use windows_sys::Win32::Foundation::{HWND, POINT, SIZE};
+use windows_sys::Win32::Foundation::{HWND, POINT, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
+use windows_sys::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, UpdateLayeredWindowIndirect, ULW_ALPHA, UPDATELAYEREDWINDOWINFO};
 
 /// A premultiplied BGRA surface for a layered (per-pixel alpha) window.
 pub struct Layer {
@@ -67,6 +67,28 @@ impl Layer {
 }
 
 impl Layer {
+    /// `present`, for a window shown at this place, this size and this alpha before, of which
+    /// only the part `dirty` (left, top, right, bottom, in the surface's pixels) changed since:
+    /// only that part is handed to the screen (all of a window at 200 % is 8 megabytes a frame,
+    /// for a knob that moved). Where the system will not take it so, all of it is shown.
+    pub fn present_dirty(&self, hwnd: HWND, x: i32, y: i32, alpha: u8, dirty: [i32; 4]) {
+        let r = RECT { left: dirty[0].clamp(0, self.w), top: dirty[1].clamp(0, self.h), right: dirty[2].clamp(0, self.w), bottom: dirty[3].clamp(0, self.h) };
+        if r.right <= r.left || r.bottom <= r.top {
+            return;
+        }
+        unsafe {
+            GdiFlush();
+            let dst = POINT { x, y };
+            let size = SIZE { cx: self.w, cy: self.h };
+            let src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: 1 };
+            let info = UPDATELAYEREDWINDOWINFO { cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32, hdcDst: null_mut(), pptDst: &dst, psize: &size, hdcSrc: self.dc, pptSrc: &src, crKey: 0, pblend: &blend, dwFlags: ULW_ALPHA, prcDirty: &r };
+            if UpdateLayeredWindowIndirect(hwnd, &info) == 0 {
+                UpdateLayeredWindow(hwnd, null_mut(), &dst, &size, self.dc, &src, 0, &blend, ULW_ALPHA);
+            }
+        }
+    }
+
     /// Shows `w` columns of the surface, from column `from`, as the whole of the window, with
     /// the window at (x, y): a picture that slides out from under an edge is shown so, a little
     /// more of it each frame, without being drawn again.
@@ -89,5 +111,51 @@ impl Drop for Layer {
             DeleteObject(self.dib);
             DeleteDC(self.dc);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    /// How long handing a window of the Settings window's size at 200 % to the screen takes,
+    /// all of it and a strip of it (`cargo test --release present_time -- --ignored --nocapture`).
+    /// The window is never shown, and stands far off any screen.
+    #[test]
+    #[ignore]
+    fn present_time() {
+        unsafe {
+            let class = crate::wide("STATIC");
+            let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW, class.as_ptr(), class.as_ptr(), WS_POPUP, -32000, -32000, 1496, 1360, null_mut(), null_mut(), null_mut(), null_mut());
+            assert!(!hwnd.is_null());
+            let mut l = Layer::new(1496, 1360).unwrap();
+            for (i, b) in l.bytes().iter_mut().enumerate() {
+                *b = if i % 4 == 3 { 255 } else { (i % 199) as u8 };
+            }
+            l.present(hwnd, -32000, -32000, 255);
+            let n = 60;
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                l.present(hwnd, -32000, -32000, 255);
+            }
+            let all = t.elapsed().as_secs_f64() * 1e3 / n as f64;
+            let t = std::time::Instant::now();
+            for k in 0..n {
+                l.present_dirty(hwnd, -32000, -32000, 255, [0, 400 + k, 1496, 480 + k]);
+            }
+            let part = t.elapsed().as_secs_f64() * 1e3 / n as f64;
+            eprintln!("all of it {all:.2} ms, a strip of 80 rows {part:.2} ms");
+            DestroyWindow(hwnd);
+        }
+    }
+
+    /// A part that is nothing is not handed over, and one that reaches past the surface is cut
+    /// to it (no window is needed for either: a part of nothing returns before it).
+    #[test]
+    fn a_part_of_nothing_is_not_shown() {
+        let l = Layer::new(10, 10).unwrap();
+        l.present_dirty(null_mut(), 0, 0, 255, [5, 5, 5, 9]);
+        l.present_dirty(null_mut(), 0, 0, 255, [20, 20, 30, 30]);
     }
 }

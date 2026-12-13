@@ -1154,6 +1154,8 @@ End skyshot.exe in Task Manager, then start Skyshot again.").as_ptr(), wide("Sky
             TASKBAR_CREATED.with(|t| t.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr())));
             ICON.with(|i| i.set(make_icon(GetSystemMetrics(SM_CXSMICON).max(16) as u32)));
             add_icon();
+            // (the system's text readied meanwhile: the first line drawn in a run took 140 ms)
+            crate::ui::settings::warm_text();
 
             update::start();
             // Sharing between computers runs whenever this one is in a group.

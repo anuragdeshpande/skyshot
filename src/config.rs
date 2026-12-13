@@ -539,6 +539,8 @@ fn load() -> Config {
     if true {
         return Config::default();
     }
+    // (what is still on its way to the file is there first)
+    wait_written(Some(std::time::Duration::from_secs(5)));
     if !path().exists() {
         FRESH.store(true, std::sync::atomic::Ordering::Relaxed);
         // (a new user starts with the Premium preset)
@@ -609,20 +611,161 @@ pub fn get() -> Config {
     CFG.with(|c| c.borrow().clone())
 }
 
+/// Changes the settings. The change holds at once; the file is written by a thread of its
+/// own (`writer`), started at once and never in the way of a frame: writing it here took 1.5
+/// to 20 ms (the disk is asked to keep it), and a click's first frame waited for that.
+/// Changes that come while a write is under way are written together, the newest whole.
+/// Nothing is lost: what is waiting is written before Skyshot ends (`flush`, at the exit and
+/// at a crash), before the file is read again, and when the Settings window closes.
 pub fn update(f: impl FnOnce(&mut Config)) {
+    if FAILED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        unsaved();
+    }
     CFG.with(|c| {
         let mut c = c.borrow_mut();
         f(&mut c);
-        let p = path();
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
+        write_soon(path(), c.clone());
+    });
+    // (in the tests each change waits for its write, as it always did, but for the tests that
+    // ask otherwise: hundreds of tests side by side, none of them waiting, kept the disk and
+    // its scanner busy and slowed the timings of others)
+    #[cfg(test)]
+    if UPDATE_WAITS.with(|w| w.get()) {
+        wait_written(None);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For the tests: `update` waits for the file to be written (see there).
+    pub static UPDATE_WAITS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Waits until every change made so far is in the file (at most a few seconds when the disk
+/// does not answer), and says so when one could not be written.
+pub fn flush() {
+    wait_written(Some(std::time::Duration::from_secs(5)));
+    if FAILED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        unsaved();
+    }
+}
+
+/// The writes asked for: the newest settings waiting for each file (one, but for the tests),
+/// how many writes were asked for in all and how many of them are in their files.
+struct Writes {
+    next: Vec<(PathBuf, Config)>,
+    asked: u64,
+    done: u64,
+    started: bool,
+}
+
+static WRITES: std::sync::Mutex<Writes> = std::sync::Mutex::new(Writes { next: Vec::new(), asked: 0, done: 0, started: false });
+/// The writer is woken by a write asked for; those who wait for it, by one done.
+static WAKE: std::sync::Condvar = std::sync::Condvar::new();
+static DONE: std::sync::Condvar = std::sync::Condvar::new();
+/// A write failed since this was last said.
+static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn writes() -> std::sync::MutexGuard<'static, Writes> {
+    WRITES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Hands `c` to the writer, in place of whatever was still waiting (it is newer).
+fn write_soon(p: PathBuf, c: Config) {
+    let mut w = writes();
+    match w.next.iter_mut().find(|(q, _)| *q == p) {
+        Some(waiting) => waiting.1 = c,
+        None => w.next.push((p, c)),
+    }
+    w.asked += 1;
+    if !w.started {
+        w.started = std::thread::Builder::new().name("settings writer".into()).spawn(writer).is_ok();
+        if w.started {
+            at_end();
+        } else {
+            // (no thread to be had: written here, as it always was)
+            let all = std::mem::take(&mut w.next);
+            w.done = w.asked;
+            drop(w);
+            for (p, c) in all {
+                if !write_file(&p, &c) {
+                    FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            return;
         }
-        if let Ok(s) = serde_json::to_string_pretty(&*c) {
-            if !write_safely(&p, s.as_bytes()) {
-                unsaved();
+    }
+    drop(w);
+    WAKE.notify_one();
+}
+
+/// The writer: writes the newest settings each time some are waiting.
+fn writer() {
+    loop {
+        let (all, n) = {
+            let mut w = writes();
+            while w.next.is_empty() {
+                w = WAKE.wait(w).unwrap_or_else(|e| e.into_inner());
+            }
+            (std::mem::take(&mut w.next), w.asked)
+        };
+        for (p, c) in all {
+            if !write_file(&p, &c) {
+                FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         }
-    })
+        writes().done = n;
+        DONE.notify_all();
+    }
+}
+
+fn write_file(p: &std::path::Path, c: &Config) -> bool {
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    match serde_json::to_string_pretty(c) {
+        Ok(s) => write_safely(p, s.as_bytes()),
+        Err(_) => true,
+    }
+}
+
+/// Waits until every write asked for so far is done (at most `most`). True when they are.
+fn wait_written(most: Option<std::time::Duration>) -> bool {
+    let until = most.map(|d| std::time::Instant::now() + d);
+    let mut w = writes();
+    let want = w.asked;
+    while w.done < want {
+        match until {
+            None => w = DONE.wait(w).unwrap_or_else(|e| e.into_inner()),
+            Some(t) => {
+                let now = std::time::Instant::now();
+                if now >= t {
+                    return false;
+                }
+                w = DONE.wait_timeout(w, t - now).unwrap_or_else(|e| e.into_inner()).0;
+            }
+        }
+    }
+    true
+}
+
+/// Once the writer runs: what is waiting is written before the program ends, however it ends
+/// (its main returns, `std::process::exit`, the system's own exit) and before a panic ends it.
+fn at_end() {
+    extern "C" {
+        fn atexit(f: extern "C" fn()) -> std::os::raw::c_int;
+    }
+    extern "C" fn written() {
+        wait_written(Some(std::time::Duration::from_secs(5)));
+    }
+    unsafe {
+        atexit(written);
+    }
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        wait_written(Some(std::time::Duration::from_secs(2)));
+        before(info);
+    }));
 }
 
 /// The settings could not be written: said once in a run (the change holds until Skyshot
@@ -906,6 +1049,62 @@ mod tests {
         let c = read("{\"no_such_setting\":5,\"toasts\":false}");
         assert!(!c.toasts);
         assert_eq!(c.vars, [0; 7]);
+    }
+
+    /// A change holds at once and is in its file soon after, the newest of a burst whole; one
+    /// file's waiting write never takes another file's place.
+    #[test]
+    fn a_change_is_written_soon_and_the_newest_wins() {
+        let d = folder("soon");
+        let (a, b) = (d.join("a.json"), d.join("b.json"));
+        for i in 0..40u32 {
+            write_soon(a.clone(), Config { history_max: i as usize, ..Config::default() });
+            write_soon(b.clone(), Config { menu_far: i as u8, ..Config::default() });
+        }
+        assert!(wait_written(Some(std::time::Duration::from_secs(10))));
+        assert_eq!(read(&std::fs::read_to_string(&a).unwrap()).history_max, 39);
+        assert_eq!(read(&std::fs::read_to_string(&b).unwrap()).menu_far, 39);
+        // (and nothing but the two files is left behind)
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
+        // (the settings themselves: changed in memory at once, in their file after a flush)
+        UPDATE_WAITS.with(|w| w.set(false));
+        update(|c| c.skipped_version = "soon".into());
+        UPDATE_WAITS.with(|w| w.set(true));
+        assert_eq!(get().skipped_version, "soon");
+        flush();
+        assert!(std::fs::read_to_string(path()).unwrap().contains("\"soon\""));
+    }
+
+    /// The program ends right after a change, or panics: the change is in the file. (This test
+    /// starts the tests' own program again to make a change and end at once: by the C
+    /// library's `exit`, the way the program ends when its `main` returns, and by a panic.)
+    #[test]
+    fn a_change_made_right_before_the_end_is_kept() {
+        if let (Ok(f), Ok(how)) = (std::env::var("SKYSHOT_TEST_END_WRITE"), std::env::var("SKYSHOT_TEST_END_HOW")) {
+            write_soon(PathBuf::from(f), Config { skipped_version: how.clone(), ..Config::default() });
+            if how == "panic" {
+                panic!("a panic right after a change");
+            }
+            extern "C" {
+                fn exit(code: std::os::raw::c_int) -> !;
+            }
+            unsafe { exit(0) }
+        }
+        let d = folder("end");
+        let f = d.join("config.json");
+        for how in ["exit", "panic", "exit", "panic"] {
+            let _ = std::fs::remove_file(&f);
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "config::tests::a_change_made_right_before_the_end_is_kept", "--test-threads=1", "--quiet"])
+                .env("SKYSHOT_TEST_END_WRITE", &f)
+                .env("SKYSHOT_TEST_END_HOW", how)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            let kept = std::fs::read_to_string(&f).unwrap_or_else(|_| panic!("the change was lost at the {how}"));
+            assert_eq!(read(&kept).skipped_version, how);
+        }
     }
 
     #[test]
