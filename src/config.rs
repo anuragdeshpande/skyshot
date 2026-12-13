@@ -109,6 +109,10 @@ pub struct Config {
     /// with one ring (the drawing tools in an inner band), 2 the round menu with two rings
     /// (Mark up opens the drawing tools).
     pub capture_menu: u8,
+    /// From here to `countdown`: the values of the kind of menu in use (`Config::menu`). Each
+    /// kind keeps its own in `menus`; these are a copy of the chosen kind's, kept so by `update`
+    /// (and by `choose_menu`, which brings another kind's own back).
+    ///
     /// The look of the round menu and the toolbar: 0 glass, 1 halo (hairline outlines that
     /// light up).
     pub menu_look: u8,
@@ -134,6 +138,12 @@ pub struct Config {
     /// How a delayed capture or recording counts down (Settings > Menu): 0 big bang, 1 it
     /// follows the menu, 2 a line round the area's edge.
     pub countdown: u8,
+    /// What each kind of menu has (in the order of `capture_menu`): toolbar, ring with tools,
+    /// compact ring. A settings file from before has none: then every kind starts with the
+    /// values that file had (`read`), so nobody's menu changes. (Missing from a file, it is
+    /// read as `NO_MENUS`, which says so.)
+    #[serde(default = "no_menus")]
+    pub menus: [Menu; 3],
     /// How often each command of the menu was used (by name), and the order worked out from it
     /// with the day it was worked out (days since 1970).
     pub menu_uses: std::collections::BTreeMap<String, u32>,
@@ -172,6 +182,105 @@ pub struct Stats {
     pub recordings: u64,
     /// When counting began (seconds since 1970; 0: nothing counted yet).
     pub since: u64,
+}
+
+/// The values of Settings > Appearance that each kind of menu keeps for itself (all but the
+/// theme), by the names `Config` has for those in use. In the file a kind is a list of numbers
+/// in this order (switches 0 or 1): one missing at its end is the usual value, one more than
+/// these is passed over, so a file of a newer or older version still reads.
+#[derive(Serialize, Deserialize, Clone, Copy)]
+#[cfg_attr(test, derive(PartialEq, Debug))]
+#[serde(from = "Vec<u32>", into = "Vec<u32>")]
+pub struct Menu {
+    pub menu_look: u8,
+    pub menu_focus: u8,
+    pub menu_far: u8,
+    pub menu_size: u16,
+    pub menu_labels: bool,
+    pub menu_keys: bool,
+    pub menu_fav: bool,
+    pub menu_order: bool,
+    pub menu_grad: bool,
+    pub countdown: u8,
+}
+
+impl From<Vec<u32>> for Menu {
+    fn from(v: Vec<u32>) -> Menu {
+        let u = MENU;
+        let n = |i: usize, d: u32| v.get(i).copied().unwrap_or(d);
+        let on = |i: usize, d: bool| n(i, d as u32) != 0;
+        Menu {
+            menu_look: n(0, u.menu_look as u32).min(1) as u8,
+            menu_focus: n(1, u.menu_focus as u32).min(3) as u8,
+            menu_far: n(2, u.menu_far as u32).clamp(30, 95) as u8,
+            menu_size: n(3, u.menu_size as u32).clamp(50, 150) as u16,
+            menu_labels: on(4, u.menu_labels),
+            menu_keys: on(5, u.menu_keys),
+            menu_fav: on(6, u.menu_fav),
+            menu_order: on(7, u.menu_order),
+            menu_grad: on(8, u.menu_grad),
+            countdown: n(9, u.countdown as u32).min(2) as u8,
+        }
+    }
+}
+
+impl From<Menu> for Vec<u32> {
+    fn from(m: Menu) -> Vec<u32> {
+        vec![m.menu_look as u32, m.menu_focus as u32, m.menu_far as u32, m.menu_size as u32, m.menu_labels as u32, m.menu_keys as u32, m.menu_fav as u32, m.menu_order as u32, m.menu_grad as u32, m.countdown as u32]
+    }
+}
+
+/// What `Config::menus` is read as from a file that has none (a size no menu can have).
+fn no_menus() -> [Menu; 3] {
+    [Menu { menu_size: 0, ..MENU }; 3]
+}
+
+/// The usual values of a kind of menu.
+const MENU: Menu = Menu { menu_look: 0, menu_focus: 1, menu_far: 70, menu_size: 100, menu_labels: false, menu_keys: false, menu_fav: false, menu_order: false, menu_grad: false, countdown: 0 };
+
+impl Config {
+    /// The values of the kind of menu in use: what the toolbar, the rings, the countdown and
+    /// Settings read.
+    pub fn menu(&self) -> Menu {
+        Menu {
+            menu_look: self.menu_look,
+            menu_focus: self.menu_focus,
+            menu_far: self.menu_far,
+            menu_size: self.menu_size,
+            menu_labels: self.menu_labels,
+            menu_keys: self.menu_keys,
+            menu_fav: self.menu_fav,
+            menu_order: self.menu_order,
+            menu_grad: self.menu_grad,
+            countdown: self.countdown,
+        }
+    }
+
+    fn set_menu(&mut self, m: Menu) {
+        self.menu_look = m.menu_look;
+        self.menu_focus = m.menu_focus;
+        self.menu_far = m.menu_far;
+        self.menu_size = m.menu_size;
+        self.menu_labels = m.menu_labels;
+        self.menu_keys = m.menu_keys;
+        self.menu_fav = m.menu_fav;
+        self.menu_order = m.menu_order;
+        self.menu_grad = m.menu_grad;
+        self.countdown = m.countdown;
+    }
+
+    /// The kind of menu `k` is chosen (Settings > Appearance > Menu): the values in use stay
+    /// with the kind left, and `k`'s own come back.
+    pub fn choose_menu(&mut self, k: u8) {
+        self.settle();
+        self.capture_menu = k.min(2);
+        self.set_menu(self.menus[k.min(2) as usize]);
+    }
+
+    /// The kind in use keeps the values in use (after any change of them).
+    fn settle(&mut self) {
+        self.menus[self.capture_menu.min(2) as usize] = self.menu();
+    }
 }
 
 /// What `count` adds to.
@@ -329,6 +438,7 @@ impl Default for Config {
             menu_order: false,
             menu_grad: false,
             countdown: 0,
+            menus: [MENU; 3],
             menu_uses: std::collections::BTreeMap::new(),
             menu_ranked: Vec::new(),
             menu_ranked_day: 0,
@@ -371,9 +481,10 @@ pub const PRESETS: [Preset; 3] = [
 pub const FRESH_PRESET: usize = 1;
 
 impl Preset {
-    /// Sets everything the preset holds; the rest of the settings stay as they are.
+    /// Chooses the preset's kind of menu and sets what it holds as that kind's own values; the
+    /// rest of the settings (and the other kinds' values) stay as they are.
     pub fn apply(&self, c: &mut Config) {
-        c.capture_menu = self.capture_menu;
+        c.choose_menu(self.capture_menu);
         c.menu_look = self.menu_look;
         c.menu_focus = self.menu_focus;
         c.menu_far = self.menu_far;
@@ -382,6 +493,7 @@ impl Preset {
         c.menu_size = self.menu_size;
         c.menu_grad = self.menu_grad;
         c.countdown = self.countdown;
+        c.settle();
     }
 
     /// Whether the settings are this preset's. What cannot show does not count: how solid the
@@ -586,8 +698,13 @@ pub fn take_set_aside() -> Vec<String> {
 
 /// The settings a file's text holds; text that is not settings gives the usual ones.
 fn read(text: &str) -> Config {
-    #[allow(unused_mut)]
     let mut c: Config = serde_json::from_str(text).unwrap_or_default();
+    // (a file from before each kind of menu kept its own values: what it had is every kind's)
+    if c.menus[0].menu_size == 0 {
+        c.menus = [c.menu(); 3];
+    }
+    // (the values in use are the chosen kind's: written so, or edited by hand so)
+    c.settle();
     // (Win+Alt+F, the first trial's freeform shortcut, is Windows' own: it never worked)
     #[cfg(windows)]
     if c.free_hotkey == (Hotkey { mods: 1 | 8, vk: 0x46 }) {
@@ -624,6 +741,7 @@ pub fn update(f: impl FnOnce(&mut Config)) {
     CFG.with(|c| {
         let mut c = c.borrow_mut();
         f(&mut c);
+        c.settle();
         write_soon(path(), c.clone());
     });
     // (in the tests each change waits for its write, as it always did, but for the tests that
@@ -804,16 +922,134 @@ mod tests {
         for theme in 0..3u8 {
             for (i, p) in PRESETS.iter().enumerate() {
                 let mut c = Config { theme, menu_labels: true, menu_keys: true, arrow_width: 9.0, ..Config::default() };
+                c.menus = [c.menu(); 3];
                 p.apply(&mut c);
                 assert_eq!(preset_of(&c), Some(i));
                 // (the theme, the names and the shortcut in the middle, and all else stay)
                 assert_eq!((c.theme, c.menu_labels, c.menu_keys, c.arrow_width), (theme, true, true, 9.0));
                 let mut rest = c.clone();
-                PRESETS[(i + 1) % 3].apply(&mut rest);
+                let q = PRESETS[(i + 1) % 3];
+                q.apply(&mut rest);
                 p.apply(&mut rest);
+                // (the other preset's kind keeps what it set: that is its own; all else is as
+                // one click on `p` left it)
+                assert_eq!(rest.menus[q.capture_menu as usize], { let mut m = c.clone(); q.apply(&mut m); m.menu() });
+                rest.menus[q.capture_menu as usize] = c.menus[q.capture_menu as usize];
                 assert_eq!(serde_json::to_string(&rest).unwrap(), serde_json::to_string(&c).unwrap());
             }
         }
+    }
+
+    /// Each kind of menu keeps its own look, size, countdown and switches (all of Settings >
+    /// Appearance but the theme): choosing a kind brings its own back.
+    #[test]
+    fn each_kind_of_menu_keeps_its_own_values() {
+        let mut c = Config { theme: 2, ..Config::default() };
+        // (each kind made different by hand, as Settings does: choose it, then change it)
+        let mine = |k: u8| Menu { menu_look: k % 2, menu_focus: k + 1, menu_far: 50 + k, menu_size: 60 + 20 * k as u16, menu_labels: k == 1, menu_keys: k == 2, menu_fav: k != 1, menu_order: k == 0, menu_grad: k == 2, countdown: 2 - k };
+        for k in 0..3u8 {
+            c.choose_menu(k);
+            c.set_menu(mine(k));
+            c.settle();
+        }
+        for k in [1u8, 0, 2, 2, 0, 1] {
+            c.choose_menu(k);
+            assert_eq!((c.capture_menu, c.menu(), c.theme), (k, mine(k), 2), "kind {k}");
+        }
+        // (a change touches the kind chosen, and no other)
+        c.choose_menu(0);
+        c.menu_size = 145;
+        c.settle();
+        assert_eq!(c.menus[0].menu_size, 145);
+        assert_eq!((c.menus[1], c.menus[2]), (mine(1), mine(2)));
+        // (and a choice that is the kind in use changes nothing)
+        c.choose_menu(0);
+        assert_eq!(c.menu_size, 145);
+    }
+
+    /// The settings themselves: a change through `update` goes to the kind chosen, and a click
+    /// on Settings' Menu row brings each kind's own back (with the theme one for all).
+    #[test]
+    fn a_change_through_update_is_the_chosen_kinds_own() {
+        let _one = PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = get();
+        update(|c| c.choose_menu(1));
+        update(|c| (c.menu_look, c.menu_size, c.countdown, c.menu_labels) = (1, 130, 2, true));
+        update(|c| c.choose_menu(2));
+        update(|c| (c.menu_focus, c.menu_grad, c.theme) = (3, true, 1));
+        let (one, two) = (get().menus[1], get().menus[2]);
+        assert_eq!((one.menu_look, one.menu_size, one.countdown, one.menu_labels, one.menu_focus, one.menu_grad), (1, 130, 2, true, 1, false));
+        assert_eq!((two.menu_look, two.menu_size, two.countdown, two.menu_labels, two.menu_focus, two.menu_grad), (0, 100, 0, false, 3, true));
+        assert_eq!(get().menus[0], MENU, "the toolbar was never touched");
+        update(|c| c.choose_menu(1));
+        assert_eq!((get().menu(), get().theme), (one, 1));
+        // (what the toolbar and the rings read, and the countdown: the chosen kind's)
+        let l = crate::ui::overlay::radial::look();
+        assert_eq!((l.halo, l.focus, l.labels, l.grad, l.size), (true, 1, true, false, crate::ui::overlay::radial::size_of(130)));
+        assert_eq!(crate::ui::overlay::count::style(), crate::ui::overlay::count::Style::Edge);
+        update(|c| c.choose_menu(2));
+        let l = crate::ui::overlay::radial::look();
+        assert_eq!((l.halo, l.focus, l.labels, l.grad, l.size), (false, 3, false, true, 1.0));
+        // (written per kind, and read back so; the file itself is shared by tests side by side)
+        let back = read(&serde_json::to_string(&get()).unwrap());
+        assert_eq!((back.capture_menu, back.menus, back.menu()), (2, get().menus, two));
+        update(|c| *c = before.clone());
+    }
+
+    /// A settings file from before: what it had is every kind's, so nobody's menu changes.
+    #[test]
+    fn an_old_file_gives_every_kind_what_it_had() {
+        let old = read(r#"{"theme":1,"capture_menu":2,"menu_look":1,"menu_focus":3,"menu_far":40,"menu_size":120,"menu_labels":true,"menu_keys":true,"menu_fav":true,"menu_order":true,"menu_grad":true,"countdown":1}"#);
+        let had = Menu { menu_look: 1, menu_focus: 3, menu_far: 40, menu_size: 120, menu_labels: true, menu_keys: true, menu_fav: true, menu_order: true, menu_grad: true, countdown: 1 };
+        assert_eq!((old.capture_menu, old.theme, old.menu(), old.menus), (2, 1, had, [had; 3]));
+        // (so each kind, chosen, looks as before)
+        for k in 0..3 {
+            let mut c = old.clone();
+            c.choose_menu(k);
+            assert_eq!(c.menu(), had);
+        }
+        // (an older file without these values at all: the usual ones, for every kind)
+        let older = read(r#"{"toasts":false}"#);
+        assert_eq!((older.menu(), older.menus), (MENU, [MENU; 3]));
+        assert_eq!(Config::default().menu(), MENU);
+        // (a file of this version keeps each kind's own; the values in use are the chosen kind's)
+        let mut c = old.clone();
+        c.choose_menu(0);
+        c.menu_size = 70;
+        c.settle();
+        let again = read(&serde_json::to_string(&c).unwrap());
+        assert_eq!((again.capture_menu, again.menus[0].menu_size, again.menus[2], again.menu_size), (0, 70, had, 70));
+        // (a kind's list cut short gets the usual values for the rest; a longer one, of a newer
+        // version, is read as far as this one knows it; what cannot be is kept in bounds)
+        let odd = read(r#"{"capture_menu":0,"menu_look":1,"menus":[[0,3],[1,2,50,120,1,1,1,1,1,2,9,9],[7,9,0,999,5,0,0,0,0,7]]}"#);
+        let short: Menu = serde_json::from_str("[1,3]").unwrap();
+        assert_eq!(short, Menu { menu_look: 1, menu_focus: 3, ..MENU });
+        assert_eq!(odd.menus[1], Menu { menu_look: 1, menu_focus: 2, menu_far: 50, menu_size: 120, menu_labels: true, menu_keys: true, menu_fav: true, menu_order: true, menu_grad: true, countdown: 2 });
+        assert_eq!(odd.menus[2], Menu { menu_look: 1, menu_focus: 3, menu_far: 30, menu_size: 150, menu_labels: true, countdown: 2, ..MENU });
+        assert_eq!((odd.menus[0], odd.menu()), (Menu { menu_look: 1, ..MENU }, Menu { menu_look: 1, ..MENU }), "the kind in use has the values in use");
+    }
+
+    /// A preset chooses its kind of menu and sets that kind's values; the others keep theirs,
+    /// and "Custom" is judged by the chosen kind's.
+    #[test]
+    fn a_preset_sets_its_kind_and_leaves_the_others() {
+        let mut c = Config::default();
+        c.choose_menu(1);
+        c.menu_size = 140;
+        c.settle();
+        let ring = c.menus[1];
+        PRESETS[2].apply(&mut c);
+        assert_eq!((c.capture_menu, preset_of(&c)), (2, Some(2)));
+        assert_eq!((c.menus[1], c.menus[0]), (ring, MENU), "the other kinds keep their own");
+        assert_eq!((c.menus[2].menu_size, c.menus[2].menu_look, c.menus[2].countdown), (80, 1, 1));
+        // (back on the ring with tools: its own values, which are no preset)
+        c.choose_menu(1);
+        assert_eq!((c.menu(), preset_of(&c)), (ring, None));
+        PRESETS[0].apply(&mut c);
+        assert_eq!((c.capture_menu, preset_of(&c), c.menus[1]), (0, Some(0), ring));
+        // (Compact again: still Compact, as its kind kept it)
+        c.choose_menu(2);
+        assert_eq!(preset_of(&c), Some(2));
     }
 
     #[test]

@@ -58,7 +58,7 @@ pub struct Look {
 }
 
 pub fn look() -> Look {
-    let c = crate::config::get();
+    let c = crate::config::get().menu();
     Look { halo: c.menu_look == 1, focus: c.menu_focus.min(3), far: c.menu_far.clamp(30, 95) as f32 / 100.0, labels: c.menu_labels, keys: c.menu_keys, fav: c.menu_fav, order: c.menu_order, size: size_of(c.menu_size), grad: c.menu_grad }
 }
 

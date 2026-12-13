@@ -39,7 +39,7 @@ pub enum Style {
 
 /// The look chosen in Settings. With less motion asked for, Big bang is Follows the menu.
 pub fn style() -> Style {
-    style_of(crate::config::get().countdown, crate::ui::anim::reduced())
+    style_of(crate::config::get().menu().countdown, crate::ui::anim::reduced())
 }
 
 pub fn style_of(setting: u8, reduced: bool) -> Style {

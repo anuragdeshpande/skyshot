@@ -455,9 +455,9 @@ pub fn closed() {
 }
 
 /// The look a preset's picture is drawn with: what the preset sets, and of the rest (the
-/// names on the ring, the shortcut in its middle) what the settings are.
+/// names on the ring, the shortcut in its middle) what its kind of menu has.
 fn preset_look(p: &crate::config::Preset) -> crate::ui::overlay::radial::Look {
-    let c = crate::config::get();
+    let c = crate::config::get().menus[p.capture_menu.min(2) as usize];
     crate::ui::overlay::radial::Look {
         halo: p.menu_look == 1,
         focus: p.menu_focus.min(3),
@@ -837,7 +837,8 @@ pub fn toggle_menu_switch(i: u8) {
 /// A chip of the Menu tab is clicked.
 pub fn pick_menu(item: Item) {
     crate::config::update(|c| match item {
-        Item::Menu(i) => c.capture_menu = i.min(2),
+        // (each kind of menu brings back its own look, size, countdown and switches)
+        Item::Menu(i) => c.choose_menu(i),
         Item::Look(i) => c.menu_look = i.min(1),
         Item::Focus(i) => c.menu_focus = i.min(3),
         Item::Far(i) => c.menu_far = FARS[(i as usize).min(FARS.len() - 1)],
@@ -2525,6 +2526,39 @@ mod tests {
             toggle_menu_switch(0);
             toggle_menu_switch(1);
         }
+        crate::config::update(|c| *c = before.clone());
+    }
+
+    /// Every option under the Menu row is the chosen kind's own, but the theme: a click on the
+    /// Menu row brings that kind's back, a change touches only it, and a preset's picture shows
+    /// the names and the shortcut its own kind has.
+    #[test]
+    fn the_menu_row_brings_back_each_kinds_own_options() {
+        let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = crate::config::get();
+        pick_menu(Item::Menu(1));
+        pick_menu(Item::Look(1));
+        pick_menu(Item::Count(2));
+        pick_menu(Item::Grad);
+        toggle_menu_switch(0);
+        slider_key(Item::MenuSize, 2);
+        pick_menu(Item::Menu(0));
+        crate::config::update(|c| c.theme = 1);
+        let c = crate::config::get();
+        assert_eq!((c.menu_look, c.countdown, c.menu_grad, c.menu_labels, c.menu_size, c.theme), (0, 0, false, false, 100, 1), "the toolbar has its own");
+        pick_menu(Item::Focus(0));
+        toggle_menu_switch(2);
+        pick_menu(Item::Menu(1));
+        let c = crate::config::get();
+        assert_eq!((c.menu_look, c.countdown, c.menu_grad, c.menu_labels, c.menu_size, c.theme), (1, 2, true, true, MENU_SIZE_MAX, 1));
+        assert_eq!((c.menu_focus, c.menu_fav), (1, false), "the toolbar's change stayed the toolbar's");
+        assert!(switches()[11] && switches()[16] && !switches()[13]);
+        // (what applies is judged by the kind's own: nothing goes see-through on the toolbar)
+        pick_menu(Item::Menu(0));
+        assert!(!applies(Opt::Far, &crate::config::get()));
+        assert!(applies(Opt::Far, &{ let mut c = crate::config::get(); c.choose_menu(1); c }));
+        // (a preset's picture: the names on the ring its kind has)
+        assert!(preset_look(&crate::config::PRESETS[1]).labels && !preset_look(&crate::config::PRESETS[2]).labels);
         crate::config::update(|c| *c = before.clone());
     }
 
