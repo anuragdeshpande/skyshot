@@ -710,6 +710,15 @@ pub fn event(ev: Ev) {
                 w.surface.blit(dirty);
                 Act::None
             }
+            // (moved to a screen with another scaling: drawn anew at it, its glass too)
+            Ev::Rescale(k) => {
+                if w.surface.rescale(k) {
+                    w.s = k as f32;
+                    w.bd = w.surface.glass_behind(M as f64, W as f64, H as f64);
+                    w.render();
+                }
+                Act::None
+            }
             // The header moves the window (its pin and × excepted), as a title bar would.
             Ev::MouseDown(x, y) => {
                 let (dx, dy) = (x as f32 / w.s - M, y as f32 / w.s - M);
@@ -1027,4 +1036,9 @@ pub fn test_shown() -> bool {
 /// For the live tests: the window closes.
 pub fn test_close() {
     close(false);
+}
+
+/// For the live test: the window's buffer (px), its scale, and whether it has its glass.
+pub fn test_size() -> Option<(i32, i32, f32, bool)> {
+    WIN.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|w| (w.surface.w, w.surface.h, w.s, w.bd.is_some()))))
 }

@@ -1314,6 +1314,34 @@ fn tests(args: &[String]) {
                 quit();
             });
         }
+        // `SKYSHOT_RESCALE_TEST=1`: Settings, the history and the welcome told that their screen
+        // now has another scale (as when one is dragged to another screen), then the one before;
+        // the log says each one's buffer, scale and glass after each.
+        if test_env("SKYSHOT_RESCALE_TEST").is_some() {
+            later(0.5, || {
+                settings::open(Some(0));
+                history::open();
+                welcome::open(0);
+            });
+            later(1.5, || {
+                let all = || format!("settings {:?}, history {:?}, welcome {:?}", settings::test_size(), history::test_size(), welcome::test_size());
+                log(&format!("rescale test: as opened: {}", all()));
+                let k = capture::screens().first().map(|s| s.scale).unwrap_or(2.0);
+                let other = if k > 1.5 { 1.0 } else { 2.0 };
+                for (n, at) in [(other, "other"), (k, "back")] {
+                    settings::event(surface::Ev::Rescale(n));
+                    history::event(surface::Ev::Rescale(n));
+                    welcome::event(surface::Ev::Rescale(n));
+                    log(&format!("rescale test: at {n} ({at}): {}", all()));
+                }
+            });
+            later(2.5, || {
+                settings::close();
+
+                welcome::close();
+                quit();
+            });
+        }
         if test_env("SKYSHOT_RCLICK_TEST").is_some() {
             later(1.0, || {
                 overlay::open(false);

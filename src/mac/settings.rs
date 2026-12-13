@@ -391,6 +391,17 @@ pub fn event(ev: Ev) {
                 w.surface.blit(dirty);
                 Act::None
             }
+            // (moved to a screen with another scaling: drawn anew at it, its glass too)
+            Ev::Rescale(k) => {
+                if w.surface.rescale(k) {
+                    w.s = k as f32;
+                    w.bd = w.surface.glass_behind(M as f64, W as f64, H as f64);
+                    w.old = None;
+                    w.render();
+                    w.render_side();
+                }
+                Act::None
+            }
             // (the history's size: the number follows the pointer, and is written once let go)
             Ev::MouseDown(x, y) if w.item_at(x, y).map(crate::ui::settings::is_slider).unwrap_or(false) => {
                 w.sliding = true;
@@ -601,4 +612,9 @@ pub fn test_screen() -> Option<usize> {
             (0..all.count()).find(|&i| std::ptr::eq(Retained::as_ptr(&all.objectAtIndex(i)), Retained::as_ptr(&sc)))
         }
     })
+}
+
+/// For the live test: the window's buffer (px), its scale, and whether it has its glass.
+pub fn test_size() -> Option<(i32, i32, f32, bool)> {
+    WIN.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|w| (w.surface.w, w.surface.h, w.s, w.bd.is_some()))))
 }

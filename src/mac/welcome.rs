@@ -490,6 +490,16 @@ pub fn event(ev: Ev) {
                 w.surface.blit(dirty);
                 Act::None
             }
+            // (moved to a screen with another scaling: drawn anew at it, its glass too)
+            Ev::Rescale(k) => {
+                if w.surface.rescale(k) {
+                    w.s = k as f32;
+                    w.bd = w.surface.glass_behind(M as f64, W as f64, H as f64);
+                    w.old = None;
+                    w.render();
+                }
+                Act::None
+            }
             Ev::MouseDown(x, y) => {
                 // (the header moves the window; the × is left to its click)
                 let (dx, dy) = (x as f32 / w.s - M, y as f32 / w.s - M);
@@ -607,4 +617,9 @@ pub fn test_focus() -> Option<(Option<Item>, bool)> {
 /// For the tests: which step is showing, and whether the warning line is.
 pub fn test_state() -> Option<(usize, bool, [Access; 3])> {
     WIN.with(|c| c.borrow().as_ref().map(|w| (w.view.page, w.view.warn, w.view.access)))
+}
+
+/// For the live test: the window's buffer (px), its scale, and whether it has its glass.
+pub fn test_size() -> Option<(i32, i32, f32, bool)> {
+    WIN.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|w| (w.surface.w, w.surface.h, w.s, w.bd.is_some()))))
 }

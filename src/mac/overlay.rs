@@ -438,7 +438,8 @@ impl Host {
                 self.ov.drag_lost();
                 Action::None
             }
-            Ev::Exited | Ev::ResignKey => Action::None,
+            // (the overlay covers one screen, taken at its scale: it stays as it opened)
+            Ev::Exited | Ev::ResignKey | Ev::Rescale(_) => Action::None,
         };
         self.invalidate();
         self.set_cursor();

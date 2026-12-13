@@ -273,6 +273,14 @@ fn window_image(window: u32, scale: f64, cursor: bool) -> Option<Owned> {
     }
 }
 
+/// The same as `capture_points`, with window `own` left out too: what is behind a window that
+/// is on screen (for its glass, made again at another scale).
+pub fn capture_points_behind(x: f64, y: f64, w: f64, h: f64, own: u32) -> Option<(i32, i32, Vec<u8>)> {
+    let mut out = kept_out();
+    out.push(own);
+    capture_points_without(x, y, w, h, &out)
+}
+
 /// A picture of a rectangle of the screen (points), as (width, height, BGRA pixels). Windows
 /// kept out of captures are not in it.
 pub fn capture_points(x: f64, y: f64, w: f64, h: f64) -> Option<(i32, i32, Vec<u8>)> {

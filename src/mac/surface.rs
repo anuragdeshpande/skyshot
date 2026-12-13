@@ -63,6 +63,9 @@ pub enum Ev {
     ResignKey,
     /// Shift (or another modifier) was pressed or let go; whether Shift is now held.
     Flags(bool),
+    /// The window now has this many pixels to the point (another screen, or its scaling
+    /// changed): `Surface::rescale` makes its buffer anew, and the owner draws it again.
+    Rescale(f64),
 }
 
 /// Whether an "other" button's event is the middle button's (AppKit's button 2). The side
@@ -125,6 +128,22 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, dirty: NSRect) {
             self.send(Ev::Draw(dirty));
+        }
+
+        // The window went to a screen with another number of pixels to the point (or that
+        // screen's scaling changed under it): its owner draws it anew at that scale.
+        #[unsafe(method(viewDidChangeBackingProperties))]
+        fn backing_changed(&self) {
+            let k: f64 = unsafe {
+                let win: Option<Retained<AnyObject>> = msg_send![self, window];
+                match win {
+                    Some(w) => msg_send![&*w, backingScaleFactor],
+                    None => return,
+                }
+            };
+            if k > 0.0 && (k - self.ivars().scale.get()).abs() > 0.01 {
+                self.send(Ev::Rescale(k));
+            }
         }
 
         #[unsafe(method(mouseDown:))]
@@ -456,6 +475,35 @@ impl Surface {
     pub fn set_scale(&mut self, k: f64) {
         self.scale = k;
         self.view.ivars().scale.set(k);
+    }
+
+    /// The blurred screen behind this window's glass (its frame less a margin of `m` points
+    /// all round, `w` x `h` points), at the window's scale; the window itself is left out.
+    pub fn glass_behind(&self, m: f64, w: f64, h: f64) -> Option<tiny_skia::Pixmap> {
+        if !super::capture::allowed() {
+            return None;
+        }
+        let frame: NSRect = unsafe { msg_send![&*self.win, frame] };
+        let main_h = super::capture::screens().first().map(|s| s.h).unwrap_or(0.0);
+        let (x, y) = (frame.origin.x + m, main_h - (frame.origin.y + frame.size.height) + m);
+        let (pw, ph) = ((w * self.scale) as i32, (h * self.scale) as i32);
+        let (bw, bh, px) = super::capture::capture_points_behind(x, y, w, h, self.number() as u32)?;
+        crate::glass::backdrop(&px, bw as usize, bh as usize, 0, 0, pw, ph)
+    }
+
+    /// A new number of pixels to the point, with a buffer of the window's size at it (what it
+    /// shows is drawn again by the caller). True when the scale did change.
+    pub fn rescale(&mut self, k: f64) -> bool {
+        if (k - self.scale).abs() <= 0.01 {
+            return false;
+        }
+        self.set_scale(k);
+        let frame: NSRect = unsafe { msg_send![&*self.win, frame] };
+        let (pw, ph) = ((frame.size.width * k).round() as i32, (frame.size.height * k).round() as i32);
+        self.buf = vec![0u8; (pw.max(1) * ph.max(1) * 4) as usize];
+        self.w = pw.max(1);
+        self.h = ph.max(1);
+        true
     }
 
     /// Puts the window at (x, y), `w` x `h` points (from the top-left of the main screen), with
