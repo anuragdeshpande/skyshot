@@ -59,6 +59,16 @@ impl Win {
         self.layer.present(self.hwnd, self.x, self.y + dy, a);
     }
 
+    /// The window came onto a screen of another scale (WM_DPICHANGED): laid out, drawn and put
+    /// there at that scale, as large to the eye as before, its glass taken again where it now
+    /// stands.
+    fn rescale(&mut self, s: f32, layer: Layer, x: i32, y: i32) {
+        let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
+        (self.s, self.layer, self.x, self.y) = (s, layer, x, y);
+        self.bd = super::layer::glass_behind(self.hwnd, x + m, y + m, pw, ph).or(self.bd.take());
+        self.render();
+    }
+
     fn item_at(&self, mx: i32, my: i32) -> Option<Item> {
         let (x, y) = (mx as f32 / self.s - M, my as f32 / self.s - M);
         items(&self.view).into_iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(i, _)| i)
@@ -73,6 +83,11 @@ impl Win {
 
 pub fn is_open() -> bool {
     WIN.with(|w| w.try_borrow().map(|g| g.is_some()).unwrap_or(true))
+}
+
+/// The window's size in pixels at a scale.
+fn size_at(s: f32) -> (i32, i32) {
+    (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32)
 }
 
 /// Opens the window in the middle of the screen the pointer is on.
@@ -443,6 +458,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 (w.x, w.y) = (mx, my);
                 Some(Act::None)
             }
+            // Onto a screen of another scale: drawn anew at it, where Windows puts it.
+            super::layer::WM_DPICHANGED | super::layer::WM_DPI_LATER => {
+                if let Some((s, layer, x, y)) = super::layer::rescaled(hwnd, wp, lp, w.s, size_at) {
+                    w.rescale(s, layer, x, y);
+                }
+                Some(Act::None)
+            }
             WM_TIMER if wp == T_FRAME => {
                 w.render();
                 if !crate::ui::devices::animating() {
@@ -480,6 +502,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         None => {
+            // (it came while the window was busy: taken when it is free)
+            if msg == super::layer::WM_DPICHANGED || msg == super::layer::WM_DPI_LATER {
+                super::layer::dpi_later(hwnd, msg, wp);
+                return 0;
+            }
             if msg == WM_NCHITTEST {
                 let top = WIN.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|w| (w.x, w.y, w.s))));
                 if let Some((wx, wy, s)) = top {

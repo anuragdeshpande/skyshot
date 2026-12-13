@@ -25,6 +25,9 @@ struct Toast {
     /// A note with a button ("Trim" on the note of a saved recording): what it needs to be
     /// drawn again when the pointer comes onto the button, and whether it is on it.
     action: Option<Action>,
+    /// What the note says (its title, its text, whether it has the button) and the scale it is
+    /// drawn at: it is shown again so when the scaling changes under it.
+    note: (String, String, bool, f32),
 }
 
 struct Action {
@@ -62,6 +65,7 @@ fn show_note(title: &str, detail: &str, trim: bool) {
         let mut at: POINT = zeroed();
         GetCursorPos(&mut at);
         let s = crate::scale_at(at.x, at.y);
+        let said = detail.to_string();
         let file = Some(PathBuf::from(detail)).filter(|p| p.is_absolute() && p.exists());
 
         let trim = trim && file.is_some();
@@ -124,7 +128,8 @@ fn show_note(title: &str, detail: &str, trim: bool) {
         let hold = if trim { note::ACTION_HOLD_MS } else { note::hold_ms(&detail) };
         layer.present(hwnd, x, y, 0);
         let action = trim.then(|| Action { title: title.to_string(), detail: detail.clone(), bd, s, size: (pw, ph), w, hot: false });
-        TOAST.with(|t| *t.borrow_mut() = Some(Toast { hwnd, layer, pos: (x, y), start: Instant::now(), hold, file, action }));
+        let note = (title.to_string(), said, trim, s);
+        TOAST.with(|t| *t.borrow_mut() = Some(Toast { hwnd, layer, pos: (x, y), start: Instant::now(), hold, file, action, note }));
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(hwnd, 1, 16, None);
     }
@@ -146,6 +151,27 @@ pub fn close() {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => return 3, // MA_NOACTIVATE
+        // The scaling changed while the note shows: it is shown again at the new scale, as far
+        // through its time as it was.
+        super::layer::WM_DPICHANGED | super::layer::WM_DPI_LATER => {
+            let again = TOAST.with(|t| match t.try_borrow() {
+                Ok(g) => Ok(g.as_ref().filter(|t| t.hwnd == hwnd && !super::layer::same_scale(t.note.3, super::layer::dpi_scale(wp))).map(|t| (t.note.clone(), t.start))),
+                Err(_) => Err(()),
+            });
+            match again {
+                Ok(Some(((title, detail, trim, _), start))) => {
+                    show_note(&title, &detail, trim);
+                    TOAST.with(|t| {
+                        if let Some(t) = t.borrow_mut().as_mut() {
+                            t.start = start;
+                        }
+                    });
+                }
+                Ok(None) => {}
+                Err(()) => super::layer::dpi_later(hwnd, msg, wp),
+            }
+            return 0;
+        }
         WM_TIMER => {
             // How see-through the note is at this moment; None once it is over.
             let alpha = TOAST.with(|t| {

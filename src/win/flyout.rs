@@ -223,6 +223,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             0
         }
+        // (it came while the panel was busy: taken when it is free)
+        _ if msg == super::layer::WM_DPICHANGED || msg == super::layer::WM_DPI_LATER => {
+            super::layer::dpi_later(hwnd, msg, wp);
+            0
+        }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
@@ -326,9 +331,25 @@ pub fn click(item: Item) {
     }
 }
 
+/// The panel's size in pixels at a scale.
+fn size_at(s: f32) -> (i32, i32) {
+    let (_, ph) = layout(s);
+    (((W + 2.0 * M) * s).round() as i32, ((ph + 2.0 * M) * s).round() as i32)
+}
+
 impl Flyout {
     fn item_at(&self, mx: i32, my: i32) -> Option<Item> {
         panel::item_at(self.scale, mx, my)
+    }
+
+    /// The panel came onto a screen of another scale (WM_DPICHANGED; the scaling changed while
+    /// it was open): laid out, drawn and put there at that scale, its glass taken again.
+    fn rescale(&mut self, s: f32, layer: Layer, x: i32, y: i32) {
+        let (_, ph) = layout(s);
+        let (pw, php, m) = ((W * s) as i32, (ph * s) as i32, (M * s).round() as i32);
+        (self.scale, self.layer, self.x, self.y) = (s, layer, x, y);
+        self.bd = super::layer::glass_behind(self.hwnd, x + m, y + m, pw, php).or(self.bd.take());
+        self.render();
     }
 
     fn handle(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<Act> {
@@ -417,6 +438,12 @@ impl Flyout {
                 // (a frame of what moves on the panel: the highlight, the rows arriving)
                 WM_TIMER if wp == T_MOVE => {
                     self.render();
+                    Some(Act::None)
+                }
+                super::layer::WM_DPICHANGED | super::layer::WM_DPI_LATER => {
+                    if let Some((s, layer, x, y)) = super::layer::rescaled(self.hwnd, wp, lp, self.scale, size_at) {
+                        self.rescale(s, layer, x, y);
+                    }
                     Some(Act::None)
                 }
                 WM_TIMER if wp == 7 => {

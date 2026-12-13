@@ -165,6 +165,8 @@ unsafe extern "system" fn side_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     let (mx, my) = ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
     match msg {
         WM_MOUSEACTIVATE => return 3, // MA_NOACTIVATE
+        // (its scale is the Settings window's: it is made anew when that one's changes)
+        super::layer::WM_DPICHANGED => return 0,
         // The pointer tries the menu in the picture; a click there is nobody's.
         WM_MOUSEMOVE | WM_MOUSELEAVE => {
             WIN.with(|c| {
@@ -377,6 +379,19 @@ impl Win {
         }
     }
 
+    /// The window came onto a screen of another scale (WM_DPICHANGED): laid out, drawn and put
+    /// there at that scale, as large to the eye as before, its glass taken again where it now
+    /// stands. The preview beside it is made anew for that scale.
+    fn rescale(&mut self, s: f32, layer: Layer, x: i32, y: i32) {
+        let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
+        (self.s, self.layer, self.x, self.y) = (s, layer, x, y);
+        self.bd = super::layer::glass_behind(self.hwnd, x + m, y + m, pw, ph).or(self.bd.take());
+        // (what was in pixels of the old scale: the height, the picture a tab slides in over)
+        self.view.height = 0.0;
+        (self.old, self.cross, self.put, self.side) = (None, 1.0, None, None);
+        self.render();
+    }
+
     fn item_at(&self, mx: i32, my: i32) -> Option<Item> {
         let (x, y) = (mx as f32 / self.s - M, my as f32 / self.s - M);
         // (the content may still be sliding: its items are where they will be)
@@ -405,6 +420,11 @@ impl Win {
 
 pub fn is_open() -> bool {
     WIN.with(|w| w.try_borrow().map(|g| g.is_some()).unwrap_or(true))
+}
+
+/// The window's size in pixels at a scale.
+fn size_at(s: f32) -> (i32, i32) {
+    (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32)
 }
 
 /// Opens the window in the middle of the screen the pointer is on, on `tab` (or the one it
@@ -438,7 +458,7 @@ pub fn open(tab: Option<usize>) {
         GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi);
         let wa = mi.rcWork;
         let s = crate::scale_at((wa.left + wa.right) / 2, (wa.top + wa.bottom) / 2);
-        let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
+        let (ww, wh) = size_at(s);
         let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
         let (x, y) = ((wa.left + wa.right - ww) / 2, (wa.top + wa.bottom - wh) / 2);
         let bd = capture::capture_rect(x + m, y + m, pw, ph, false).and_then(|shot| glass::backdrop(&shot.px, shot.w as usize, shot.h as usize, 0, 0, pw, ph));
@@ -724,6 +744,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 w.render_side();
                 Some(Act::None)
             }
+            // Onto a screen of another scale: drawn anew at it, where Windows puts it.
+            super::layer::WM_DPICHANGED | super::layer::WM_DPI_LATER => {
+                if let Some((s, layer, x, y)) = super::layer::rescaled(hwnd, wp, lp, w.s, size_at) {
+                    w.rescale(s, layer, x, y);
+                }
+                Some(Act::None)
+            }
             // A frame of the screen, while something of either window moves.
             super::overlay::WM_FRAME => {
                 if let Some(p) = &w.pace.src {
@@ -750,6 +777,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         None => {
+            // (it came while the window was busy: taken when it is free)
+            if msg == super::layer::WM_DPICHANGED || msg == super::layer::WM_DPI_LATER {
+                super::layer::dpi_later(hwnd, msg, wp);
+                return 0;
+            }
             if msg == WM_NCHITTEST {
                 let at = WIN.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|w| (w.x, w.y, w.s))));
                 if let Some((wx, wy, s)) = at {
@@ -872,6 +904,85 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::rc::Rc;
+
+    /// The window, hidden (never shown), as `open` makes it at scale `s` at (x, y), with glass
+    /// from a made-up picture.
+    pub(crate) fn hidden(s: f32, x: i32, y: i32) -> HWND {
+        unsafe {
+            let hinst = GetModuleHandleW(null_mut());
+            let class = wide("SkyshotSettings");
+            let mut wc: WNDCLASSW = zeroed();
+            wc.lpfnWndProc = Some(wndproc);
+            wc.hInstance = hinst;
+            wc.lpszClassName = class.as_ptr();
+            RegisterClassW(&wc);
+            let (ww, wh) = size_at(s);
+            let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW, class.as_ptr(), null_mut(), WS_POPUP, x, y, ww, wh, null_mut(), null_mut(), hinst, null_mut());
+            assert!(!hwnd.is_null());
+            let layer = Layer::new(ww, wh).expect("a surface");
+            let m = (M * s).round() as i32;
+            let bd = super::super::layer::glass_behind(hwnd, x + m, y + m, (W * s) as i32, (H * s) as i32);
+            let view = View { tab: 0, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0, focus: None };
+            let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, last: Instant::now(), shown: 1.0, old: None, cross: 1.0, sliding: false, own_moving: false, side: None, pace: Pace::new(), put: None };
+            w.render();
+            WIN.with(|c| *c.borrow_mut() = Some(w));
+            hwnd
+        }
+    }
+
+    /// Dragged onto a screen of another scale, the window is drawn anew at it: as large to the
+    /// eye (its size in pixels follows the scale), where Windows puts it, its glass taken again
+    /// for its new size, and its picture what that scale draws. Back, it is as it was.
+    #[test]
+    fn the_window_is_drawn_anew_on_a_screen_of_another_scale() {
+        use super::super::layer::{dpi_place, on_dpi, WM_DPICHANGED, WM_DPI_LATER};
+        let _one = config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let hwnd = hidden(1.0, 200, 100);
+        let (w1, h1) = size_at(1.0);
+        let state = || WIN.with(|c| c.borrow().as_ref().map(|w| (w.s, w.layer.w, w.layer.h, w.x, w.y, w.bd.as_ref().map(|b| (b.width(), b.height())))).unwrap());
+        assert_eq!(state().1, w1);
+        unsafe {
+            let mut old: RECT = zeroed();
+            GetWindowRect(hwnd, &mut old);
+            let sug = RECT { left: 150, top: 80, right: 150 + 2 * w1, bottom: 80 + 2 * h1 };
+            SendMessageW(hwnd, WM_DPICHANGED, 192 | (192 << 16), &sug as *const RECT as LPARAM);
+            let (s, lw, lh, x, y, bd) = state();
+            assert_eq!((s, lw, lh), (2.0, size_at(2.0).0, size_at(2.0).1));
+            assert!((lw - 2 * w1).abs() <= 1 && (lh - 2 * h1).abs() <= 1, "not as large to the eye");
+            assert_eq!((x, y), dpi_place(Some(sug), old, lw, lh, |r| on_dpi(r, 192)));
+            // (the glass, a quarter of the panel's size, for the new size)
+            assert_eq!(bd, Some((((W * 2.0) as u32).div_ceil(4), ((H * 2.0) as u32).div_ceil(4))));
+            // (what it shows is what the new scale draws)
+            WIN.with(|c| {
+                let mut g = c.borrow_mut();
+                let w = g.as_mut().unwrap();
+                let mut want = vec![0u8; (lw * lh * 4) as usize];
+                draw(&mut want, lw, lh, 2.0, &w.view, w.bd.as_ref());
+                assert!(want == w.layer.bytes(), "the picture is not the one of the new scale");
+            });
+            // The same scale again changes nothing.
+            SendMessageW(hwnd, WM_DPICHANGED, 192 | (192 << 16), &sug as *const RECT as LPARAM);
+            assert_eq!(state().1, lw);
+            // Back at 100 %: the size it had.
+            let back = RECT { left: 200, top: 100, right: 200 + w1, bottom: 100 + h1 };
+            SendMessageW(hwnd, WM_DPICHANGED, 96 | (96 << 16), &back as *const RECT as LPARAM);
+            assert_eq!(state().0, 1.0);
+            assert_eq!((state().1, state().2), (w1, h1));
+            // (a message that came while the window was busy is taken later, once)
+            WIN.with(|c| {
+                let _busy = c.borrow_mut();
+                SendMessageW(hwnd, WM_DPICHANGED, 144 | (144 << 16), &back as *const RECT as LPARAM);
+            });
+            assert_eq!(state().0, 1.0);
+            let mut msg: MSG = zeroed();
+            while PeekMessageW(&mut msg, hwnd, WM_DPI_LATER, WM_DPI_LATER, PM_REMOVE) != 0 {
+                assert_eq!(msg.lParam, 0);
+                DispatchMessageW(&msg);
+            }
+            assert_eq!(state().0, 1.5);
+        }
+        close();
+    }
 
     /// A made-up source of frames: it runs from when it is made until it is let go.
     struct Frames(Rc<Cell<bool>>);
