@@ -101,6 +101,7 @@ pub fn run(flag: &str, path: &str) -> bool {
         "--selftest-update" => update(path, s),
         "--selftest-devices" => devices(path, s),
         "--selftest-history" => history(path, s),
+        "--selftest-card" => card(path, s),
         "--selftest-settings" => settings(path, s),
         "--selftest-welcome" => welcome(path, s),
         "--selftest-guides-time" => guides_time(path),
@@ -753,6 +754,24 @@ fn history(path: &str, s: f32) {
         let _ = std::fs::write(f, format!("{:.2} ms per frame at scale {s}", t0.elapsed().as_secs_f64() * 1000.0 / 40.0));
         return;
     }
+    over(&mut base, &layer);
+    save(path, ww, wh, base);
+}
+
+/// `--selftest-card out.png`: the capture's card ("Copied") over the made-up desktop, its glass
+/// taken from what is behind it, as the card in the corner draws it.
+fn card(path: &str, s: f32) {
+    use crate::ui::thumb::{draw_of, small_of, Kind, View, H, M, W};
+    let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
+    let (pw, ph, m) = ((W * s).round() as i32, (H * s).round() as i32, (M * s).round() as i32);
+    let mut base = desktop(ww, wh, s);
+    let bd = glass::backdrop(&base, ww as usize, wh as usize, m, m, pw, ph);
+    // (the picture on the card: a part of the made-up desktop, larger than the card)
+    let (iw, ih) = ((900.0 * s) as i32, (560.0 * s) as i32);
+    let shot = crate::output::Image { w: iw as u32, h: ih as u32, px: desktop(iw, ih, s) };
+    let Some(small) = small_of(&shot, s, false) else { return };
+    let mut layer = vec![0u8; (ww * wh * 4) as usize];
+    draw_of(&mut layer, ww, wh, s, &View { label: "Copied".into(), hover: None }, Kind::Shot, bd.as_ref(), &small);
     over(&mut base, &layer);
     save(path, ww, wh, base);
 }
