@@ -26,6 +26,30 @@ pub enum Item {
     Send,
     /// Prints the picture (where the system prints: ui/print.rs).
     Print,
+    /// Opens the picture in the overlay, to be marked up (where `MARK_UP`).
+    MarkUp,
+}
+
+/// Whether a pinned picture has the Mark up button: where the history and the capture's card
+/// have it (ui/history.rs), for the same reason.
+pub const MARK_UP: bool = crate::ui::history::MARK_UP;
+
+/// What is written under the button the pointer is on: only the pen says what it does (as on
+/// the card, "Mark up"); the others are the toolbar's own icons and say nothing, as before.
+pub fn says(item: Item) -> Option<&'static str> {
+    (item == Item::MarkUp).then_some("Mark up")
+}
+
+/// Where that is written for the button at `b` ([x, y, w, h] from `items_with`) on a picture
+/// of pw x ph pixels: a small plate under the button, within the picture; None when the
+/// picture has no room for it. `tw` is how wide the words are, in pixels.
+pub fn says_at(b: [f32; 4], tw: f32, pw: i32, ph: i32, s: f32) -> Option<[f32; 4]> {
+    let (pad, w, h) = ((6.0 * s).round(), (tw + 16.0 * s).round(), (22.0 * s).round());
+    let y = b[1] + b[3] + (4.0 * s).round();
+    if w + 2.0 * pad > pw as f32 || y + h + pad > ph as f32 {
+        return None;
+    }
+    Some([(b[0] + b[2] / 2.0 - w / 2.0).round().clamp(pad, pw as f32 - pad - w), y, w, h])
 }
 
 pub struct View<'a> {
@@ -201,9 +225,9 @@ pub fn items_with(pw: i32, ph: i32, s: f32, send: bool) -> Vec<(Item, [f32; 4])>
     if (ph as f32) < b + 2.0 * pad {
         return out;
     }
-    let all: Vec<Item> = [Item::Close, Item::Save, Item::Copy, Item::Print, Item::Send]
+    let all: Vec<Item> = [Item::Close, Item::Save, Item::Copy, Item::Print, Item::MarkUp, Item::Send]
         .into_iter()
-        .filter(|it| (*it != Item::Print || crate::ui::print::PRINTS) && (*it != Item::Send || send))
+        .filter(|it| (*it != Item::Print || crate::ui::print::PRINTS) && (*it != Item::MarkUp || MARK_UP) && (*it != Item::Send || send))
         .collect();
     // (a picture too narrow for all of them keeps only the ×: buttons that drop away one by
     // one as it is made smaller looked as if they jumped about)
@@ -352,9 +376,19 @@ pub fn draw_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: 
             Item::Close => Icon::Close,
             Item::Send => Icon::Monitor,
             Item::Print => Icon::Print,
+            // (the card's pen)
+            Item::MarkUp => Icon::Pen,
         };
         draw_icon(&mut pm, icon, bx + bw / 2.0, by + bh / 2.0, 15.0 * s, if hot { lit_ink(it == Item::Close) } else { soft() });
     }
+    // What the pen does, on a plate like the buttons' under it.
+    let Some((words, b)) = v.hover.and_then(|it| Some((says(it)?, items_with(pw, ph, s, v.send).into_iter().find(|(i, _)| *i == it)?.1))) else { return };
+    let (tw, th) = crate::text::measure(words, crate::text::Font::Body, s);
+    let Some([lx, ly, lwd, lht]) = says_at(b, tw as f32, pw, ph, s) else { return };
+    let plate = [0x10131a, 0xf4f5f7, 0x000000][crate::draw::theme() as usize % 3];
+    fill_rrect(&mut pm, x + lx, y + ly, lwd, lht, 7.0 * s, plate, 225);
+    stroke_rrect(&mut pm, x + lx, y + ly, lwd, lht, 7.0 * s, 1.0, layer(), la(40));
+    crate::text::draw(buf, lw, lh, (x + lx + (lwd - tw as f32) / 2.0).round() as i32, (y + ly + (lht - th as f32) / 2.0).round() as i32, words, crate::text::Font::Body, soft(), 255, s);
 }
 
 #[cfg(test)]
@@ -447,6 +481,96 @@ mod tests {
         println!("a pinned 1920 x 1080 picture at 125 %: {ms:.1} ms a frame");
         // (generous: a slow test machine is not a failure, a drawing three times over is)
         assert!(ms < 250.0, "{ms:.1} ms a frame");
+    }
+
+    #[test]
+    fn a_pin_has_mark_up_where_the_card_has_it() {
+        // (the history's gate, as the card's)
+        assert_eq!(MARK_UP, crate::ui::history::MARK_UP);
+        assert_eq!(MARK_UP, crate::ui::thumb::MARKS_UP);
+        let names = |pw, ph, send| items_with(pw, ph, 1.0, send).into_iter().map(|(i, _)| i).collect::<Vec<_>>();
+        let has = |v: &[Item]| v.contains(&Item::MarkUp);
+        assert_eq!(has(&names(400, 300, false)), MARK_UP);
+        assert_eq!(has(&names(400, 300, true)), MARK_UP);
+        // the buttons that were there are where they were: the pen comes after them, and
+        // the button for another computer after the pen
+        let (with, sent) = (names(400, 300, false), names(400, 300, true));
+        let print: Vec<Item> = if crate::ui::print::PRINTS { vec![Item::Print] } else { Vec::new() };
+        let pen: Vec<Item> = if MARK_UP { vec![Item::MarkUp] } else { Vec::new() };
+        assert_eq!(with, [vec![Item::Close, Item::Save, Item::Copy], print.clone(), pen.clone()].concat());
+        assert_eq!(sent, [vec![Item::Close, Item::Save, Item::Copy], print, pen, vec![Item::Send]].concat());
+        let its = items_with(400, 300, 1.0, true);
+        for (a, (_, ra)) in its.iter().enumerate() {
+            assert!(ra[0] >= 6.0 && ra[0] + ra[2] <= 394.0, "{ra:?}");
+            for (_, rb) in its.iter().skip(a + 1) {
+                assert!(rb[0] + rb[2] <= ra[0], "{ra:?} {rb:?}");
+            }
+        }
+        // (a picture too narrow for them all keeps only the close button, as before)
+        assert_eq!(names(60, 300, false), vec![Item::Close]);
+        // only the pen says what it does, as the card says it
+        assert_eq!(says(Item::MarkUp), Some("Mark up"));
+        for it in [Item::Copy, Item::Save, Item::Close, Item::Send, Item::Print] {
+            assert_eq!(says(it), None);
+        }
+        // its words stand under it, within the picture, or not at all
+        for s in [1.0f32, 1.5, 2.0] {
+            let (pw, ph) = ((400.0 * s) as i32, (300.0 * s) as i32);
+            let Some((_, b)) = items_with(pw, ph, s, true).into_iter().find(|(i, _)| *i == Item::MarkUp) else { return };
+            let tw = crate::text::measure("Mark up", crate::text::Font::Body, s).0 as f32;
+            let r = says_at(b, tw, pw, ph, s).expect("room for the words");
+            assert!(r[0] >= 0.0 && r[0] + r[2] <= pw as f32 && r[1] >= b[1] + b[3] && r[1] + r[3] <= ph as f32, "{r:?}");
+            assert!(r[2] >= tw + 8.0 && (r[0] + r[2] / 2.0 - b[0] - b[2] / 2.0).abs() <= 1.0);
+            assert_eq!(says_at(b, tw, pw, (40.0 * s) as i32, s), None);
+            assert_eq!(says_at(b, tw, (tw + 10.0) as i32, ph, s), None);
+        }
+    }
+
+    #[test]
+    fn the_pen_is_drawn_and_nothing_else_of_the_pin_changed() {
+        let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (iw, ih, s) = (400u32, 300u32, 1.0f32);
+        let img = Image { w: iw, h: ih, px: [40u8, 90, 200, 255].repeat((iw * ih) as usize) };
+        let pm = prepare(&img).unwrap();
+        let m = (M * s).round() as i32;
+        let (lw, lh) = (iw as i32 + 2 * m, ih as i32 + 2 * m);
+        let render = |over: bool, hover: Option<Item>| {
+            let mut buf = vec![0u8; (lw * lh * 4) as usize];
+            draw(&mut buf, lw, lh, s, iw as i32, ih as i32, &View { pm: &pm, zoom: 1.0, over, hover, send: false });
+            buf
+        };
+        let part = |buf: &[u8], r: [f32; 4]| {
+            let mut out = Vec::new();
+            for y in r[1] as i32..(r[1] + r[3]) as i32 {
+                let i = (((m + y) * lw + m + r[0] as i32) * 4) as usize;
+                out.extend_from_slice(&buf[i..i + r[2] as usize * 4]);
+            }
+            out
+        };
+        let (rest, over, copy) = (render(false, None), render(true, None), render(true, Some(Item::Copy)));
+        let its = items_with(iw as i32, ih as i32, s, false);
+        let Some((_, pen)) = its.iter().find(|(i, _)| *i == Item::MarkUp).copied() else {
+            // (no Mark up here: no button, and no words)
+            assert_eq!(render(true, Some(Item::MarkUp)), over);
+            return;
+        };
+        // away from the pointer the pin shows no button at all; under it, the pen's tile
+        let flat = [40u8, 90, 200, 255].repeat((pen[2] * pen[3]) as usize);
+        assert_eq!(part(&rest, pen), flat);
+        assert_ne!(part(&over, pen), flat);
+        // pointed at, its tile lights and its words stand under it; another button pointed
+        // at leaves the pen's tile alone and writes nothing
+        let hot = render(true, Some(Item::MarkUp));
+        assert_ne!(part(&hot, pen), part(&over, pen));
+        assert_eq!(part(&copy, pen), part(&over, pen));
+        let tw = crate::text::measure("Mark up", crate::text::Font::Body, s).0 as f32;
+        let words = says_at(pen, tw, iw as i32, ih as i32, s).unwrap();
+        assert_ne!(part(&hot, words), part(&over, words));
+        assert_eq!(part(&copy, words), part(&over, words));
+        // (words light on dark, or dark on light: readable on their plate whatever the picture)
+        let mid = part(&hot, [words[0] + 3.0, words[1] + 3.0, 1.0, 1.0]);
+        let plate = (mid[0] as u32) << 0 | (mid[1] as u32) << 8 | (mid[2] as u32) << 16;
+        assert!(crate::draw::contrast(soft(), plate) >= 4.5, "{plate:06x}");
     }
 
     #[test]

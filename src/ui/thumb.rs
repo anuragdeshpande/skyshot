@@ -259,6 +259,176 @@ pub fn says_of(v: &View, kind: Kind) -> &str {
     }
 }
 
+/// The card's corners, the well the picture lies in and the picture's own corners, in units.
+const CARD_R: f32 = 14.0;
+const WELL_R: f32 = 7.0;
+const PIC_R: f32 = 4.0;
+/// How dense the glass is, of 255, over a screen that needs the least and the most of it (a
+/// dark one and a bright one; the light theme the other way round), in the dark, the light
+/// and the OLED theme. The card carries a picture, not words, so its glass is thinner than a
+/// panel's (`glass::panel`: 150 to 215) and more of the blurred screen shows; only the strip
+/// is kept readable, by `strip_bound`.
+const DENSE: [(f32, f32); 3] = [(100.0, 164.0), (120.0, 224.0), (210.0, 232.0)];
+/// The shadow: how far it reaches and how much lower than the card it lies, in units (its
+/// lower edge ends where the window does: `M`), and how dark it is right at the card.
+const SHADE: (f32, f32, f32) = (26.0, 4.0, 0.21);
+/// What the words and icons of the strip must stand at against the glass under them (WCAG
+/// asks 4.5 to 1 of small words; the rest is for rounding).
+const READS: f32 = 4.6;
+
+/// How light each value of a colour's channel is (linear, 0 to 1).
+fn light() -> &'static [f32; 256] {
+    static L: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    L.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let c = i as f32 / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        })
+    })
+}
+
+/// How light a colour is, as WCAG counts it (0 black, 1 white).
+fn luminance(rgb: u32) -> f32 {
+    let l = light();
+    0.2126 * l[(rgb >> 16 & 0xff) as usize] + 0.7152 * l[(rgb >> 8 & 0xff) as usize] + 0.0722 * l[(rgb & 0xff) as usize]
+}
+
+/// The tick beside what was done.
+fn tick() -> u32 {
+    pick(0x7fd9a4, 0x1f7a4d, 0x7fd9a4)
+}
+
+/// How light the glass of the strip may be at most (the dark themes) or must be at least (the
+/// light one) for everything written on it to stand at `READS` to 1: its words and icons
+/// (`soft`), and the tick, or the red of what went wrong (`failed`).
+fn strip_bound(failed: bool) -> f32 {
+    let inks = [soft(), if failed { warn() } else { tick() }].map(luminance);
+    if theme() == 1 {
+        inks.iter().map(|l| READS * (l + 0.05) - 0.05).fold(0.0, f32::max)
+    } else {
+        inks.iter().map(|l| (l + 0.05) / READS - 0.05).fold(1.0, f32::min)
+    }
+}
+
+/// The card's glass and its shadow, in one pass over the window (premultiplied BGRA, lw x lh
+/// pixels, on all cores when it is large): thin glass with the blurred screen `bd` showing
+/// through, a sheen from above, and a wide soft shadow around it. Under the strip the glass
+/// is made just as dense, pixel by pixel, as its words need on that very piece of screen
+/// (`strip_bound`): nothing is added over a screen that leaves them readable anyway.
+fn frame(buf: &mut [u8], lw: i32, lh: i32, s: f32, bd: Option<&Pixmap>, failed: bool) {
+    let o = (M * s).round();
+    let (w, h, r) = (W * s, H * s, CARD_R * s);
+    let (cx, cy, hx, hy) = (o + w / 2.0, o + h / 2.0, w / 2.0 - r, h / 2.0 - r);
+    // (how far outside the card's rounded edge a point is; inside it, below zero)
+    let out = move |x: f32, y: f32| {
+        let (qx, qy) = ((x - cx).abs() - hx, (y - cy).abs() - hy);
+        qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+    };
+    let th = theme() as usize % 3;
+    let g = glass_rgb();
+    let glass = [(g & 0xff) as f32, (g >> 8 & 0xff) as f32, (g >> 16 & 0xff) as f32];
+    let solid = solid_rgb();
+    let solid = [(solid & 0xff) as f32, (solid >> 8 & 0xff) as f32, (solid >> 16 & 0xff) as f32];
+    // Denser over a bright screen (the light theme: over a dark one), as all the glass is.
+    let dense = bd.map(|b| {
+        let d = b.data();
+        let lum = d.chunks_exact(4).map(|q| (q[0] as u32 + q[1] as u32 * 2 + q[2] as u32) / 4).sum::<u32>() as f32 / (d.len() / 4).max(1) as f32 / 255.0;
+        let lum = if th == 1 { 1.0 - lum } else { lum };
+        (DENSE[th].0 + (DENSE[th].1 - DENSE[th].0) * lum) / 255.0
+    });
+    let (reach, low, dark) = (SHADE.0 * s, SHADE.1 * s, SHADE.2 * 255.0);
+    let sheen = [10.0f32, 56.0, 5.0][th];
+    let strip = o + (PIC_H * s).round();
+    let (bound, glass_l, lin) = (strip_bound(failed), luminance(g), light());
+    // (the light theme: the value every channel must have for a grey of that lightness)
+    let floor = (0..=255u32).find(|v| lin[*v as usize] >= bound).unwrap_or(255) as f32;
+    glass::rows_par(buf, lw, [0, 0, lw, lh], |j, row| {
+        let y = j as f32 + 0.5;
+        // (rows well inside the card or far from it are decided once for the whole row)
+        let (above, below) = (o - y, y - (o + h));
+        if above > reach || below > reach + low {
+            return;
+        }
+        let v = bd.map(|b| {
+            let v = (y - o) * b.height() as f32 / h - 0.5;
+            let v0 = v.floor() as i32;
+            let at = |n: i32| (n.clamp(0, b.height() as i32 - 1) * b.width() as i32) as usize * 4;
+            (at(v0), at(v0 + 1), v - v.floor())
+        });
+        let lit = sheen * (1.0 - (y - o) / (0.4 * h)).max(0.0) / 255.0;
+        for (i, px) in row.chunks_exact_mut(4).enumerate() {
+            let x = i as f32 + 0.5;
+            let cover = (0.5 - out(x, y)).clamp(0.0, 1.0);
+            let shade = if cover < 1.0 {
+                let k = (1.0 - out(x, y - low).max(0.0) / reach).max(0.0);
+                dark * k * k * (1.0 - cover)
+            } else {
+                0.0
+            };
+            if cover <= 0.0 {
+                px[3] = shade as u8;
+                continue;
+            }
+            let mut c = solid;
+            if let (Some(b), Some((ra, rb, fy)), Some(dense)) = (bd, v, dense) {
+                let d = b.data();
+                let ux = (x - o) * b.width() as f32 / w - 0.5;
+                let (u0, fx) = (ux.floor() as i32, ux - ux.floor());
+                let (ca, cb) = (u0.clamp(0, b.width() as i32 - 1) as usize * 4, (u0 + 1).clamp(0, b.width() as i32 - 1) as usize * 4);
+                for k in 0..3 {
+                    let top = d[ra + ca + k] as f32 * (1.0 - fx) + d[ra + cb + k] as f32 * fx;
+                    let bottom = d[rb + ca + k] as f32 * (1.0 - fx) + d[rb + cb + k] as f32 * fx;
+                    let back = top * (1.0 - fy) + bottom * fy;
+                    let v = back + (glass[k] - back) * dense;
+                    c[k] = v + (255.0 - v) * lit;
+                }
+                if y >= strip {
+                    if th == 1 {
+                        // (every channel at least `floor`: the colour is then at least as
+                        // light as that grey)
+                        let m = (0..3).map(|k| if c[k] < floor { (floor - c[k]) / (glass[k] - c[k]).max(1.0) } else { 0.0 }).fold(0.0, f32::max).min(1.0);
+                        for k in 0..3 {
+                            c[k] = (c[k] + (glass[k] - c[k]) * m).ceil();
+                        }
+                    } else {
+                        // (mixed towards the dark glass until it is dark enough: a mix is
+                        // never lighter than the same mix of the two lightnesses)
+                        let l = 0.0722 * lin[c[0].ceil() as usize] + 0.7152 * lin[c[1].ceil() as usize] + 0.2126 * lin[c[2].ceil() as usize];
+                        if l > bound {
+                            let m = ((l - bound) / (l - glass_l).max(1e-6)).min(1.0);
+                            for k in 0..3 {
+                                c[k] = (c[k].ceil() + (glass[k] - c[k].ceil()) * m).floor();
+                            }
+                        }
+                    }
+                }
+            }
+            px.copy_from_slice(&[(c[0] * cover) as u8, (c[1] * cover) as u8, (c[2] * cover) as u8, (255.0 * cover + shade) as u8]);
+        }
+    });
+}
+
+/// The card's edges, as light catches glass: a thin dark line where it meets the screen, a
+/// fine bright line along its edge, brightest at the top, and a soft rim within that.
+fn edges(pm: &mut PixmapMut, o: f32, s: f32) {
+    let (w, h, r) = (W * s, H * s, CARD_R * s);
+    stroke_rrect(pm, o - 1.0, o - 1.0, w + 2.0, h + 2.0, r + 1.0, 1.0, 0x000000, 44);
+    // (white in every theme: light glass has a bright edge too, and the dark line outside
+    // it keeps it apart from a white page)
+    let (top, bottom) = [(96u8, 30u8), (235, 120), (120, 44)][theme() as usize % 3];
+    for (inset, width, part) in [(0.0f32, 1.0f32, 1.0f32), (1.0, (1.5 * s).max(1.0), 0.24)] {
+        let stops = vec![tiny_skia::GradientStop::new(0.0, col(0xffffff, (top as f32 * part) as u8)), tiny_skia::GradientStop::new(0.55, col(0xffffff, (bottom as f32 * part) as u8))];
+        let Some(shader) = tiny_skia::LinearGradient::new(tiny_skia::Point::from_xy(o, o), tiny_skia::Point::from_xy(o, o + h), stops, tiny_skia::SpreadMode::Pad, Transform::identity()) else { continue };
+        let mut p = tiny_skia::Paint::default();
+        p.anti_alias = true;
+        p.shader = shader;
+        let half = inset + width / 2.0;
+        if let Some(path) = rrect(o + half, o + half, w - 2.0 * half, h - 2.0 * half, (r - half).max(0.01)) {
+            pm.stroke_path(&path, &p, &tiny_skia::Stroke { width, ..Default::default() }, Transform::identity(), None);
+        }
+    }
+}
+
 /// Draws the card into a premultiplied BGRA buffer of lw x lh pixels (the card and the room
 /// for its shadow). `bd` is the blurred screen behind it, `pic` the picture from `small`.
 #[allow(dead_code)]
@@ -272,19 +442,31 @@ pub fn draw_of(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, kind: Kind, b
     buf.fill(0);
     let o = (M * s).round();
     let u = |x: f32| o + x * s;
+    frame(buf, lw, lh, s, bd, v.hover.is_none() && failed(&v.label));
     {
         let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
-        glass::panel(&mut pm, bd, o, o, W * s, H * s, 14.0 * s, s * 0.8, 150);
-        // The picture, in the middle of its part, on a darker ground with a thin line around.
+        edges(&mut pm, o, s);
+        // The picture, in the middle of its part, its corners a little round, in a shallow
+        // well with a thin line around.
         let (pw, ph) = (pic.width() as f32, pic.height() as f32);
         let (px, py) = slot(pic.width(), pic.height(), s);
         let (px, py) = (px as f32, py as f32);
-        fill_rrect(&mut pm, u(INSET) - 2.0, u(INSET) - 2.0, (W - 2.0 * INSET) * s + 4.0, (PIC_H - 2.0 * INSET) * s + 4.0, 8.0 * s, 0x000000, 46);
-        pm.draw_pixmap(px as i32, py as i32, pic.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-        stroke_rrect(&mut pm, px - 0.5, py - 0.5, pw + 1.0, ph + 1.0, 1.0, 1.0, layer(), la(40));
+        let (wx, wy, ww, wh) = (u(INSET) - 2.0, u(INSET) - 2.0, (W - 2.0 * INSET) * s + 4.0, (PIC_H - 2.0 * INSET) * s + 4.0);
+        fill_rrect(&mut pm, wx, wy, ww, wh, WELL_R * s, 0x000000, pick(30, 16, 40) as u8);
+        stroke_rrect(&mut pm, wx, wy, ww, wh, WELL_R * s, 1.0, layer(), la(14));
+        let pr = (PIC_R * s).min(pw / 4.0).min(ph / 4.0);
+        // (a breath of shadow under it, so that it lies on the glass)
+        stroke_rrect(&mut pm, px - 1.0, py, pw + 2.0, ph + 2.0, pr + 1.0, 1.0, 0x000000, 26);
+        if let Some(path) = rrect(px, py, pw, ph, pr) {
+            let mut p = tiny_skia::Paint::default();
+            p.anti_alias = true;
+            p.shader = tiny_skia::Pattern::new(pic.as_ref(), tiny_skia::SpreadMode::Pad, tiny_skia::FilterQuality::Nearest, 1.0, Transform::from_translate(px, py));
+            pm.fill_path(&path, &p, tiny_skia::FillRule::Winding, Transform::identity(), None);
+        }
+        stroke_rrect(&mut pm, px - 0.5, py - 0.5, pw + 1.0, ph + 1.0, pr + 0.5, 1.0, layer(), la(40));
         if v.hover == Some(Item::Picture) {
             // (under the pointer: a light veil and a pin in the middle say that a click pins it)
-            fill_rrect(&mut pm, px, py, pw, ph, 1.0, 0x000000, 70);
+            fill_rrect(&mut pm, px, py, pw, ph, pr, 0x000000, 70);
             fill_circle(&mut pm, u(W / 2.0), u(PIC_H / 2.0), 17.0 * s, ACCENT, 255);
             draw_icon(&mut pm, if kind == Kind::Film { Icon::Trim } else { Icon::Pin }, u(W / 2.0), u(PIC_H / 2.0), 16.0 * s, 0xffffff);
         }
@@ -292,7 +474,7 @@ pub fn draw_of(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, kind: Kind, b
         fill_rrect(&mut pm, u(0.0) + 1.0, u(PIC_H).round(), W * s - 2.0, 1.0, 0.0, layer(), la(20));
         if v.hover.is_none() {
             // (a tick for what was done; what could not be done has no tick)
-            let (icon, rgb) = if failed(&v.label) { (Icon::Warn, warn()) } else { (Icon::Check, pick(0x7fd9a4, 0x1f7a4d, 0x7fd9a4)) };
+            let (icon, rgb) = if failed(&v.label) { (Icon::Warn, warn()) } else { (Icon::Check, tick()) };
             draw_icon(&mut pm, icon, u(18.0), u(PIC_H + BAR_H / 2.0), 14.0 * s, rgb);
         }
         for (item, [x, y, w, h]) in items_of(kind) {
@@ -994,9 +1176,11 @@ mod tests {
             // the slot is where the card has the picture
             let (sx, sy) = slot(pic.width(), pic.height(), s);
             let (pw, ph) = (pic.width() as i32, pic.height() as i32);
-            // (but for its outermost pixels, which the thin line around it touches: the flying
-            // picture fades away over them, `fly_alpha`)
-            for (x, y) in [(pw / 2, 1), (pw - 2, ph / 2), (1, ph / 2), (pw / 2, ph - 2), (1, 1), (pw - 2, ph - 2), (pw / 2, ph / 2)] {
+            // (but for its outermost pixels, which the thin line around it touches, and its
+            // four corners, a little round on the card: the flying picture fades away over
+            // them, `fly_alpha`)
+            let c = (PIC_R * s).ceil() as i32;
+            for (x, y) in [(pw / 2, 1), (pw - 2, ph / 2), (1, ph / 2), (pw / 2, ph - 2), (c, c), (pw - 1 - c, ph - 1 - c), (c, ph - 1 - c), (pw - 1 - c, c), (pw / 2, ph / 2)] {
                 let (i, j) = ((((sy + y) * lw + sx + x) * 4) as usize, ((y * pw + x) * 4) as usize);
                 assert_eq!(card[i..i + 4], pic.data()[j..j + 4], "at {x}, {y}, scale {s}");
             }
@@ -1100,5 +1284,229 @@ mod tests {
                 assert!(edge > 0 && edge < 200, "{edge}");
             }
         }
+    }
+    /// A made-up screen behind the card, lw x lh pixels (BGRA) at scale `s`: 0 a white page
+    /// with grey lines of "text", 1 a black one, 2 loud stripes with a fine checker, 3 white
+    /// on the left and black on the right, 4 all white, 5 all black.
+    fn screen(kind: u8, lw: i32, lh: i32, s: f32) -> Vec<u8> {
+        let mut px = Vec::with_capacity((lw * lh * 4) as usize);
+        for y in 0..lh {
+            for x in 0..lw {
+                let (u, v) = ((x as f32 / s) as i32, (y as f32 / s) as i32);
+                let line = v % 14 < 2 && (u + v / 14 * 37) % 90 < 70;
+                let c: [u8; 3] = match kind {
+                    0 => if line { [150, 150, 150] } else { [255, 255, 255] },
+                    1 => if line { [70, 70, 70] } else { [0, 0, 0] },
+                    2 => {
+                        let band = [[40u8, 40, 230], [40, 220, 250], [255, 255, 255], [230, 120, 30], [0, 0, 0], [60, 200, 60]][((u + v) / 23).rem_euclid(6) as usize];
+                        if (u / 3 + v / 3) % 2 == 0 && v % 60 < 20 { [255 - band[0], 255 - band[1], 255 - band[2]] } else { band }
+                    }
+                    3 => if x < lw / 2 { [255, 255, 255] } else { [0, 0, 0] },
+                    4 => [255, 255, 255],
+                    _ => [0, 0, 0],
+                };
+                px.extend_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+        }
+        px
+    }
+
+    /// The card over `screen(kind)` as the screen shows it: (the pixels, lw, lh).
+    fn over_screen(kind: u8, s: f32, v: &View) -> (Vec<u8>, i32, i32) {
+        let (iw, ih) = (1200u32, 800u32);
+        let mut px = Vec::with_capacity((iw * ih * 4) as usize);
+        for y in 0..ih {
+            for x in 0..iw {
+                // (a made-up window: a title bar, a side bar, a page with lines)
+                let c: [u8; 3] = if y < 60 { [60, 50, 44] } else if x < 240 { [235, 232, 228] } else if y % 56 < 8 && x > 300 && x < 1000 { [190, 120, 60] } else { [250, 250, 250] };
+                px.extend_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+        }
+        let pic = small(&Image { w: iw, h: ih, px }, s).unwrap();
+        let (lw, lh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
+        let mut back = screen(kind, lw, lh, s);
+        let o = (M * s).round() as i32;
+        let bd = glass::backdrop(&back, lw as usize, lh as usize, o, o, (W * s).round() as i32, (H * s).round() as i32);
+        let mut card = vec![0u8; (lw * lh * 4) as usize];
+        draw_of(&mut card, lw, lh, s, v, Kind::Shot, bd.as_ref(), &pic);
+        for (b, c) in back.chunks_exact_mut(4).zip(card.chunks_exact(4)) {
+            for k in 0..3 {
+                b[k] = (c[k] as u32 + b[k] as u32 * (255 - c[3] as u32) / 255).min(255) as u8;
+            }
+        }
+        (back, lw, lh)
+    }
+
+    /// For the eye (`SKYSHOT_CARD_SHEETS=folder`, `SKYSHOT_CARD_NAME=before`): the card over a
+    /// light, a dark and a busy made-up screen (rows) in the dark, light and OLED theme
+    /// (columns), at 100 % and 200 %. Does nothing when the folder is not named.
+    #[test]
+    fn the_card_is_rendered_for_the_eye() {
+        let Ok(dir) = std::env::var("SKYSHOT_CARD_SHEETS") else { return };
+        let name = std::env::var("SKYSHOT_CARD_NAME").unwrap_or_else(|_| "card".into());
+        let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = theme();
+        for (s, pct) in [(1.0f32, 100), (2.0, 200)] {
+            for (hover, tag) in [(None, ""), (Some(Item::MarkUp), "_hover")] {
+                let mut sheet: Vec<u8> = Vec::new();
+                let (mut tw, mut th) = (0, 0);
+                for kind in 0..3u8 {
+                    let mut tiles = Vec::new();
+                    for t in 0..3u8 {
+                        set_theme(t);
+                        let (px, lw, lh) = over_screen(kind, s, &View { label: "Copied".into(), hover });
+                        (tw, th) = (lw, lh);
+                        tiles.push(px);
+                    }
+                    for y in 0..th as usize {
+                        for tile in &tiles {
+                            sheet.extend_from_slice(&tile[y * tw as usize * 4..(y + 1) * tw as usize * 4]);
+                        }
+                    }
+                }
+                let png = crate::output::encode_png(&Image { w: tw as u32 * 3, h: th as u32 * 3, px: sheet }).unwrap();
+                std::fs::write(std::path::Path::new(&dir).join(format!("{name}_{pct}{tag}.png")), png).unwrap();
+            }
+        }
+        set_theme(before);
+    }
+
+    /// The strip reads on any screen: against every pixel of its glass, in every theme, its
+    /// words and icons and its tick (or the red of what went wrong) stand at 4.5 to 1 or more.
+    #[test]
+    fn the_strip_reads_on_any_screen_in_every_theme() {
+        let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = theme();
+        let against = |ink: u32, l: f32| {
+            let i = luminance(ink);
+            (i.max(l) + 0.05) / (i.min(l) + 0.05)
+        };
+        for t in 0..3u8 {
+            set_theme(t);
+            for s in [1.0f32, 2.0] {
+                let (lw, lh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
+                let o = (M * s).round() as i32;
+                for kind in [None, Some(4u8), Some(5), Some(2), Some(3), Some(0), Some(1)] {
+                    let bd = kind.and_then(|k| glass::backdrop(&screen(k, lw, lh, s), lw as usize, lh as usize, o, o, (W * s).round() as i32, (H * s).round() as i32));
+                    assert_eq!(bd.is_some(), kind.is_some());
+                    for failed in [false, true] {
+                        let mut buf = vec![0u8; (lw * lh * 4) as usize];
+                        frame(&mut buf, lw, lh, s, bd.as_ref(), failed);
+                        let inks = [soft(), if failed { warn() } else { tick() }];
+                        let mut least = f32::MAX;
+                        for y in o + (PIC_H * s) as i32..o + (H * s) as i32 {
+                            for x in o..o + (W * s) as i32 {
+                                let p = &buf[((y * lw + x) * 4) as usize..][..4];
+                                // (the rounded corners are not glass)
+                                if p[3] < 255 {
+                                    continue;
+                                }
+                                let l = luminance((p[2] as u32) << 16 | (p[1] as u32) << 8 | p[0] as u32);
+                                least = inks.iter().map(|i| against(*i, l)).fold(least, f32::min);
+                            }
+                        }
+                        assert!(least >= 4.5, "theme {t}, scale {s}, screen {kind:?}, failed {failed}: {least:.2} to 1");
+                        // (it is the strip's own care that does it: the thin glass of the frame
+                        // above, over a white screen, would not carry the dark theme's words)
+                        if t == 0 && kind == Some(4) {
+                            let p = &buf[(((o + (PIC_H * s) as i32 / 2) * lw + o + (4.0 * s) as i32) * 4) as usize..][..4];
+                            assert!(against(soft(), luminance((p[2] as u32) << 16 | (p[1] as u32) << 8 | p[0] as u32)) < 4.5);
+                        }
+                    }
+                }
+            }
+        }
+        set_theme(before);
+    }
+
+    /// The glass is thin: the screen behind the card shows in its frame (white on one side,
+    /// black on the other stay far apart), and its shadow is wide, soft and wholly inside
+    /// the window.
+    #[test]
+    fn the_cards_glass_shows_the_screen_and_its_shadow_stays_in_the_window() {
+        let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = theme();
+        for t in 0..3u8 {
+            set_theme(t);
+            for s in [1.0f32, 1.5, 2.0] {
+                let (lw, lh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
+                let o = (M * s).round() as i32;
+                let bd = glass::backdrop(&screen(3, lw, lh, s), lw as usize, lh as usize, o, o, (W * s).round() as i32, (H * s).round() as i32);
+                let mut buf = vec![0u8; (lw * lh * 4) as usize];
+                frame(&mut buf, lw, lh, s, bd.as_ref(), false);
+                let at = |x: f32, y: f32| &buf[((((M + y) * s) as i32 * lw + ((M + x) * s) as i32) * 4) as usize..][..4];
+                // (in the frame beside the picture: 4 units in from the left and the right edge)
+                let (left, right) = (at(4.0, PIC_H / 2.0), at(W - 4.0, PIC_H / 2.0));
+                assert_eq!((left[3], right[3]), (255, 255));
+                let apart = left[1] as i32 - right[1] as i32;
+                // (OLED is black glass: a trace only)
+                assert!(apart >= if t == 2 { 12 } else { 60 }, "theme {t} at {s}: {apart}");
+                // the shadow: there right under the card, fading with no step, gone at the
+                // window's edge on every side
+                let a = |x: i32, y: i32| buf[((y * lw + x) * 4 + 3) as usize] as i32;
+                let (mx, bottom) = (lw / 2, o + (H * s).round() as i32);
+                assert!(a(mx, bottom + 1) >= 40 && a(mx, bottom + 1) <= 70, "{}", a(mx, bottom + 1));
+                for y in bottom + 1..lh - 1 {
+                    assert!(a(mx, y + 1) <= a(mx, y) && a(mx, y) - a(mx, y + 1) <= 6, "a step at {y}");
+                }
+                for x in 0..lw {
+                    assert!(a(x, 0) <= 1 && a(x, lh - 1) <= 1, "{x}");
+                }
+                for y in 0..lh {
+                    assert!(a(0, y) <= 1 && a(lw - 1, y) <= 1, "{y}");
+                }
+                // (it reaches further than the panels' shadow did: still there 24 units out)
+                assert!(a(mx, bottom + (24.0 * s) as i32) >= 1);
+            }
+        }
+        set_theme(before);
+    }
+
+    /// The picture's corners are a little round, with a thin line around it; the card's own
+    /// corners and size are what they were.
+    #[test]
+    fn the_picture_has_round_corners_and_the_card_its_place() {
+        let img = Image { w: 600, h: 400, px: [10u8, 220, 30, 255].repeat(600 * 400) };
+        for s in [1.0f32, 2.0] {
+            let pic = small(&img, s).unwrap();
+            let (lw, lh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
+            let mut buf = vec![0u8; (lw * lh * 4) as usize];
+            draw_of(&mut buf, lw, lh, s, &View { label: "Copied".into(), hover: None }, Kind::Shot, None, &pic);
+            let (sx, sy) = slot(pic.width(), pic.height(), s);
+            let px = |x: i32, y: i32| &buf[((y * lw + x) * 4) as usize..][..4];
+            // its very corner is not the picture's colour, a few pixels in it is
+            assert_ne!(px(sx, sy)[..3], [10, 220, 30]);
+            let c = (PIC_R * s).ceil() as i32;
+            assert_eq!(px(sx + c, sy + c), [10, 220, 30, 255]);
+            // the card: opaque from edge to edge in its middle row and column, clear at its
+            // corners (round), nothing but shadow outside
+            let o = (M * s).round() as i32;
+            let (w, h) = ((W * s).round() as i32, (H * s).round() as i32);
+            assert_eq!((px(o, o + h / 2)[3], px(o + w - 1, o + h / 2)[3], px(o + w / 2, o)[3], px(o + w / 2, o + h - 1)[3]), (255, 255, 255, 255));
+            assert!(px(o, o)[3] < 60 && px(o + w - 1, o + h - 1)[3] < 120);
+            assert!(px(o - 2, o + h / 2)[..3] == [0, 0, 0] && px(o - 2, o + h / 2)[3] < 255);
+        }
+    }
+
+    #[test]
+    fn the_card_is_drawn_in_time_at_200_percent() {
+        let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let s = 2.0;
+        let v = View { label: "Copied".into(), hover: None };
+        let (_, lw, lh) = over_screen(2, s, &v);
+        let back = screen(2, lw, lh, s);
+        let o = (M * s).round() as i32;
+        let bd = glass::backdrop(&back, lw as usize, lh as usize, o, o, (W * s).round() as i32, (H * s).round() as i32);
+        let pic = small(&Image { w: 1200, h: 800, px: [40u8, 90, 200, 255].repeat(1200 * 800) }, s).unwrap();
+        let mut card = vec![0u8; (lw * lh * 4) as usize];
+        let mut best = f64::MAX;
+        for _ in 0..12 {
+            let t = std::time::Instant::now();
+            draw_of(&mut card, lw, lh, s, &v, Kind::Shot, bd.as_ref(), &pic);
+            best = best.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!("the card at 200 %: {best:.2} ms a frame");
+        // (generous for a slow test machine; a frame of the way in has 8.3 ms)
+        assert!(best < 6.0, "{best:.2} ms a frame");
     }
 }
