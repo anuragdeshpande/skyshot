@@ -608,4 +608,30 @@ mod tests {
         assert_eq!(got, at + h);
         assert!(out == px[..got * w * 4], "the page itself");
     }
+
+    /// By hand as the live test scrolls: down, a rest, a jump further than the area (nothing
+    /// in common with the picture before), back, and on. The jump is never joined (lines of
+    /// text over other lines fit in their empty strips only), and the page comes out whole.
+    #[test]
+    fn by_hand_never_joins_a_jump_out_of_reach_over_lines_of_text() {
+        let &(w, _, ref px) = made();
+        let h = 720;
+        let mut j = hand::Joiner::new(view_of(w, h, 0), w, h, 2.0, 60_000, true);
+        for at in (14..=560).step_by(14) {
+            assert!(matches!(j.push(view_of(w, h, at), None), hand::Step::Added(_) | hand::Step::Same), "at {at}");
+        }
+        let before = j.height();
+        for _ in 0..3 {
+            let step = j.push(view_of(w, h, 560 + 2 * h), None);
+            assert!(matches!(step, hand::Step::Lost | hand::Step::Unsure), "the jump is not joined: {step:?}");
+            assert_eq!(j.height(), before);
+        }
+        for at in (560..=960).step_by(16) {
+            j.push(view_of(w, h, at), None);
+        }
+        assert!(!j.lost());
+        let (out, got) = j.finish();
+        assert_eq!(got, 960 + h);
+        assert!(out == px[..got * w * 4], "the page itself");
+    }
 }
