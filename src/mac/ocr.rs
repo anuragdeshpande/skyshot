@@ -173,8 +173,20 @@ unsafe fn cg_image(img: &Image) -> Option<Ref> {
 }
 
 /// For the tests: `skyshot --selftest-ocr out.txt` reads the PNG named by `SKYSHOT_OCR_IN` and
-/// writes what was found (or "(nothing)" / "(unavailable)").
+/// writes what was found (or "(nothing)" / "(unavailable)"). With `SKYSHOT_OCR_QUIET=1` it is
+/// read as the history's search reads it (`read_quietly`, on a thread of its own).
 pub fn selftest(out: &str) {
+    if std::env::var_os("SKYSHOT_OCR_QUIET").is_some() {
+        let Some(png) = std::env::var("SKYSHOT_OCR_IN").ok().and_then(|p| std::fs::read(p).ok()) else { return };
+        let t0 = std::time::Instant::now();
+        let text = match read_quietly(&png) {
+            Some(t) if t.is_empty() => "(nothing)".into(),
+            Some(t) => t,
+            None => "(unavailable)".into(),
+        };
+        let _ = std::fs::write(out, format!("{text}\n-- {:.0} ms, quietly\n", t0.elapsed().as_secs_f64() * 1000.0));
+        return;
+    }
     let Some(img) = std::env::var("SKYSHOT_OCR_IN").ok().and_then(|p| std::fs::read(p).ok()).and_then(|d| crate::output::decode_png(&d)) else { return };
     let t0 = std::time::Instant::now();
     let text = match read(img) {

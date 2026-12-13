@@ -223,7 +223,10 @@ pub fn test_mark_up(from: String) {
             // Asked again while the overlay is open: refused, and nothing moves.
             super::later(0.5, move || {
                 let ready = match from.as_str() {
+                    // (pinned: the window that is not would close as the overlay takes the
+                    // keyboard, as a menu does, and there would be nothing left to refuse)
                     "history" => {
+                        crate::config::update(|c| c.history_pinned = true);
                         super::history::open();
                         true
                     }
