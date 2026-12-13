@@ -89,7 +89,7 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, scale: f64) {
     crate::notify("Scrolling down the page", "Move the mouse, click or press Esc to stop here.");
     std::thread::spawn(move || {
         let t0 = std::time::Instant::now();
-        let mut wheel = Wheel { middle: (x + w / 2.0, y + h / 2.0), lens: Lens::new(x, y, w, h), first: None };
+        let mut wheel = Wheel { middle: (x + w / 2.0, y + h / 2.0), lens: Lens::new(x, y, w, h), first: None, scale: 1.0 };
         let done = run(w, &mut wheel).and_then(|img| {
             super::log(&format!("scroll: {} x {} px captured in {:.1} s", img.w, img.h, t0.elapsed().as_secs_f64()));
             pack(img, scale)
@@ -331,6 +331,8 @@ struct Wheel {
     /// The first picture, taken to learn its size in pixels: it is the first one `auto` asks
     /// for.
     first: Option<Vec<u8>>,
+    /// The area's pixels to the point, known with the first picture.
+    scale: f64,
 }
 
 impl hand::Pager for Wheel {
@@ -360,6 +362,41 @@ impl hand::Pager for Wheel {
     fn log(&mut self, line: &str) {
         super::log(line);
     }
+
+    /// The wheel is posted in points, a notch being `NOTCH_PT` of them: a page that follows
+    /// it to the point moves so many rows.
+    fn px_per_notch(&self) -> Option<f64> {
+        Some(points(1) as f64 * self.scale)
+    }
+
+    fn keeps_unjoined(&self) -> bool {
+        unjoined_dir().is_some()
+    }
+
+    fn unjoined(&mut self, prev: &[u8], cur: &[u8], w: usize, h: usize) {
+        keep_unjoined(prev, cur, w, h);
+    }
+}
+
+/// Where the two pictures of a step that could not be joined are kept: in a test with
+/// `SKYSHOT_OUT_DIR` only (an ordinary run never keeps a picture of the screen for this).
+pub(super) fn unjoined_dir() -> Option<std::path::PathBuf> {
+    super::test_env("SKYSHOT_OUT_DIR").map(std::path::PathBuf::from)
+}
+
+/// Keeps the picture joined last and the one that could not be joined to it, as PNGs to the
+/// byte (`unjoined-N-prev.png`, `unjoined-N-cur.png`), for replaying the step without the
+/// screen (ui/hand.rs `replay_an_unjoined_step`).
+pub(super) fn keep_unjoined(prev: &[u8], cur: &[u8], w: usize, h: usize) {
+    static KEPT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let Some(dir) = unjoined_dir() else { return };
+    let n = KEPT.fetch_add(1, Ordering::SeqCst);
+    for (name, px) in [("prev", prev), ("cur", cur)] {
+        let path = dir.join(format!("unjoined-{n}-{name}.png"));
+        let img = Image { w: w as u32, h: h as u32, px: px.to_vec() };
+        let ok = output::encode_png_at(&img, 100).map(|d| std::fs::write(&path, d).is_ok()).unwrap_or(false);
+        super::log(&format!("scroll: kept the step that could not be joined, its {name} picture: {} ({ok})", path.display()));
+    }
 }
 
 /// The automatic capture of an area `w` points wide, through its page: the real one
@@ -374,7 +411,7 @@ pub(super) fn run(w: f64, p: &mut (impl hand::Pager + Area)) -> Option<Image> {
     let (pw, ph, first) = p.lens().shoot()?;
     let (wu, hu) = (pw as usize, ph as usize);
     let scale = pw as f64 / w;
-    p.set_first(first);
+    p.set_first(first, scale);
     let max_rows = ((MAX_HEIGHT * scale) as usize).min(MAX_BYTES / (wu * 4).max(1));
     // The pictures are joined by the code that joins them when the page is scrolled by hand
     // (ui/hand.rs `Joiner`): the bottom edge of the area (a window's rounded corners, a bar
@@ -391,7 +428,8 @@ pub(super) fn run(w: f64, p: &mut (impl hand::Pager + Area)) -> Option<Image> {
 /// first picture, and a moment to get ready (the pointer put over the real page).
 pub(super) trait Area {
     fn lens(&mut self) -> &mut Lens;
-    fn set_first(&mut self, first: Vec<u8>);
+    /// The first picture, and the area's pixels to the point.
+    fn set_first(&mut self, first: Vec<u8>, scale: f64);
     fn ready(&mut self) {}
 }
 
@@ -399,8 +437,8 @@ impl Area for Wheel {
     fn lens(&mut self) -> &mut Lens {
         &mut self.lens
     }
-    fn set_first(&mut self, first: Vec<u8>) {
-        self.first = Some(first);
+    fn set_first(&mut self, first: Vec<u8>, scale: f64) {
+        (self.first, self.scale) = (Some(first), scale);
     }
     fn ready(&mut self) {
         park(self.middle.0, self.middle.1);
@@ -430,6 +468,16 @@ mod tests {
         at: usize,
         looks: usize,
         fail: Option<usize>,
+        /// What `auto` logged, and the steps it could not join (kept when `keep`).
+        said: Vec<String>,
+        keep: bool,
+        unjoined: Vec<(Vec<u8>, Vec<u8>)>,
+        /// From this look on the page shows something else altogether.
+        other: Option<usize>,
+    }
+
+    fn made(w: usize, h: usize, rows: usize, k: f64) -> Made {
+        Made { w, h, rows, k, at: 0, looks: 0, fail: None, said: vec![], keep: false, unjoined: vec![], other: None }
     }
 
     fn row_px(w: usize, y: usize) -> Vec<u8> {
@@ -452,11 +500,42 @@ mod tests {
             if self.fail.is_some_and(|f| self.looks > f) {
                 return None;
             }
-            Some((self.at..self.at + self.h).flat_map(|y| row_px(self.w, y)).collect())
+            let from = if self.other.is_some_and(|o| self.looks > o) { 100_000 } else { 0 };
+            Some((from + self.at..from + self.at + self.h).flat_map(|y| row_px(self.w, y)).collect())
         }
         fn stops(&mut self) -> Option<&'static str> {
             None
         }
+        fn log(&mut self, line: &str) {
+            self.said.push(line.into());
+        }
+        fn px_per_notch(&self) -> Option<f64> {
+            Some(points(1) as f64 * self.k)
+        }
+        fn keeps_unjoined(&self) -> bool {
+            self.keep
+        }
+        fn unjoined(&mut self, prev: &[u8], cur: &[u8], _w: usize, _h: usize) {
+            self.unjoined.push((prev.to_vec(), cur.to_vec()));
+        }
+    }
+
+    #[test]
+    fn the_first_step_expects_the_macs_own_notch_and_a_step_not_joined_is_kept() {
+        let (w, h, k) = (200, 240, 2.0);
+        let mut p = made(w, h, h * 4, k);
+        hand::auto(&mut p, w, h, k as f32, 60_000, MAX_STEPS).expect("a page");
+        let first = p.said.iter().find(|l| l.contains("expected")).expect("a step was logged");
+        assert!(first.contains("1 notch(es)") && first.contains(&format!("expected {} px", NOTCH_PT * 2)), "{first}");
+        assert!(p.unjoined.is_empty(), "nothing kept unless asked");
+        // (the page turns into another after the first look: the step cannot be joined, and
+        // its two pictures are handed over)
+        let mut p = Made { keep: true, other: Some(1), ..made(w, h, h * 4, k) };
+        let page = hand::auto(&mut p, w, h, k as f32, 60_000, MAX_STEPS).expect("the part so far");
+        assert!(page.part && page.rows == h);
+        assert_eq!(p.unjoined.len(), 1);
+        let (prev, cur) = &p.unjoined[0];
+        assert!(*prev == page.px && cur.len() == prev.len() && cur != prev, "the picture joined last, and the one that was not");
     }
 
     #[test]
@@ -467,7 +546,7 @@ mod tests {
             for k in [1.0, 2.0] {
                 let (w, h) = ((wp * k) as usize, (hp * k) as usize);
                 let rows = h * 5 + 37;
-                let mut p = Made { w, h, rows, k, at: 0, looks: 0, fail: None };
+                let mut p = made(w, h, rows, k);
                 let page = hand::auto(&mut p, w, h, k as f32, 60_000, MAX_STEPS).expect("a first picture");
                 assert!(!page.part && !page.cut && !page.stopped, "{wp} x {hp} at {k}: to the end of the page");
                 assert_eq!(page.rows, rows, "{wp} x {hp} at {k}: as tall as the page");
@@ -482,13 +561,13 @@ mod tests {
     #[test]
     fn a_look_that_fails_on_the_way_keeps_the_page_so_far() {
         let (w, h, k) = (200, 240, 2.0);
-        let mut p = Made { w, h, rows: h * 6, k, at: 0, looks: 0, fail: Some(9) };
+        let mut p = Made { fail: Some(9), ..made(w, h, h * 6, k) };
         let page = hand::auto(&mut p, w, h, k as f32, 60_000, MAX_STEPS).expect("the page so far");
         assert!(page.part && page.rows > h, "kept as a part: {} rows", page.rows);
         let want: Vec<u8> = (0..page.rows).flat_map(|y| row_px(w, y)).collect();
         assert!(page.px == want, "what was joined is the page's top");
         // (no first picture at all: nothing)
-        let mut none = Made { w, h, rows: h * 6, k, at: 0, looks: 0, fail: Some(0) };
+        let mut none = Made { fail: Some(0), ..made(w, h, h * 6, k) };
         assert!(hand::auto(&mut none, w, h, k as f32, 60_000, MAX_STEPS).is_none());
     }
 

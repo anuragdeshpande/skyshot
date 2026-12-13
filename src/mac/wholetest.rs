@@ -56,9 +56,16 @@ thread_local! {
     static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
 }
 
-/// The grey at a pixel of the page: rows no two of which are alike, none plain.
+/// The grey at a pixel of the page: rows no two of which are alike, none plain, and none
+/// nearly another. (The first page, bits of y times a large number, came back nearly the
+/// same every 244 rows, most pixels the very same and the rest one step off: the screen's
+/// colours on the way back can make those alike, and then the page repeats. Each cell of
+/// seven pixels is drawn from a full mix of where it is now.)
 fn grey(x: usize, y: usize) -> u8 {
-    ((y as u32).wrapping_mul(2_654_435_761).wrapping_add((x as u32 / 7).wrapping_mul(40_503)) >> 13) as u8
+    let mut z = ((y as u64) << 20 | (x as u64 / 7)).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (z ^ (z >> 31)) as u8
 }
 
 /// What the window shows of the page scrolled to `at`.
@@ -247,13 +254,23 @@ impl hand::Pager for Own {
     fn log(&mut self, line: &str) {
         super::log(line);
     }
+    /// A notch moves the test's page as far as the real wheel moves a page: `NOTCH_PT`.
+    fn px_per_notch(&self) -> Option<f64> {
+        Some(self.notch as f64)
+    }
+    fn keeps_unjoined(&self) -> bool {
+        scroll::unjoined_dir().is_some()
+    }
+    fn unjoined(&mut self, prev: &[u8], cur: &[u8], w: usize, h: usize) {
+        scroll::keep_unjoined(prev, cur, w, h);
+    }
 }
 
 impl scroll::Area for Own {
     fn lens(&mut self) -> &mut Lens {
         &mut self.lens
     }
-    fn set_first(&mut self, first: Vec<u8>) {
+    fn set_first(&mut self, first: Vec<u8>, _scale: f64) {
         self.first = Some(first);
     }
 }
@@ -407,6 +424,14 @@ mod tests {
         let rows: Vec<Vec<u8>> = (0..h).map(|y| view_of(w, 1, y)).collect();
         for y in 1..h {
             assert!(rows[y] != rows[y - 1], "row {y} is unlike the one above");
+        }
+        // (and no row nearly another, at any distance: now and then a pixel within a step or
+        // two by chance, never half of them, as on the first page every 244 rows)
+        let wide = 480;
+        let rows: Vec<Vec<u8>> = (0..h).map(|y| view_of(wide, 1, y)).collect();
+        for d in 1..h {
+            let alike = (0..h - d).map(|y| rows[y].chunks_exact(4).zip(rows[y + d].chunks_exact(4)).filter(|(a, b)| a[0].abs_diff(b[0]) <= 1).count()).max().unwrap_or(0);
+            assert!(alike * 2 < wide, "rows {d} apart are nearly alike: {alike} of {wide} pixels");
         }
         let img = Image { w: w as u32, h: h as u32, px: view_of(w, h, 0) };
         assert_eq!(like_page(&img), h);
