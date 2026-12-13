@@ -369,5 +369,5 @@ kbd {
 .tb-legend li > span:last-child { min-width: 0 }
 .tb-legend b { color: var(--ink); font-weight: 650; margin-right: 6px }
 .tb-legend kbd { font-size: 12px }
-.tb-ico { flex: none; width: 40px; height: 40px; border-radius: 10px; border: 1px solid var(--line-2); background-color: #1c2128; background-image: url("assets/toolbar-icons.png"); background-repeat: no-repeat; background-size: 635px 32px; background-origin: content-box; padding: 3px }
+.tb-ico { flex: none; width: 40px; height: 40px; border-radius: 10px; border: 1px solid var(--line-2); background-color: #1c2128; background-image: url("assets/toolbar-icons.png"); background-repeat: no-repeat; background-size: 699px 32px; background-origin: content-box; padding: 3px }
 @media (max-width: 760px) { .tb-legend { grid-template-columns: 1fr } }
