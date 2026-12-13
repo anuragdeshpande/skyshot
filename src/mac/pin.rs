@@ -675,6 +675,8 @@ pub fn event(id: u32, ev: Ev) {
                     Some(Item::Close) => Act::Close,
                     Some(Item::Send) => Act::Send,
                     Some(Item::Print) => Act::Print,
+                    // (not on the Mac yet: `ui::pin::MARK_UP` is off here, so there is no such button)
+                    Some(Item::MarkUp) => Act::None,
                     None => Act::None,
                 }
             }

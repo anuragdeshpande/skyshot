@@ -70,6 +70,8 @@ enum Act {
     Send,
     /// Print the picture.
     Print,
+    /// Open the picture in the overlay, to be marked up.
+    MarkUp,
 }
 
 thread_local! {
@@ -323,6 +325,13 @@ fn perform(hwnd: HWND, act: Act) {
     match act {
         Act::None => {}
         Act::Close => close(hwnd),
+        Act::MarkUp => {
+            // The overlay opens on the picture, as "Mark up" on the card and in the history
+            // does, and the pin goes; or it stays, as it was, with one note why.
+            if let Err(why) = mark_up(hwnd, super::overlay::can_open(), super::overlay::try_open_picture) {
+                crate::notify("Skyshot", why.words());
+            }
+        }
         Act::Print => {
             // (the picture stays pinned; Skyshot's print window opens on it, a freeform area
             // on white)
@@ -386,6 +395,38 @@ fn perform(hwnd: HWND, act: Act) {
             if config::get().toasts {
                 crate::notify("Screenshot saved", &path.to_string_lossy());
             }
+        }
+    }
+}
+
+/// Mark up from a pin: `open` opens the overlay on its picture (`overlay::try_open_picture`)
+/// while the pin is hidden, out of the screen that is taken; once it is open the pin goes.
+/// When it does not open (or cannot now: `can`, asked before anything is hidden), the pin is
+/// back exactly as it was (its picture, place and size were never let go), and what is to be
+/// said comes back (said once, by the caller).
+fn mark_up(hwnd: HWND, can: bool, open: impl FnOnce(Image) -> Result<(), (super::overlay::Refused, Image)>) -> Result<(), super::overlay::Refused> {
+    use super::overlay::Refused;
+    if !can {
+        return Err(Refused::Busy);
+    }
+    let img = PINS.with(|p| p.try_borrow().ok()?.iter().find(|x| x.hwnd == hwnd).map(|x| x.img.clone()));
+    let Some(img) = img else { return Err(Refused::Empty) };
+    // (off the screen before the screen is taken)
+    unsafe {
+        ShowWindow(hwnd, SW_HIDE);
+        windows_sys::Win32::Graphics::Dwm::DwmFlush();
+        windows_sys::Win32::Graphics::Dwm::DwmFlush();
+    }
+    match open(img) {
+        Ok(()) => {
+            close(hwnd);
+            Ok(())
+        }
+        Err((why, _)) => {
+            unsafe {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            Err(why)
         }
     }
 }
@@ -622,6 +663,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     Some(Item::Close) => Act::Close,
                     Some(Item::Send) => Act::Send,
                     Some(Item::Print) => Act::Print,
+                    Some(Item::MarkUp) => Act::MarkUp,
                     None => Act::None,
                 };
                 Some((0, act))
@@ -678,8 +720,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 /// Renders a picture as it looks pinned, with the pointer on its copy button (for checking the
-/// look; `SKYSHOT_PIN_HOVER=close`: on its close button); `SKYSHOT_SELFTEST_ZOOM` shows it
-/// larger or smaller.
+/// look; `SKYSHOT_PIN_HOVER=close`: on its close button, `=markup`: on its pen);
+/// `SKYSHOT_SELFTEST_ZOOM` shows it larger or smaller.
 pub fn selftest(picture: &str, out: &str) {
     let Some(img) = std::fs::read(picture).ok().and_then(|d| output::decode_png(&d)) else { return };
     let Some(pm) = pin::prepare(&img) else { return };
@@ -689,7 +731,58 @@ pub fn selftest(picture: &str, out: &str) {
     let m = (M * s).round() as i32;
     let (lw, lh) = (pw + 2 * m, ph + 2 * m);
     let Some(mut layer) = Layer::new(lw, lh) else { return };
-    pin::draw(layer.bytes(), lw, lh, s, pw, ph, &View { pm: &pm, zoom, over: true, hover: Some(if std::env::var("SKYSHOT_PIN_HOVER").map(|v| v == "close").unwrap_or(false) { Item::Close } else { Item::Copy }), send: std::env::var("SKYSHOT_PIN_SEND").is_ok() });
+    pin::draw(layer.bytes(), lw, lh, s, pw, ph, &View { pm: &pm, zoom, over: true, hover: Some(match std::env::var("SKYSHOT_PIN_HOVER").as_deref() { Ok("close") => Item::Close, Ok("markup") => Item::MarkUp, _ => Item::Copy }), send: std::env::var("SKYSHOT_PIN_SEND").is_ok() });
     let behind: Vec<u8> = [0x3a, 0x34, 0x2e, 0xff].repeat((lw * lh) as usize);
     crate::selftest_save(out, &behind, layer.bytes(), lw, lh);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::win::overlay::Refused;
+
+    fn pinned(hwnd: HWND) {
+        let img = Image { w: 6, h: 4, px: [9u8, 8, 7, 255].repeat(24) };
+        let pm = pin::prepare(&img).unwrap();
+        PINS.with(|p| p.borrow_mut().push(Pin { hwnd, img, pm, zoom: 1.5, x: 30, y: 40, s: 1.0, layer: None, over: true, hover: Some(Item::MarkUp), press: None, drag: None, resize: None, send: false, sent: vec!["a".into()], clear: false, alpha: 1.0, fade: None, drawn: (0, 0), quick: None }));
+    }
+
+    /// What of a pin must be the same after a Mark up that did not open.
+    fn state() -> Vec<(usize, Vec<u8>, f32, i32, i32, bool, Vec<String>)> {
+        PINS.with(|p| p.borrow().iter().map(|x| (x.hwnd as usize, x.img.px.clone(), x.zoom, x.x, x.y, x.over, x.sent.clone())).collect())
+    }
+
+    #[test]
+    fn mark_up_takes_the_pin_only_once_the_overlay_is_open() {
+        // (windows that do not exist: nothing is shown, hidden or closed on the real screen)
+        let (a, b) = (0x7fff_fff1usize as HWND, 0x7fff_fff3usize as HWND);
+        pinned(a);
+        pinned(b);
+        let was = state();
+        // a capture is in progress: nothing is tried, the pin stays
+        assert_eq!(mark_up(a, false, |_| panic!("tried while busy")), Err(Refused::Busy));
+        assert_eq!(state(), was);
+        // it did not open: the pin is still there while it is tried, and after, as it was
+        for why in [Refused::Screen, Refused::Window, Refused::Busy] {
+            let got = mark_up(a, true, |img| {
+                assert_eq!((img.w, img.h, img.px.len()), (6, 4, 96));
+                assert_eq!(state(), was);
+                Err((why, Image { w: 0, h: 0, px: Vec::new() }))
+            });
+            assert_eq!(got, Err(why));
+            assert_eq!(state(), was);
+        }
+        // it opened on the pin's very picture: that pin goes, the other stays
+        assert_eq!(mark_up(a, true, |img| {
+            assert_eq!(img.px, [9u8, 8, 7, 255].repeat(24));
+            Ok(())
+        }), Ok(()));
+        assert_eq!(state(), was[1..].to_vec());
+        assert_eq!(count(), 1);
+        // a pin that is gone already: nothing to open
+        assert_eq!(mark_up(a, true, |_| panic!("no pin")), Err(Refused::Empty));
+        // (what is said is one short line)
+        assert!(Refused::Busy.words().len() < 60 && Refused::Screen.words().len() < 60);
+        PINS.with(|p| p.borrow_mut().clear());
+    }
 }
