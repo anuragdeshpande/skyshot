@@ -1275,6 +1275,17 @@ fn tests(args: &[String]) {
         // `SKYSHOT_RCLICK_TEST=1` (with no kept area): the overlay opens and is right-clicked
         // before an area is chosen (it closes, as Esc); then it opens again and the eyedropper
         // is taken out (its pointer is made and asked for); the log says each.
+        // `SKYSHOT_SOUND_TEST=1`: every sound played silently through NSSound, as the sound
+        // thread plays it; the log says for each whether it was taken and playing, and its length.
+        if test_env("SKYSHOT_SOUND_TEST").is_some() {
+            later(0.5, || {
+                for s in crate::sound::ALL {
+                    let r = sound::test_play(crate::sound::wav(s));
+                    log(&format!("sound test: {s:?} (taken, playing, length s) {r:?}"));
+                }
+                quit();
+            });
+        }
         if test_env("SKYSHOT_RCLICK_TEST").is_some() {
             later(1.0, || {
                 overlay::open(false);
