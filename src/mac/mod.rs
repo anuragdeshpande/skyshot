@@ -4,6 +4,8 @@ pub mod backdrop;
 pub mod byhand;
 pub mod capture;
 pub mod clip;
+pub mod count;
+pub mod counttest;
 pub mod devices;
 pub mod ffi;
 pub mod files;
@@ -505,6 +507,7 @@ pub fn dispatch(kind: Kind, ev: Ev) {
         Kind::Print => print::event(ev),
         Kind::Hand => byhand::event(ev),
         Kind::TestPage => wholetest::event(ev),
+        Kind::Count(i) => overlay::count_event(i, ev),
     }
 }
 
@@ -662,6 +665,8 @@ pub fn ensure_allowed() -> bool {
 
 /// The whole screen the mouse is on, straight to a file.
 pub fn full_save() {
+    // (a cancelled capture still fading away goes first: it is not to be in the picture)
+    overlay::end_leave();
     if !ensure_allowed() {
         return;
     }
@@ -1342,6 +1347,16 @@ fn tests(args: &[String]) {
                 welcome::close();
                 quit();
             });
+        }
+        // `SKYSHOT_COUNT_TEST=delay|record|cancel|esc`: Delay capture (or Record) counted down
+        // over an area of the overlay, and what came of it; `SKYSHOT_LEAVE_TEST=1`: a cancelled
+        // capture leaving, and a new one asked for while it leaves. Both log each check and
+        // quit (counttest.rs).
+        if let Some(how) = test_env("SKYSHOT_COUNT_TEST") {
+            counttest::count(how);
+        }
+        if test_env("SKYSHOT_LEAVE_TEST").is_some() {
+            counttest::leave();
         }
         if test_env("SKYSHOT_RCLICK_TEST").is_some() {
             later(1.0, || {

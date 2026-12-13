@@ -188,6 +188,9 @@ struct Rec {
     scale: f32,
     hover: Option<Button>,
     stopping: bool,
+    /// Begun by a countdown: where it came from, and the overlay comes back over that area
+    /// once the recording is saved (`come_back`).
+    again: Option<super::overlay::Again>,
     /// Held locked while recording: the installer of another copy sees it and leaves this one
     /// running (see `recording_elsewhere`).
     _busy: Option<std::fs::File>,
@@ -435,12 +438,39 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool) {
         return;
     };
     pill.hide_from_capture();
-    let mut rec = Rec { shared, stream, _sink: sink, path, frame, pill, started: Instant::now(), scale: s, hover: None, stopping: false, _busy: busy };
+    let mut rec = Rec { shared, stream, _sink: sink, path, frame, pill, started: Instant::now(), scale: s, hover: None, stopping: false, again: None, _busy: busy };
     rec.render();
     rec.pill.show(false);
     REC.with(|c| *c.borrow_mut() = Some(rec));
     crate::sound::play(crate::sound::Sound::RecordStart);
     super::start_timer(super::Timer::Rec, 0.25);
+}
+
+/// The recording that runs was begun by a countdown (overlay.rs `count_frame`): once it is
+/// saved, the overlay comes back over the same area, with the same menu.
+pub fn come_back(a: super::overlay::Again) {
+    REC.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            if let Some(r) = g.as_mut() {
+                r.again = Some(a);
+            }
+        }
+    });
+}
+
+/// For the live test: the recording's frame and its control, each as (its window's sharing
+/// type, 0 being none; whether Skyshot's own captures leave it out). None while nothing is
+/// recorded; the frame is None when it could not be made.
+pub fn test_windows() -> Option<(Option<(usize, bool)>, (usize, bool))> {
+    REC.with(|c| {
+        let g = c.try_borrow().ok()?;
+        let r = g.as_ref()?;
+        let of = |s: &Surface| -> (usize, bool) {
+            let sharing: usize = unsafe { msg_send![&*s.win, sharingType] };
+            (sharing, capture::kept_out_of_captures(s.number() as u32))
+        };
+        Some((r.frame.as_ref().map(of), of(&r.pill)))
+    })
 }
 
 /// Asks the recording to finish; `finished` follows once the file is written.
@@ -508,6 +538,12 @@ pub fn finished(ok: bool) {
         let _ = std::fs::remove_file(&rec.path);
         crate::sound::play(crate::sound::Sound::Error);
         crate::notify("Recording stopped", "It could not be written. Try a smaller area, or free some disk space.");
+    }
+    // Begun by a countdown: the overlay comes back over its area, on a fresh picture taken
+    // once the control and the frame are off the screen (a moment for the window server to
+    // show the screen without them).
+    if let Some(a) = rec.again.take() {
+        super::later(0.15, move || super::overlay::open_again(a));
     }
 }
 

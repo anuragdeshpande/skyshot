@@ -41,6 +41,9 @@ pub enum Kind {
     Hand,
     /// The test's own page under Whole page (wholetest.rs).
     TestPage,
+    /// A countdown's windows while the screen is live (count.rs): 0 its shape, 1 to 4 the thin
+    /// ones along the area's edges.
+    Count(u8),
 }
 
 /// What happened in a window. Positions are in pixels of its buffer, from the top-left.
@@ -429,6 +432,13 @@ impl Surface {
                 let _: () = msg_send![&*self.win, orderFrontRegardless];
             }
         }
+    }
+
+    /// Whether the window may take the keyboard from now on. It does not take it here, nor give
+    /// it up: the overlay forbids it while the screen is live under a countdown or while it
+    /// leaves, so that no click or `show` makes it key meanwhile.
+    pub fn allow_keys(&self, on: bool) {
+        self.win.ivars().key.set(on);
     }
 
     /// Puts the window on screen; with `key` it also takes the keyboard.
