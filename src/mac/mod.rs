@@ -1,5 +1,6 @@
 //! Skyshot on a Mac: the menu bar icon, the global hotkeys, and what they start.
 
+pub mod byhand;
 pub mod capture;
 pub mod clip;
 pub mod devices;
@@ -19,6 +20,7 @@ pub mod print;
 pub mod secret;
 pub mod settings;
 pub mod welcome;
+pub mod wholetest;
 pub mod selftest;
 pub mod setup;
 pub mod sound;
@@ -114,6 +116,8 @@ pub enum Timer {
     Print,
     /// For the tests: counts the frames it is given (see `test_frame_rate`).
     Probe,
+    /// The control of a whole page scrolled by hand (byhand.rs).
+    Hand,
 }
 
 /// The frames counted by `Timer::Probe`.
@@ -155,6 +159,11 @@ define_class!(
         #[unsafe(method(recTick:))]
         fn rec_tick(&self, _t: Option<&AnyObject>) {
             rec::tick();
+        }
+
+        #[unsafe(method(handFrame:))]
+        fn hand_frame(&self, _t: Option<&AnyObject>) {
+            byhand::frame();
         }
 
         #[unsafe(method(setupTick:))]
@@ -490,6 +499,7 @@ pub fn dispatch(kind: Kind, ev: Ev) {
         Kind::Trim => trim::event(ev),
         Kind::Pick => pick::event(ev),
         Kind::Print => print::event(ev),
+        Kind::Hand => byhand::event(ev),
     }
 }
 
@@ -528,6 +538,7 @@ pub fn start_timer(which: Timer, secs: f64) {
         Timer::Trim => sel!(trimTick:),
         Timer::Print => sel!(printTick:),
         Timer::Probe => sel!(probeTick:),
+        Timer::Hand => sel!(handFrame:),
     };
     // Frames (a timer of a frame's length or less) come with the screen's own refresh, as
     // often as it shows a new picture: 120 times a second on a ProMotion screen, 60 on most
@@ -1271,6 +1282,11 @@ fn tests(args: &[String]) {
         if let Some(secs) = test_env("SKYSHOT_FPS_TEST").and_then(|v| v.parse::<f64>().ok()) {
             later(0.5, move || test_frame_rate(secs));
             later(secs + 1.0, quit);
+        }
+        // `SKYSHOT_WHOLE_PAGE_TEST=1` (or `inside`): Whole page, Auto and By hand, over a page
+        // of the test's own window; nothing is sent to any other app (see wholetest.rs).
+        if test_env("SKYSHOT_WHOLE_PAGE_TEST").is_some() {
+            later(1.0, wholetest::run);
         }
         // `SKYSHOT_RCLICK_TEST=1` (with no kept area): the overlay opens and is right-clicked
         // before an area is chosen (it closes, as Esc); then it opens again and the eyedropper

@@ -152,6 +152,14 @@ fn shoot(filter: &AnyObject, cfg: &AnyObject) -> Option<(i32, i32, Vec<u8>)> {
 
 /// A rectangle of one screen (points) without the windows kept out of captures.
 fn capture_points_without(x: f64, y: f64, w: f64, h: f64, out: &[u32]) -> Option<(i32, i32, Vec<u8>)> {
+    let (filter, cfg, _) = filter_without(x, y, w, h, out)?;
+    shoot(&filter, &cfg)
+}
+
+/// The filter and the settings that photograph a rectangle of one screen (points) without the
+/// windows `out`, and whether every one of them could be named (one not on the screen yet
+/// cannot be).
+fn filter_without(x: f64, y: f64, w: f64, h: f64, out: &[u32]) -> Option<(Retained<AnyObject>, Retained<AnyObject>, bool)> {
     let screen = screen_at(x + w / 2.0, y + h / 2.0)?;
     let content = shareable()?;
     unsafe {
@@ -161,6 +169,7 @@ fn capture_points_without(x: f64, y: f64, w: f64, h: f64, out: &[u32]) -> Option
             id == screen.id
         })?;
         let skip = windows_of(&content, out);
+        let all = skip.count() >= out.len();
         let filter: objc2::rc::Allocated<AnyObject> = msg_send![class!(SCContentFilter), alloc];
         let filter: Retained<AnyObject> = msg_send![filter, initWithDisplay: &*display, excludingWindows: &*skip];
         let cfg: Retained<AnyObject> = msg_send![class!(SCStreamConfiguration), new];
@@ -168,8 +177,53 @@ fn capture_points_without(x: f64, y: f64, w: f64, h: f64, out: &[u32]) -> Option
         let _: () = msg_send![&*cfg, setWidth: (w * screen.scale).round() as usize];
         let _: () = msg_send![&*cfg, setHeight: (h * screen.scale).round() as usize];
         let _: () = msg_send![&*cfg, setShowsCursor: false];
-        shoot(&filter, &cfg)
+        Some((filter, cfg, all))
     }
+}
+
+/// One rectangle of the screen photographed again and again (a whole page, about thirty
+/// times a second while it is scrolled by hand). Asking the system which windows there are
+/// takes long, so the filter that leaves Skyshot's own windows out is made once and kept, and
+/// made again only when those windows change, or for every picture while one of them could
+/// not be named (not on the screen yet: it might be by the next picture). Like
+/// `capture_points`, it never gives a picture with one of those windows in it: off the main
+/// thread, where they cannot be hidden for a moment, no filter means no picture.
+pub struct Lens {
+    rect: (f64, f64, f64, f64),
+    out: Vec<u32>,
+    made: Option<(Retained<AnyObject>, Retained<AnyObject>)>,
+}
+
+impl Lens {
+    pub fn new(x: f64, y: f64, w: f64, h: f64) -> Lens {
+        Lens { rect: (x, y, w, h), out: Vec::new(), made: None }
+    }
+
+    /// A picture of the rectangle, as `capture_points` gives it.
+    pub fn shoot(&mut self) -> Option<(i32, i32, Vec<u8>)> {
+        let (x, y, w, h) = self.rect;
+        let out = kept_out();
+        if out.is_empty() {
+            self.made = None;
+            return capture_points(x, y, w, h);
+        }
+        if self.made.is_none() || out != self.out {
+            self.out = out.clone();
+            self.made = match filter_without(x, y, w, h, &out) {
+                Some((filter, cfg, true)) => Some((filter, cfg)),
+                // (not every window could be named: this one picture only)
+                Some((filter, cfg, false)) => return shoot(&filter, &cfg),
+                None => return capture_points(x, y, w, h),
+            };
+        }
+        let (filter, cfg) = self.made.as_ref()?;
+        shoot(filter, cfg)
+    }
+}
+
+/// Whether a window is left out of every capture (`keep_out`).
+pub fn kept_out_of_captures(window: u32) -> bool {
+    kept_out().contains(&window)
 }
 
 /// One window, whole, wherever it lies (across screens, or under others), at `scale` pixels

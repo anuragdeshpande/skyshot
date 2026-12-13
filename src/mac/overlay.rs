@@ -422,9 +422,6 @@ fn perform(act: Action) {
         Action::None => {}
         // (never asked for on a Mac until its window can count down: ui::overlay::DELAYS)
         Action::Count | Action::Retake => {}
-        // (never asked for on a Mac until it can take a page scrolled by hand:
-        // ui::overlay::BY_HAND)
-        Action::ScrollHand => {}
         // (never asked for on a Mac until its text reading is wired to it: ui::private::FINDS)
         Action::Private => {
             // The text is read from the screen as it was (as for copying text), on the same
@@ -461,7 +458,7 @@ fn perform(act: Action) {
         Action::Close => {
             close();
         }
-        Action::Record | Action::Gif | Action::Scroll => {
+        Action::Record | Action::Gif | Action::Scroll | Action::ScrollHand => {
             let Some(host) = close() else { return };
             let Some(s) = host.ov.sel else { return };
             // The selection in points on the screen.
@@ -469,6 +466,8 @@ fn perform(act: Action) {
             let (x, y, w, h) = (sc.x + s.l as f64 / k, sc.y + s.t as f64 / k, s.w() as f64 / k, s.h() as f64 / k);
             if act == Action::Scroll {
                 super::scroll::start(x, y, w, h, k);
+            } else if act == Action::ScrollHand {
+                super::byhand::start(x, y, w, h, k);
             } else {
                 super::rec::start(x, y, w, h, k, act == Action::Gif);
             }

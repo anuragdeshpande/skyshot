@@ -373,7 +373,7 @@ pub const DELAYS: bool = cfg!(windows);
 /// keep photographing the area without scrolling it, show the small control in a window that
 /// is left out of what is captured and never takes the keyboard, and see the click, Enter and
 /// Esc that end it. Where it cannot yet, Whole page has no choices and scrolls by itself.
-pub const BY_HAND: bool = cfg!(windows);
+pub const BY_HAND: bool = cfg!(any(windows, target_os = "macos"));
 
 pub use backdrop::BACKDROPS;
 

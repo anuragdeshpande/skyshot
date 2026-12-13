@@ -526,7 +526,7 @@ mod tests {
     /// switch in Settings have tests of their own, where they are.)
     #[test]
     fn every_trigger_asks_for_its_sound() {
-        let files: [(&str, &str); 16] = [
+        let files: [(&str, &str); 17] = [
             ("win/overlay.rs", include_str!("win/overlay.rs")),
             ("win/mod.rs", include_str!("win/mod.rs")),
             ("win/quick.rs", include_str!("win/quick.rs")),
@@ -539,6 +539,7 @@ mod tests {
             ("mac/pin.rs", include_str!("mac/pin.rs")),
             ("mac/thumb.rs", include_str!("mac/thumb.rs")),
             ("mac/scroll.rs", include_str!("mac/scroll.rs")),
+            ("mac/byhand.rs", include_str!("mac/byhand.rs")),
             ("mac/rec.rs", include_str!("mac/rec.rs")),
             ("win/settings.rs", include_str!("win/settings.rs")),
             ("mac/settings.rs", include_str!("mac/settings.rs")),
@@ -551,7 +552,7 @@ mod tests {
             let lines: Vec<&str> = src.lines().collect();
             let near = |i: usize, back: usize, ahead: usize, what: &str| lines[i.saturating_sub(back)..(i + ahead + 1).min(lines.len())].iter().any(|l| l.contains(what));
             for (i, l) in lines.iter().enumerate() {
-                if l.contains("config::Counted::Shot") || (l.contains("config::Counted::Page") && !name.starts_with("win/scroll")) {
+                if l.contains("config::Counted::Shot") || (l.contains("config::Counted::Page") && !name.ends_with("/scroll.rs")) {
                     assert!(near(i, 0, 2, "Sound::Shutter"), "{name}:{}: counted without the shutter", i + 1);
                 }
                 if l.contains("config::Counted::Recording") {
@@ -563,8 +564,9 @@ mod tests {
             }
         }
         // (a whole page: heard when it was copied or saved, else the failure's)
-        assert_eq!(n("win/scroll.rs", "if copied || matches!(filed, Filed::Written) { crate::sound::Sound::Shutter } else { crate::sound::Sound::Error }"), 1);
-        assert_eq!(n("mac/scroll.rs", "Sound::Shutter"), 2);
+        for f in ["win/scroll.rs", "mac/scroll.rs"] {
+            assert_eq!(n(f, "if copied || matches!(filed, Filed::Written) { crate::sound::Sound::Shutter } else { crate::sound::Sound::Error }"), 1, "{f}");
+        }
         // (a recording begins: once the recorder is there)
         for f in ["win/rec.rs", "mac/rec.rs"] {
             let lines: Vec<&str> = files.iter().find(|x| x.0 == f).unwrap().1.lines().collect();
