@@ -878,7 +878,7 @@ impl Overlay {
             reduced: crate::ui::anim::reduced() || !self.animate,
             heard: secs,
         });
-        crate::sound::play(if secs <= 1 { crate::sound::Sound::LastTick } else { crate::sound::Sound::Tick });
+        crate::sound::play(crate::sound::Sound::Tick);
         self.inval = Some(self.bounds());
         true
     }
@@ -939,17 +939,29 @@ impl Overlay {
         let Some(c) = self.count.as_mut() else { return Step::Idle };
         let t = c.ms();
         match c.phase {
-            Phase::Go if t >= c.total() => match c.src {
-                Btn::Record => Step::Start(Action::Record),
-                Btn::Gif => Step::Start(Action::Gif),
-                _ => Step::Shoot,
-            },
+            Phase::Go if t >= c.total() => {
+                // (as any countdown goes, "t, t, t, TI": the higher tick is zero itself, the
+                // moment a recording begins, so that its own chime would be one too many; a
+                // picture's zero is its shutter)
+                let first = c.heard != 0;
+                c.heard = 0;
+                match c.src {
+                    Btn::Record | Btn::Gif => {
+                        if first {
+                            crate::sound::play(crate::sound::Sound::LastTick);
+                            crate::sound::hush_record_start();
+                        }
+                        Step::Start(if c.src == Btn::Record { Action::Record } else { Action::Gif })
+                    }
+                    _ => Step::Shoot,
+                }
+            }
             Phase::Go => {
-                // (each new number is heard as it comes, the last a little brighter)
+                // (each new number is heard as it comes, all alike: zero is the higher one)
                 let n = (((c.total() - t) / 1000.0).ceil() as u8).clamp(1, c.secs.max(1));
                 if n != c.heard {
                     c.heard = n;
-                    crate::sound::play(if n == 1 { crate::sound::Sound::LastTick } else { crate::sound::Sound::Tick });
+                    crate::sound::play(crate::sound::Sound::Tick);
                 }
                 Step::Run
             }
@@ -1947,9 +1959,10 @@ mod tests {
         crate::config::update(|c| c.window_shadow = before);
     }
 
-    /// Each second of a countdown is heard once, as its number comes: the first at once, the
-    /// last a little brighter; nothing more until zero, nor while the menu grows back. The same
-    /// in every style, for a capture and a recording, and with less motion.
+    /// Each second of a countdown is heard once, as its number comes, all alike: the first at
+    /// once. Zero is the higher tick for a recording (its start; its own chime is then hushed)
+    /// and nothing here for a picture (its shutter is the host's); nothing more while the menu
+    /// grows back. The same in every style, and with less motion.
     #[test]
     fn each_number_of_a_countdown_ticks_once() {
         if !crate::ui::overlay::DELAYS {
@@ -1965,7 +1978,7 @@ mod tests {
                     asked();
                     assert!(o.count_start(src, secs), "{what}");
                     o.count.as_mut().unwrap().style = style;
-                    assert_eq!(asked(), vec![if secs == 1 { LastTick } else { Tick }], "{what}: at the start");
+                    assert_eq!(asked(), vec![Tick], "{what}: at the start");
                     let mut heard = Vec::new();
                     // (a frame every 16 ms, and the frames of one number ask for nothing more)
                     let mut ms = 0.0;
@@ -1975,13 +1988,14 @@ mod tests {
                         heard.extend(asked());
                         ms += 16.0;
                     }
-                    let mut want = vec![Tick; secs.saturating_sub(2) as usize];
-                    if secs > 1 {
-                        want.push(LastTick);
-                    }
-                    assert_eq!(heard, want, "{what}");
+                    assert_eq!(heard, vec![Tick; secs.saturating_sub(1) as usize], "{what}");
                     o.count_age(secs as f32 * 1000.0 + 1.0);
                     assert_ne!(o.count_tick(), Step::Run, "{what}: zero");
+                    let zero = if src == Btn::Delay { vec![] } else { vec![LastTick] };
+                    assert_eq!(asked(), zero, "{what}: at zero");
+                    // (asked again at zero, it is not heard again)
+                    assert_ne!(o.count_tick(), Step::Run, "{what}: zero again");
+                    assert!(asked().is_empty(), "{what}: zero heard twice");
                     if src == Btn::Delay {
                         assert!(o.count_shot(Some(again(&o))));
                         for ms in [10.0, 200.0, 900.0] {

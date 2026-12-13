@@ -16,7 +16,7 @@ pub enum Sound {
     Shutter,
     /// One second of a countdown.
     Tick,
-    /// Its last second: higher and longer, so that it says "now".
+    /// A countdown's zero when it begins a recording: higher and longer, it says "now".
     LastTick,
     /// A recording begins.
     RecordStart,
@@ -66,6 +66,13 @@ impl Sound {
 /// (The switch is read on the calling thread, and each thread reads the settings when it first
 /// asks: call this where the rest of the program reads them, on the main thread.)
 pub fn play(s: Sound) {
+    // (a recording that a countdown began has had its "now": the countdown's higher tick)
+    if s == Sound::RecordStart {
+        let hushed = HUSH.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if hushed.map(|t| t.elapsed() < std::time::Duration::from_secs(3)).unwrap_or(false) {
+            return;
+        }
+    }
     #[cfg(test)]
     ASKED.with(|a| a.borrow_mut().push(s));
     // (a live test hears nothing: it reads what was asked for instead)
@@ -99,6 +106,16 @@ thread_local! {
 
 /// For the live tests (`SKYSHOT_TESTS=1`): every sound asked for, heard or not, in order.
 static LIVE: std::sync::Mutex<Vec<Sound>> = std::sync::Mutex::new(Vec::new());
+
+/// When a countdown's zero, heard as its higher tick, began a recording (`hush_record_start`).
+static HUSH: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// A countdown reached zero and played its higher tick as the moment a recording begins: that
+/// recording's own start chime, asked for within three seconds, is then not played (one sound
+/// for one moment). Later recordings chime as before.
+pub fn hush_record_start() {
+    *HUSH.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+}
 
 /// For the live tests: the sounds asked for since the last look (src/mac/counttest.rs).
 #[cfg_attr(windows, allow(dead_code))]
@@ -745,7 +762,9 @@ mod tests {
             assert_eq!(n(f, "Item::Sounds => crate::ui::settings::toggle_sounds()"), 1, "{f}");
         }
         // (and the countdown: its first number, and each one after)
-        assert_eq!(n("ui/count.rs", "crate::sound::Sound::LastTick } else { crate::sound::Sound::Tick }"), 2);
+        assert_eq!(n("ui/count.rs", "crate::sound::play(crate::sound::Sound::Tick);"), 2);
+        assert_eq!(n("ui/count.rs", "crate::sound::play(crate::sound::Sound::LastTick);"), 1);
+        assert_eq!(n("ui/count.rs", "crate::sound::hush_record_start();"), 1);
     }
 
     /// For listening: `SKYSHOT_SOUNDS_DIR=folder cargo test --release sounds_to_files -- --ignored`
