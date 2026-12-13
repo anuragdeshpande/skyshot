@@ -91,6 +91,8 @@ fn like_page(img: &Image) -> usize {
 
 /// Begins: the page's window, then Auto over it.
 pub fn run() {
+    // (a fresh test folder brings the welcome up, over the page: it is put away first)
+    super::welcome::close();
     let Some(screen) = capture::screens().first().copied() else {
         super::log("whole page test: no screen");
         return super::quit();
