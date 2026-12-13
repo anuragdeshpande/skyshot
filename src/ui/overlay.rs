@@ -1109,6 +1109,9 @@ pub struct Overlay {
     /// where the pointer was then: it takes over again once it moves.
     pub chip_focus: Option<usize>,
     chip_origin: (i32, i32),
+    /// Which of the row's seconds is lit, and since when: a glow breathes round it, as on the
+    /// rings (`radial::beat_glow`).
+    row_beat: std::cell::Cell<Option<(usize, std::time::Instant)>>,
     /// The countdown asked for by a seconds chip (the command and the seconds), until `gate`
     /// has let it through; and the countdown while it runs (ui/count.rs).
     pub count_ask: Option<(Btn, u8)>,
@@ -1420,6 +1423,7 @@ impl Overlay {
             cmd_sticky: false,
             chip_focus: None,
             chip_origin: (0, 0),
+            row_beat: std::cell::Cell::new(None),
             count_ask: None,
             count: None,
             laid: None,
@@ -4174,7 +4178,7 @@ impl Overlay {
     /// the ring): what Left, Right and Enter go on from.
     fn chips_focus(&mut self, k: usize) {
         if let Some(r) = self.ring.as_mut().filter(|r| r.closing_is_none()) {
-            r.focus_chip(k, self.mouse);
+            r.focus_chip(k, self.mouse, self.animate && !crate::ui::anim::reduced());
         } else if self.row_cmd.is_some() {
             (self.chip_focus, self.chip_origin) = (Some(k), self.mouse);
         }
@@ -4409,6 +4413,7 @@ impl Overlay {
             || self.pal_busy()
             || self.bar_dwell.is_some()
             || self.cmd_dwell.is_some()
+            || (self.row_beat.get().is_some() && self.row_cmd.is_some())
             || self.count.is_some()
             || self.leaving.is_some()
     }
@@ -5160,15 +5165,24 @@ impl Overlay {
                 }
             }
             Btn::Now | Btn::Secs(_) | Btn::Auto | Btn::ByHand | Btn::BackPad => {
-                // A chip. "Now" is the command's own icon alone (a camera under Delay
-                // capture), named only by its tooltip; the seconds are the stopwatch and
-                // their number; all in red as the three are. Under Whole page: its own icon
-                // alone for Auto, a wheel and "By hand", in the toolbar's own ink.
+                // A chip. "Now" is the solid red dot of the rings, named only by its
+                // tooltip; the seconds are the stopwatch and their number; all in red as
+                // the three are. Under Whole page: its own icon alone for Auto, a wheel and
+                // "By hand", in the toolbar's own ink.
                 let red = matches!(b, Btn::Now | Btn::Secs(_));
                 let (icon, word, size) = chip_face(b, self.row_cmd);
                 let word = if b == Btn::BackPad { self.back_pad_word().to_string() } else { word };
                 let rgb = if !red { fg } else if lit { lit_ink(true) } else { VIDEO };
-                if word.is_empty() {
+                // (lit: the glow that breathes round it, as on the rings)
+                let beat = self.row_beat.get().filter(|_| lit && red).map(|p| p.1);
+                if b == Btn::Now {
+                    // "Now": the solid red dot, as on the rings
+                    let rad = radial::NOW_DOT * sc * g;
+                    if let Some(at) = beat {
+                        radial::beat_glow(pm, cx, cy, rad, rad, true, at, sc, 1.0);
+                    }
+                    fill_circle(pm, cx, cy, rad, RED, 255);
+                } else if word.is_empty() {
                     draw_icon(pm, icon, cx, cy, isz, rgb);
                 } else {
                     // (the words and the icon keep a least size of their own, whatever the
@@ -5177,6 +5191,9 @@ impl Overlay {
                     let (tw, th) = text::measure(&word, Font::Small, ts);
                     let (iw, gap) = (size * ts, 4.0 * sc * g);
                     let x0 = cx - (iw + gap + tw as f32) / 2.0;
+                    if let Some(at) = beat {
+                        radial::beat_glow(pm, cx, cy, (iw + gap + tw as f32) / 2.0 + sc, iw.max(th as f32) / 2.0 + sc, false, at, sc, 1.0);
+                    }
                     draw_icon(pm, icon, x0 + iw / 2.0, cy, iw, rgb);
                     if g > 0.6 {
                         let (pw, ph) = (pm.width() as i32, pm.height() as i32);
@@ -5704,6 +5721,7 @@ impl Overlay {
                     row.open *= (1.0 - self.leave_q() * 2.0).clamp(0.0, 1.0);
                     row
                 }).filter(|row| row.open > 0.01);
+                let beat = self.row_beat.take();
                 if let Some(row) = &row {
                     let rr = row.rect;
                     let m = self.ux(26.0);
@@ -5736,6 +5754,10 @@ impl Overlay {
                                 Some(kf) => kf == k,
                                 None => br.has(mx, my),
                             };
+                            // (one of the seconds lit: its glow breathes from the moment it was)
+                            if lit && matches!(b, Btn::Now | Btn::Secs(_)) && self.animate && !crate::ui::anim::reduced() {
+                                self.row_beat.set(Some(beat.filter(|p| p.0 == k).unwrap_or((k, crate::ui::anim::now()))));
+                            }
                             self.draw_item(pm, *b, *br, g * if lit { 1.12 } else { 1.0 }, row.vertical, if lit { None } else { hover }, lit);
                         }
                     });

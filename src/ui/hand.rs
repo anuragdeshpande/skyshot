@@ -35,6 +35,20 @@ pub enum Step {
     Full,
 }
 
+impl Step {
+    /// What it was, in words, for the log.
+    pub fn words(self) -> &'static str {
+        match self {
+            Step::Same => "the page did not move",
+            Step::Added(_) => "joined",
+            Step::Back => "back up the page",
+            Step::Lost => "no distance fits",
+            Step::Unsure => "more than one distance fits, none clearly",
+            Step::Full => "at the height limit",
+        }
+    }
+}
+
 /// Joins the pictures of the area as the page moves under it.
 ///
 /// The picture joined last is the place kept: a new one is lined up with it. Moved on, its
@@ -121,6 +135,11 @@ impl Joiner {
     /// Whether this picture is the one joined last, but for a few rows: the page did not move.
     pub fn same(&self, cur: &[u8]) -> bool {
         settled(cur, &self.prev, self.w)
+    }
+
+    /// The picture joined last: the next one is lined up with it.
+    pub fn last(&self) -> &[u8] {
+        &self.prev
     }
 
     /// Whether it stopped at the height limit.
@@ -546,6 +565,19 @@ pub trait Pager {
     fn stops(&mut self) -> Option<&'static str>;
     /// What each step did, for `SKYSHOT_LOG`.
     fn log(&mut self, _line: &str) {}
+    /// How many rows of the area one notch moves the page, when the system knows it (a Mac's
+    /// wheel is posted in points: a notch is as many as it posts). Else the first step finds
+    /// out, from a guess of 100 at 100 % (three lines of a Windows wheel).
+    fn px_per_notch(&self) -> Option<f64> {
+        None
+    }
+    /// Whether the two pictures of a step that could not be joined are wanted (`unjoined`):
+    /// for looking into it in a test, never in an ordinary run.
+    fn keeps_unjoined(&self) -> bool {
+        false
+    }
+    /// The picture joined last and the one that could not be joined to it (`w` by `h`).
+    fn unjoined(&mut self, _prev: &[u8], _cur: &[u8], _w: usize, _h: usize) {}
 }
 
 /// A page the automatic capture joined: its bytes and height. `part`: it ends before the end
@@ -597,7 +629,7 @@ pub fn auto(p: &mut impl Pager, w: usize, h: usize, scale: f32, max_rows: usize,
     let first = p.grab().filter(|px| px.len() == w * h * 4)?;
     let mut join = Joiner::new(first, w, h, scale, max_rows, false);
     let mut notches = 1;
-    let mut per_notch = 100.0 * scale as f64;
+    let mut per_notch = p.px_per_notch().filter(|n| *n >= 1.0).unwrap_or(100.0 * scale as f64);
     let (mut part, mut cut, mut stopped) = (false, false, false);
     // (whether the page has moved on yet: before, a look that fails fails it all, as ever)
     let mut on = false;
@@ -639,9 +671,13 @@ pub fn auto(p: &mut impl Pager, w: usize, h: usize, scale: f32, max_rows: usize,
             break;
         };
         let near = (per_notch * notches as f64).round() as usize;
+        let kept = p.keeps_unjoined().then(|| (join.last().to_vec(), cur.clone()));
         let step = join.push(cur, Some(near));
+        if let (Some((prev, cur)), Step::Unsure | Step::Lost) = (&kept, step) {
+            p.unjoined(prev, cur, w, h);
+        }
         let (_, bottom) = join.rows();
-        p.log(&format!("scroll: {notches} notch(es), picture {w}x{h}, bottom {bottom} px, expected {near} px, content moved {:?} px", if let Step::Added(d) = step { Some(d) } else { None }));
+        p.log(&format!("scroll: {notches} notch(es), picture {w}x{h}, bottom {bottom} px, expected {near} px, content moved {:?} px ({})", if let Step::Added(d) = step { Some(d) } else { None }, step.words()));
         match step {
             Step::Added(d) => {
                 let ((left, right), steady) = join.sides();
@@ -1754,4 +1790,77 @@ mod tests {
             eprintln!("joining 3840 x 1800, {name}: {times:.1?}");
         }
     }
+
+    /// Replays a step of the automatic capture that could not be joined, from the two pictures
+    /// a test run kept (`Pager::unjoined`; on a Mac `unjoined-N-prev.png` and `-cur.png` in
+    /// `SKYSHOT_OUT_DIR`), and says why:
+    /// `SKYSHOT_JOIN_PREV=a.png SKYSHOT_JOIN_CUR=b.png [SKYSHOT_JOIN_SCALE=2] [SKYSHOT_JOIN_NEAR=80]
+    /// cargo test --release replay_an_unjoined_step -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn replay_an_unjoined_step() {
+        let var = |k: &str| std::env::var(k).ok();
+        let (Some(a), Some(b)) = (var("SKYSHOT_JOIN_PREV"), var("SKYSHOT_JOIN_CUR")) else {
+            eprintln!("replay: SKYSHOT_JOIN_PREV and SKYSHOT_JOIN_CUR (two PNGs) are needed");
+            return;
+        };
+        let scale: f32 = var("SKYSHOT_JOIN_SCALE").and_then(|v| v.parse().ok()).unwrap_or(2.0);
+        let read = |f: &str| crate::output::decode_png(&std::fs::read(f).expect("the PNG can be read")).expect("a PNG");
+        let (pa, pb) = (read(&a), read(&b));
+        assert_eq!((pa.w, pa.h), (pb.w, pb.h), "the two pictures are the same size");
+        let (w, h) = (pa.w as usize, pa.h as usize);
+        let near: usize = var("SKYSHOT_JOIN_NEAR").and_then(|v| v.parse().ok()).unwrap_or((100.0 * scale) as usize);
+        eprintln!("replay: {w} x {h} at {scale}, told {near} rows");
+        eprintln!("replay: the same picture but for a few rows (settled): {}", settled(&pb.px, &pa.px, w));
+        let (ba, bb) = (row_bands(&pa.px, w, h), row_bands(&pb.px, w, h));
+        let still = still_bottom(&ba, &bb);
+        let bottom = ((24.0 * scale) as usize).min(h / 4).max(still.min(h / 3));
+        eprintln!("replay: rows that stood still at the bottom {still}, the bottom edge kept back {bottom}");
+        let changed = (0..BANDS).map(|i| (h / 8..h - bottom).filter(|y| ba[*y][i] != bb[*y][i]).count()).collect::<Vec<_>>();
+        eprintln!("replay: rows changed in each of the {BANDS} strips: {changed:?}");
+        eprintln!("replay: shift_bands near {near}: {:?}", crate::ui::stitch::shift_bands(&ba, &bb, bottom, near));
+        eprintln!("replay: shift_checked: {:?}; shift_sure (every distance, both ways): {:?}", shift_checked(&ba, &bb, bottom, near), shift_sure(&ba, &bb, bottom));
+        // Row y of the new picture against row y + d of the old one: how many are the same to
+        // the byte, how many in most strips, for the distances where most are.
+        let row = w * 4;
+        let content = h - bottom;
+        let mut by_d: Vec<(usize, usize, usize)> = (1..content - 16)
+            .map(|d| {
+                let rows = content - d;
+                let exact = (0..rows).filter(|y| pb.px[y * row..(y + 1) * row] == pa.px[(y + d) * row..(y + d + 1) * row]).count();
+                let strips = (0..rows).filter(|y| (0..BANDS).filter(|i| bb[*y][*i] == ba[y + d][*i]).count() * 5 >= BANDS * 3).count();
+                (d, exact, strips)
+            })
+            .collect();
+        // (the distance at which the pixels are nearest, if not the same: every fourth row)
+        let near_px = |d: usize| -> u64 {
+            (0..content - d).step_by(4).map(|y| pb.px[y * row..(y + 1) * row].iter().zip(&pa.px[(y + d) * row..(y + d + 1) * row]).map(|(p, q)| p.abs_diff(*q) as u64).sum::<u64>()).sum::<u64>() / ((content - d) as u64 / 4 + 1)
+        };
+        let closest = (1..content - 16).min_by_key(|d| near_px(*d)).unwrap_or(1);
+        by_d.sort_by_key(|(_, e, s)| std::cmp::Reverse((*s, *e)));
+        let mut show: Vec<usize> = by_d.iter().take(3).map(|t| t.0).collect();
+        for d in [near, closest] {
+            if d >= 1 && d < content - 16 && !show.contains(&d) {
+                show.push(d);
+            }
+        }
+        for d in show {
+            let (_, exact, strips) = by_d.iter().find(|t| t.0 == d).copied().unwrap_or((d, 0, 0));
+            // (and how far off the pixels that differ are, and where)
+            let (mut off, mut most, mut hist) = (0usize, 0i32, [0usize; 4]);
+            for y in 0..content - d {
+                for (p, q) in pb.px[y * row..(y + 1) * row].chunks_exact(4).zip(pa.px[(y + d) * row..(y + d + 1) * row].chunks_exact(4)) {
+                    let m = (0..3).map(|c| (p[c] as i32 - q[c] as i32).abs()).max().unwrap_or(0);
+                    off += (m > 0) as usize;
+                    most = most.max(m);
+                    hist[(m as usize).min(3)] += 1;
+                }
+            }
+            let tag = if d == near && d == closest { " (told, and nearest)" } else if d == near { " (told)" } else if d == closest { " (nearest)" } else { "" };
+            eprintln!("replay: moved {d}{tag}: rows the same to the byte {exact}, in most strips {strips}, of {}; pixels off {off} of {}, by at most {most}; off by 0/1/2/3+: {hist:?}; summed difference a row {}", content - d, (content - d) * w, near_px(d));
+        }
+        let mut j = Joiner::new(pa.px.clone(), w, h, scale, 60_000, false);
+        eprintln!("replay: as the automatic capture joins it: {:?}", j.push(pb.px.clone(), Some(near)));
+    }
 }
+

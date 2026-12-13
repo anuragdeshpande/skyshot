@@ -370,7 +370,12 @@ impl hand::Rig for Live {
     }
 
     fn grab(&mut self) -> Option<Vec<u8>> {
-        self.lens.shoot().map(|(_, _, px)| px)
+        let untried = self.lens.depth() == capture::Depth::Untried;
+        let got = self.lens.shoot().map(|(_, _, px)| px);
+        if untried && got.is_some() {
+            super::log(&format!("scroll by hand: the area is looked at {}", self.lens.depth().words()));
+        }
+        got
     }
 
     fn end(&mut self) -> Option<End> {
