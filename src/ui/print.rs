@@ -890,6 +890,7 @@ mod tests {
 
     #[test]
     fn the_window_is_drawn_whole_in_every_theme_and_state() {
+        let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let img = crate::output::Image { w: 320, h: 200, px: [200u8, 90, 40, 255].repeat(320 * 200) };
         let before = theme();
         for t in 0..3u8 {
@@ -927,6 +928,7 @@ mod tests {
 
     #[test]
     fn on_the_black_theme_the_frames_are_a_shade_lighter() {
+        let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let before = theme();
         set_theme(0);
         let dark = edge();

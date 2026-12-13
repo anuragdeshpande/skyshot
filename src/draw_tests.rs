@@ -768,6 +768,8 @@ fn the_spectrum_dot_and_the_spinner_draw() {
 
 #[test]
 fn every_theme_has_its_own_colours() {
+    // (the theme is one for the whole program: no other test may switch it meanwhile)
+    let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let before = theme();
     let mut seen = Vec::new();
     for t in 0..3 {
