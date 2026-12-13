@@ -155,6 +155,9 @@ pub struct Config {
     /// A window captured by a click on it while it is lit goes out with its rounded corners
     /// and a soft shadow, on nothing (Settings > Capture; off by default).
     pub window_shadow: bool,
+    /// Soft sounds when a picture is taken, a countdown ticks and a recording starts or stops
+    /// (`crate::sound`; off by default).
+    pub sounds: bool,
 }
 
 /// Counters of what was done, shown in Settings > About.
@@ -335,6 +338,7 @@ impl Default for Config {
             backdrop: 0,
             backdrop_pad: 1,
             window_shadow: false,
+            sounds: false,
         }
     }
 }

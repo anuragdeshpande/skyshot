@@ -21,6 +21,7 @@ pub mod settings;
 pub mod welcome;
 pub mod selftest;
 pub mod setup;
+pub mod sound;
 pub mod surface;
 pub mod text;
 pub mod toast;
