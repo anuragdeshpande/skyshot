@@ -60,7 +60,7 @@ pub fn leaves_out_of_captures(build: u32) -> bool {
     build >= 19041
 }
 
-fn windows_build() -> u32 {
+pub fn windows_build() -> u32 {
     #[link(name = "ntdll")]
     extern "system" {
         fn RtlGetVersion(info: *mut OSVERSIONINFOW) -> i32;

@@ -604,6 +604,41 @@ impl Mark {
         }
     }
 
+    /// The mark as it lies on a picture (kx, ky) times as large whose corner was at (ox, oy):
+    /// its place, and its thickness, text height and strength by the mean of the two. For a
+    /// picture that was shown smaller than it is (`ui::overlay::Laid`).
+    pub fn scaled(&self, ox: f32, oy: f32, kx: f32, ky: f32) -> Mark {
+        let k = (kx + ky) / 2.0;
+        let (fx, fy) = (|x: f32| (x - ox) * kx, |y: f32| (y - oy) * ky);
+        let mut m = self.clone();
+        match &mut m {
+            Mark::Arrow(a) => {
+                (a.x1, a.y1, a.x2, a.y2) = (fx(a.x1), fy(a.y1), fx(a.x2), fy(a.y2));
+                (a.bx, a.by, a.width) = (a.bx * kx, a.by * ky, a.width * k);
+            }
+            Mark::Blur { l, t, r, b, k: s } | Mark::BlurShape { l, t, r, b, k: s, .. } | Mark::Pixel { l, t, r, b, k: s } => {
+                (*l, *t, *r, *b, *s) = (fx(*l), fy(*t), fx(*r), fy(*b), *s * k);
+            }
+            Mark::Rect { l, t, r, b, width, .. } | Mark::Shape { l, t, r, b, width, .. } => {
+                (*l, *t, *r, *b, *width) = (fx(*l), fy(*t), fx(*r), fy(*b), *width * k);
+            }
+            Mark::Spot { l, t, r, b } => (*l, *t, *r, *b) = (fx(*l), fy(*t), fx(*r), fy(*b)),
+            Mark::Lens { l, t, r, b, sx, sy } => (*l, *t, *r, *b, *sx, *sy) = (fx(*l), fy(*t), fx(*r), fy(*b), fx(*sx), fy(*sy)),
+            Mark::Step { x, y, r, .. } => (*x, *y, *r) = (fx(*x), fy(*y), *r * k),
+            Mark::Text { x, y, px, .. } | Mark::Label { x, y, px, .. } => (*x, *y, *px) = (fx(*x), fy(*y), *px * k),
+            Mark::Callout { x, y, px, dx, dy, .. } => (*x, *y, *px, *dx, *dy) = (fx(*x), fy(*y), *px * k, *dx * kx, *dy * ky),
+            Mark::Pen { pts, width, marker, .. } => {
+                for p in pts.iter_mut() {
+                    *p = (fx(p.0), fy(p.1));
+                }
+                // (its line is not as thick as its size says: see `pen_width`)
+                let (marker, thick) = (*marker, pen_width(*width, *marker) * k);
+                *width = if marker { (thick - 8.0) / 2.2 } else { thick / 0.6 };
+            }
+        }
+        m
+    }
+
     /// Moves handle `i` (as numbered by `handles`) to (x, y): turns, stretches and bends an
     /// arrow, resizes a box from that corner, moves the place a lens shows.
     pub fn set_handle(&mut self, i: usize, x: f32, y: f32) {
@@ -1308,6 +1343,17 @@ pub enum Icon {
     /// The word GIF in a frame, drawn in lines as the other icons (it was text, which sat low in
     /// its frame and drew heavier than its neighbours). Wider than the grid, as a word must be.
     Gif,
+    /// A stopwatch: a dial with one hand, a stem and its crown. Delay capture, and the seconds.
+    Stopwatch,
+    /// A camera: takes the picture now (the first of Delay capture's choices).
+    Camera,
+    /// A hand with a finger out and a small arrow down: a whole page scrolled by hand. (It
+    /// keeps the name of what it first showed, a mouse with its wheel.)
+    Wheel,
+    /// A picture lying on a larger ground: Backdrop.
+    Backdrop,
+    /// A picture between four corners that stand off from it: the backdrop's margin.
+    Margin,
 }
 
 fn arc(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32, a0: f32, a1: f32) {
@@ -1726,18 +1772,26 @@ pub fn draw_icon_turned(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: 
             pb.line_to(10.4, 13.4);
         }
         Icon::Scroll => {
-            // a page with an arrow running down past its lower edge
-            pb.move_to(5.0, 12.5);
-            pb.line_to(5.0, 4.5);
-            pb.quad_to(5.0, 3.0, 6.5, 3.0);
-            pb.line_to(13.5, 3.0);
-            pb.quad_to(15.0, 3.0, 15.0, 4.5);
-            pb.line_to(15.0, 12.5);
-            pb.move_to(10.0, 7.0);
-            pb.line_to(10.0, 17.0);
-            pb.move_to(7.0, 14.0);
-            pb.line_to(10.0, 17.0);
-            pb.line_to(13.0, 14.0);
+            // A small page, and under it two chevrons: it goes on downwards. (It was a box
+            // with an arrow down through its open foot, which read as Save beside Save: now
+            // nothing of it is a square, a tray or an arrow.)
+            if let Some(p) = rrect(5.0, 2.6, 10.0, 6.6, 1.7) {
+                pb.push_path(&p);
+            }
+            pb.move_to(6.2, 11.0);
+            pb.line_to(10.0, 13.7);
+            pb.line_to(13.8, 11.0);
+            pb.move_to(6.2, 14.7);
+            pb.line_to(10.0, 17.4);
+            pb.line_to(13.8, 14.7);
+            // (a line of text on the page, finer)
+            let mut w = PathBuilder::new();
+            w.move_to(7.7, 5.9);
+            w.line_to(12.3, 5.9);
+            if let Some(p) = w.finish() {
+                let stroke = Stroke { width: 1.3, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
+                pm.stroke_path(&p, &paint(rgb, 255), &stroke, t, None);
+            }
         }
         Icon::Pdf => {
             // The page, in the same line as the other icons...
@@ -1797,30 +1851,18 @@ pub fn draw_icon_turned(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: 
             pb.line_to(13.0, 11.8);
         }
         Icon::Ocr => {
-            // The four corners of a frame...
-            pb.move_to(3.0, 6.5);
-            pb.line_to(3.0, 4.5);
-            pb.cubic_to(3.0, 3.7, 3.7, 3.0, 4.5, 3.0);
-            pb.line_to(6.5, 3.0);
-            pb.move_to(13.5, 3.0);
-            pb.line_to(15.5, 3.0);
-            pb.cubic_to(16.3, 3.0, 17.0, 3.7, 17.0, 4.5);
-            pb.line_to(17.0, 6.5);
-            pb.move_to(17.0, 13.5);
-            pb.line_to(17.0, 15.5);
-            pb.cubic_to(17.0, 16.3, 16.3, 17.0, 15.5, 17.0);
-            pb.line_to(13.5, 17.0);
-            pb.move_to(6.5, 17.0);
-            pb.line_to(4.5, 17.0);
-            pb.cubic_to(3.7, 17.0, 3.0, 16.3, 3.0, 15.5);
-            pb.line_to(3.0, 13.5);
-            // ...and three lines of text in it.
-            pb.move_to(6.5, 7.2);
-            pb.line_to(13.5, 7.2);
-            pb.move_to(6.5, 10.0);
-            pb.line_to(13.5, 10.0);
-            pb.move_to(6.5, 12.8);
-            pb.line_to(10.8, 12.8);
+            // The four corners of a frame, as far out as Copy and Save reach...
+            for (x, y, dx, dy) in [(3.5, 3.5, 1.0, 1.0), (16.5, 3.5, -1.0, 1.0), (16.5, 16.5, -1.0, -1.0), (3.5, 16.5, 1.0, -1.0)] {
+                pb.move_to(x, y + 3.2 * dy);
+                pb.line_to(x, y + 1.5 * dy);
+                pb.cubic_to(x, y + 0.7 * dy, x + 0.7 * dx, y, x + 1.5 * dx, y);
+                pb.line_to(x + 3.2 * dx, y);
+            }
+            // ...and a letter in it: the text that is read.
+            pb.move_to(7.0, 7.3);
+            pb.line_to(13.0, 7.3);
+            pb.move_to(10.0, 7.3);
+            pb.line_to(10.0, 13.2);
         }
         Icon::Pin => {
             pb.move_to(6.8, 3.4);
@@ -1838,6 +1880,78 @@ pub fn draw_icon_turned(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: 
             pb.move_to(4.5, 10.5);
             pb.line_to(8.0, 14.0);
             pb.line_to(15.5, 6.0);
+        }
+        Icon::Stopwatch => {
+            pb.push_circle(10.0, 11.0, 5.5);
+            pb.move_to(8.25, 3.0);
+            pb.line_to(11.75, 3.0);
+            pb.move_to(10.0, 3.0);
+            pb.line_to(10.0, 5.5);
+            pb.move_to(10.0, 11.0);
+            pb.line_to(12.2, 8.6);
+        }
+        Icon::Backdrop => {
+            // The ground, a frame with soft corners as large as Copy and Save, and the picture
+            // that lies on it: solid, with its shadow, so that the two are never two frames
+            // one in the other.
+            if let Some(p) = rrect(3.5, 3.5, 13.0, 13.0, 3.4) {
+                pb.push_path(&p);
+            }
+            if let Some(p) = rrect(7.5, 7.8, 6.4, 5.8, 1.5) {
+                pm.fill_path(&p, &paint(rgb, 105), FillRule::Winding, t, None);
+            }
+            if let Some(p) = rrect(6.3, 6.4, 6.4, 5.8, 1.4) {
+                pm.fill_path(&p, &paint(rgb, 255), FillRule::Winding, t, None);
+            }
+        }
+        Icon::Margin => {
+            // The picture, and round it the corners of the room it is given.
+            if let Some(p) = rrect(7.2, 7.2, 5.6, 5.6, 1.3) {
+                pb.push_path(&p);
+            }
+            for (x, y, dx, dy) in [(3.5, 3.5, 1.0, 1.0), (16.5, 3.5, -1.0, 1.0), (16.5, 16.5, -1.0, -1.0), (3.5, 16.5, 1.0, -1.0)] {
+                pb.move_to(x, y + 2.6 * dy);
+                pb.line_to(x, y + 1.5 * dy);
+                pb.cubic_to(x, y + 0.7 * dy, x + 0.7 * dx, y, x + 1.5 * dx, y);
+                pb.line_to(x + 2.6 * dx, y);
+            }
+        }
+        Icon::Wheel => {
+            // A hand with its first finger out, and beside it the way it moves the page:
+            // down. (It was a mouse with its wheel, which at this size was a pill with a dot.)
+            pb.move_to(5.9, 12.7);
+            pb.line_to(5.9, 5.0);
+            pb.cubic_to(5.9, 3.0, 8.5, 3.0, 8.5, 5.0);
+            pb.line_to(8.5, 9.0);
+            pb.cubic_to(10.3, 8.7, 11.4, 9.6, 11.4, 11.2);
+            pb.line_to(11.4, 13.1);
+            pb.cubic_to(11.4, 15.1, 10.1, 16.5, 8.4, 16.5);
+            pb.line_to(7.9, 16.5);
+            pb.cubic_to(6.4, 16.5, 5.4, 15.9, 4.7, 14.7);
+            pb.line_to(3.4, 12.5);
+            pb.cubic_to(2.9, 11.5, 4.2, 10.7, 4.9, 11.6);
+            pb.line_to(5.9, 12.9);
+            pb.move_to(15.7, 6.6);
+            pb.line_to(15.7, 13.6);
+            pb.move_to(14.1, 12.0);
+            pb.line_to(15.7, 13.6);
+            pb.line_to(17.3, 12.0);
+        }
+        Icon::Camera => {
+            pb.move_to(3.5, 7.2);
+            pb.quad_to(3.5, 5.5, 5.2, 5.5);
+            pb.line_to(6.6, 5.5);
+            pb.line_to(7.7, 3.8);
+            pb.line_to(12.3, 3.8);
+            pb.line_to(13.4, 5.5);
+            pb.line_to(14.8, 5.5);
+            pb.quad_to(16.5, 5.5, 16.5, 7.2);
+            pb.line_to(16.5, 13.8);
+            pb.quad_to(16.5, 15.5, 14.8, 15.5);
+            pb.line_to(5.2, 15.5);
+            pb.quad_to(3.5, 15.5, 3.5, 13.8);
+            pb.close();
+            pb.push_circle(10.0, 10.5, 2.75);
         }
         Icon::Info => {
             pb.push_circle(10.0, 10.0, 7.5);

@@ -1,7 +1,12 @@
 //! Screen recording: the selected area to an H.264 MP4 (Media Foundation), with a frame around
-//! the area and a small stop control while it runs. Both are hidden from the recording itself.
+//! the area and a small stop control while it runs. Both are hidden from the recording itself
+//! where the system can leave windows out of captures (`count::left_out`); where it cannot,
+//! the frame lies outside the area, the control is put beside the area where there is room,
+//! and a control that can only lie over the area shows once the first frame is taken.
 
 use crate::glass::Layer;
+use super::overlay::Again;
+use crate::ui::overlay::count::{self, Handoff};
 use crate::ui::recpill::{self, button_at, Button, PH, PM, PW};
 use crate::{output, wide};
 use std::cell::RefCell;
@@ -40,6 +45,67 @@ struct Rec {
     /// Held from the start of the recording until its file is written: an installer that is
     /// about to replace the program sees it and waits (see `recording_somewhere`).
     busy: HANDLE,
+    /// Started at the end of a countdown: the control flows out of the countdown's shape, from
+    /// its place to its own, while the red frame draws itself round the area.
+    intro: Option<Intro>,
+    /// Set by the recording once its first frame is taken.
+    first: Arc<AtomicBool>,
+    /// Begun by a countdown: the overlay comes back over the area once it is saved.
+    again: Option<Again>,
+}
+
+/// The way from a countdown into a recording: since when, the countdown's shape, the thin
+/// windows the frame draws itself in, the area, and how far round its edge the frame begins
+/// (the point nearest the countdown).
+struct Intro {
+    t0: Instant,
+    from: Handoff,
+    strips: [super::count::Pane; 4],
+    area: (i32, i32, i32, i32),
+    start: f32,
+}
+
+/// How long the control takes to flow out of the countdown, and the frame to draw itself (s);
+/// with less motion both only fade in, in `INTRO_FADE`.
+const INTRO: f32 = 0.42;
+const INTRO_FRAME: f32 = 0.25;
+const INTRO_FADE: f32 = 0.16;
+/// How long the control takes to leave once the file is written, as the note comes in (s).
+const LEAVE: f32 = 0.16;
+/// The timers of the control's window: the clock, the frames of the way in, of the way out, and
+/// the wait for the first frame (a control that is in captures, over the area).
+const T_CLOCK: usize = 1;
+const T_INTRO: usize = 2;
+const T_LEAVE: usize = 3;
+const T_FIRST: usize = 4;
+
+/// How the stop control starts: where it stands, whether it shows before the first frame is
+/// taken, and whether it may flow out of the countdown's shape on its way there.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Plan {
+    pos: (i32, i32),
+    at_once: bool,
+    intro: bool,
+}
+
+/// Where the control (`ww` by `wh`) for a recording of the area (l, t, r, b) on the screen `m`
+/// goes, as `hand::place` puts the control of scrolling by hand: under the area, else above it,
+/// else inside it at its bottom; but where the control is in captures (`left_out` false) never
+/// inside: beside the area, and only with no room anywhere else over it, and then not before
+/// the first frame is taken. A control in captures does not flow out of the countdown either:
+/// on its way it crossed the area while it was being recorded.
+fn plan(area: (i32, i32, i32, i32), m: (i32, i32, i32, i32), ww: i32, wh: i32, left_out: bool, after_count: bool) -> Plan {
+    let (x, y, spot) = crate::ui::hand::place(area, m, ww, wh, left_out);
+    Plan { pos: (x, y), at_once: spot != crate::ui::hand::Spot::Aside, intro: after_count && left_out }
+}
+
+/// The control on its way out: its window and picture, where it stands, its scale, since when.
+struct Leaving {
+    pill: HWND,
+    layer: Layer,
+    pos: (i32, i32),
+    scale: f32,
+    t0: Instant,
 }
 
 /// The name of the mark a recording copy of Skyshot holds, in this user's session.
@@ -68,6 +134,9 @@ pub fn recording_somewhere() -> bool {
 
 thread_local! {
     static REC: RefCell<Option<Rec>> = const { RefCell::new(None) };
+    static LEAVING: RefCell<Option<Leaving>> = const { RefCell::new(None) };
+    /// The overlay that comes back once the control has left (`wrap_up`).
+    static BACK: std::cell::Cell<Option<Again>> = const { std::cell::Cell::new(None) };
 }
 
 pub fn active() -> bool {
@@ -75,7 +144,12 @@ pub fn active() -> bool {
 }
 
 /// Starts recording the rectangle (screen coordinates), as an MP4 or as an animated GIF.
-pub fn start(l: i32, t: i32, r: i32, b: i32, gif: bool) {
+///
+/// At the end of a countdown (`from`: its shape as it stood at zero) the recording starts at
+/// once all the same, and what shows of it arrives from the countdown: the control flows out
+/// of the shape and travels to its place, and the frame draws itself round the area. Neither
+/// is in the recording.
+pub fn start_from(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handoff>) {
     if active() {
         return;
     }
@@ -84,9 +158,19 @@ pub fn start(l: i32, t: i32, r: i32, b: i32, gif: bool) {
         crate::notify("Skyshot is being updated", "Record again once the new version has started.");
         return;
     }
+    // (the control of the recording before, if it is still on its way out, goes now, and
+    // the overlay that was to come back after it does not)
+    BACK.with(|b| b.set(None));
+    leave_now();
     let (w, h) = ((r - l) & !1, (b - t) & !1);
     if w < 32 || h < 32 {
         crate::notify("Skyshot", "That area is too small to record.");
+        return;
+    }
+    // (a portable copy records into its own folder or not at all: one that cannot be made is
+    // said before anything is recorded)
+    if let Err(dir) = output::videos_place() {
+        output::unavailable(&dir);
         return;
     }
     unsafe {
@@ -123,37 +207,37 @@ pub fn start(l: i32, t: i32, r: i32, b: i32, gif: bool) {
             null_mut(),
         );
         if !frame.is_null() {
-            SetWindowDisplayAffinity(frame, WDA_EXCLUDEFROMCAPTURE);
+            // (in captures or not, it lies just outside the area and is clear inside it; asked
+            // and looked at all the same: where the system cannot leave it out, the request
+            // would blacken all of it in the recording, the area too)
+            super::count::left_out(frame);
             if let Some(mut layer) = Layer::new(w + 2 * g, h + 2 * g) {
                 let (lw, lh) = (layer.w, layer.h);
                 recpill::render_frame(layer.bytes(), lw, lh, g, w, h, s);
                 layer.present(frame, l - g, t - g, 255);
             }
-            ShowWindow(frame, SW_SHOWNOACTIVATE);
+            // (after a countdown it is shown once it has drawn itself: `Rec::intro_frame`)
+            if from.is_none() {
+                ShowWindow(frame, SW_SHOWNOACTIVATE);
+            }
         }
 
         // The stop control: under the area, or above it, or inside it at the bottom.
         let (ww, wh) = (((PW + 2.0 * PM) * s).round() as i32, ((PH + 2.0 * PM) * s).round() as i32);
         let rc = RECT { left: l, top: t, right: r, bottom: b };
+        // (the recording's card will fly in from its area)
+        super::thumb::film_area(l, t, r, b);
         let mut mi: MONITORINFO = zeroed();
         mi.cbSize = size_of::<MONITORINFO>() as u32;
         GetMonitorInfoW(MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST), &mut mi);
         let m = mi.rcMonitor;
-        let px = ((l + r) / 2 - ww / 2).min(m.right - ww).max(m.left);
-        let mut py = b;
-        if py + wh > m.bottom {
-            py = t - wh;
-            if py < m.top {
-                py = b - wh;
-            }
-        }
         let pill = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             c_pill.as_ptr(),
             std::ptr::null(),
             WS_POPUP,
-            px,
-            py,
+            l,
+            b,
             ww,
             wh,
             null_mut(),
@@ -161,6 +245,14 @@ pub fn start(l: i32, t: i32, r: i32, b: i32, gif: bool) {
             hinst,
             null_mut(),
         );
+        // (where it goes depends on whether it is in captures: asked first, and looked at)
+        let shy = plan((l, t, r, b), (m.left, m.top, m.right, m.bottom), ww, wh, super::count::left_out(pill), from.is_some());
+        let (px, py) = shy.pos;
+        let from = from.filter(|_| shy.intro);
+        // (with no way in from the countdown the frame stands at once, as after none)
+        if from.is_none() && !frame.is_null() {
+            ShowWindow(frame, SW_SHOWNOACTIVATE);
+        }
         let Some(layer) = Layer::new(ww, wh) else {
             // (nothing will be recorded: the frame and the control go too)
             for w in [frame, pill] {
@@ -170,21 +262,26 @@ pub fn start(l: i32, t: i32, r: i32, b: i32, gif: bool) {
             }
             return;
         };
-        if !pill.is_null() {
-            SetWindowDisplayAffinity(pill, WDA_EXCLUDEFROMCAPTURE);
+        // (the countdown's windows, if any were in captures, are gone from the screen before the
+        // first frame is taken: the screen is drawn once more without them)
+        if from.is_some() && !super::count::all_left_out() {
+            windows_sys::Win32::Graphics::Dwm::DwmFlush();
         }
 
         let dir = output::videos_dir();
         let path = output::reserve(&dir, "Recording", if gif { "gif" } else { "mp4" });
         let stop = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
-        let (stop2, paused2, path2, tray) = (stop.clone(), paused.clone(), path.clone(), crate::tray_hwnd() as isize);
+        let first = Arc::new(AtomicBool::new(false));
+        let (stop2, paused2, first2, path2, tray) = (stop.clone(), paused.clone(), first.clone(), path.clone(), crate::tray_hwnd() as isize);
         let thread = std::thread::spawn(move || {
             let ok = if gif {
-                gif_rec::record(l, t, w, h, &path2, &stop2, &paused2).is_some()
+                gif_rec::record(l, t, w, h, &path2, &stop2, &paused2, &first2).is_some()
             } else {
-                mf::record(l, t, w, h, &path2, &stop2, &paused2).is_ok()
+                mf::record(l, t, w, h, &path2, &stop2, &paused2, &first2).is_ok()
             };
+            // (over, with or without a frame: whatever waits for the first need not)
+            first2.store(true, Ordering::SeqCst);
             PostMessageW(tray as HWND, WM_REC_DONE, ok as usize, 0);
         });
 
@@ -204,14 +301,41 @@ pub fn start(l: i32, t: i32, r: i32, b: i32, gif: bool) {
             paused,
             paused_since: None,
             paused_total: std::time::Duration::ZERO,
+            first,
+            again: None,
+            intro: from.map(|from| {
+                use super::count::Pane;
+                Intro { t0: Instant::now(), from, strips: [Pane::new(true), Pane::new(true), Pane::new(true), Pane::new(true)], area: (l, t, w, h), start: count::box_near(l as f32, t as f32, w as f32, h as f32, from.x as f32, from.y as f32) }
+            }),
         };
-        rec.render();
+        let arriving = rec.intro.is_some();
+        if arriving {
+            rec.intro_frame();
+        } else {
+            rec.render();
+        }
         REC.with(|c| *c.borrow_mut() = Some(rec));
+        crate::sound::play(crate::sound::Sound::RecordStart);
         if !pill.is_null() {
-            ShowWindow(pill, SW_SHOWNOACTIVATE);
-            SetTimer(pill, 1, 250, None);
+            // (a control that is in captures and can only lie over the area waits for the
+            // first frame: it is never in that one)
+            if shy.at_once {
+                ShowWindow(pill, SW_SHOWNOACTIVATE);
+            } else {
+                SetTimer(pill, T_FIRST, 8, None);
+            }
+            SetTimer(pill, T_CLOCK, 250, None);
+            if arriving {
+                SetTimer(pill, T_INTRO, 7, None);
+            }
         }
     }
+}
+
+/// The recording that runs was begun by a countdown: once it is saved, the overlay comes back
+/// over `a` (`wrap_up`).
+pub fn come_back(a: Again) {
+    REC.with(|c| c.borrow_mut().as_mut().map(|r| r.again = Some(a)));
 }
 
 /// Asks the recording to finish; `finished` follows once the file is written.
@@ -230,11 +354,19 @@ pub fn stop() {
 /// A recording was saved: its card in the corner, with its first picture, Trim and its
 /// folder (thumb.rs). When no picture of it can be read, the note with the Trim button.
 fn saved(path: &std::path::Path) {
+    // (a test sees it saved, and no card is shown)
+    #[cfg(test)]
+    if seen_saved(path) {
+        return;
+    }
     let p = path.to_path_buf();
     // (Media Foundation is used on a thread of its own, not on the one with the windows)
     let first = if crate::trim::is_gif(path) { crate::trim::gif_frame(path, 0) } else { std::thread::spawn(move || super::film::frame(&p, 0)).join().ok().flatten() };
     match first {
-        Some(img) => super::thumb::show_film("Recording saved", img, path),
+        Some(img) => {
+            super::thumb::fly_from_film();
+            super::thumb::show_film("Recording saved", img, path)
+        }
         None => super::toast::show_trim("Recording saved", path),
     }
 }
@@ -247,16 +379,16 @@ pub fn selftest_saved(path: &std::path::Path) {
 /// For the tests: records the top left 480 x 320 of the screen for `ms` milliseconds into
 /// `path` (a GIF when it ends in .gif), with no window and no note.
 pub fn selftest_record(path: &std::path::Path, ms: u64) {
-    let (stop, paused) = (Arc::new(AtomicBool::new(false)), AtomicBool::new(false));
+    let (stop, paused, first) = (Arc::new(AtomicBool::new(false)), AtomicBool::new(false), AtomicBool::new(false));
     let s2 = stop.clone();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(ms));
         s2.store(true, Ordering::SeqCst);
     });
     if crate::trim::is_gif(path) {
-        let _ = gif_rec::record(0, 0, 480, 320, path, &stop, &paused);
+        let _ = gif_rec::record(0, 0, 480, 320, path, &stop, &paused, &first);
     } else {
-        let _ = mf::record(0, 0, 480, 320, path, &stop, &paused);
+        let _ = mf::record(0, 0, 480, 320, path, &stop, &paused, &first);
     }
 }
 
@@ -282,38 +414,155 @@ fn finish(ok: bool, quiet: bool) {
             CloseHandle(rec.busy);
         }
         if !rec.pill.is_null() {
-            KillTimer(rec.pill, 1);
-            DestroyWindow(rec.pill);
+            KillTimer(rec.pill, T_CLOCK);
+            KillTimer(rec.pill, T_INTRO);
+            KillTimer(rec.pill, T_FIRST);
+            if quiet {
+                DestroyWindow(rec.pill);
+            }
         }
         if !rec.frame.is_null() {
             DestroyWindow(rec.frame);
         }
     }
+    rec.intro = None;
+    // The control leaves as the note that follows comes in: it shrinks a little into its own
+    // middle and fades (with less motion it only fades).
+    if !quiet && !rec.pill.is_null() {
+        let (pill, pos, scale) = (rec.pill, rec.pos, rec.scale);
+        if let Some(layer) = Layer::new(rec.layer.w, rec.layer.h) {
+            leave_now();
+            LEAVING.with(|l| *l.borrow_mut() = Some(Leaving { pill, layer, pos, scale, t0: Instant::now() }));
+            unsafe {
+                SetTimer(pill, T_LEAVE, 7, None);
+            }
+        } else {
+            unsafe {
+                DestroyWindow(pill);
+            }
+        }
+    }
     if quiet {
         if ok {
             crate::config::count(crate::config::Counted::Recording);
+            crate::sound::play(crate::sound::Sound::RecordStop);
         } else {
             let _ = std::fs::remove_file(&rec.path);
         }
         return;
     }
+    wrap_up(ok, std::mem::take(&mut rec.path), rec.again.take());
+}
+
+/// What follows once a recording's file is written: it is saved (its sound, its card), or
+/// said why not. One begun by a countdown (`again`) then has the overlay back over its area,
+/// once the control has left: on a fresh picture of the screen, with nothing of Skyshot in it.
+pub(super) fn wrap_up(ok: bool, path: PathBuf, again: Option<Again>) {
     if ok {
-        match output::ask_where_recording(std::mem::take(&mut rec.path)) {
+        match output::ask_where_recording(path) {
             Some(path) => {
                 crate::config::count(crate::config::Counted::Recording);
+                crate::sound::play(crate::sound::Sound::RecordStop);
                 saved(&path)
             }
             None => crate::notify("Recording discarded", ""),
         }
     } else {
-        let _ = std::fs::remove_file(&rec.path);
+        let _ = std::fs::remove_file(&path);
+        crate::sound::play(crate::sound::Sound::Error);
         crate::notify("Skyshot", "The recording could not be saved. Try a smaller area.");
     }
+    if let Some(a) = again {
+        if LEAVING.with(|l| l.borrow().is_some()) {
+            BACK.with(|b| b.set(Some(a)));
+        } else {
+            back_now(a);
+        }
+    }
+}
+
+/// The overlay comes back after a recording, once the screen was put together without the
+/// recording's own windows.
+fn back_now(a: Again) {
+    unsafe {
+        windows_sys::Win32::Graphics::Dwm::DwmFlush();
+    }
+    super::overlay::open_again(a);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The recordings a test saw saved (`saved`), in place of their cards.
+    pub(super) static SAVED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn seen_saved(path: &std::path::Path) -> bool {
+    SAVED.with(|s| s.borrow_mut().push(path.to_path_buf()));
+    true
+}
+
+/// A control still on its way out goes at once (another recording begins, or ends).
+fn leave_now() {
+    if let Some(l) = LEAVING.with(|l| l.borrow_mut().take()) {
+        unsafe {
+            KillTimer(l.pill, T_LEAVE);
+            DestroyWindow(l.pill);
+        }
+    }
+}
+
+/// One frame of the control's way out; true once it is gone.
+fn leave_frame() -> bool {
+    let done = LEAVING.with(|l| {
+        let mut g = l.borrow_mut();
+        let Some(lv) = g.as_mut() else { return true };
+        let k = lv.t0.elapsed().as_secs_f32() / LEAVE;
+        if k >= 1.0 {
+            return true;
+        }
+        let (lw, lh) = (lv.layer.w, lv.layer.h);
+        let reduced = crate::ui::anim::reduced();
+        if reduced {
+            // (less motion: the control as it stood, only fading)
+            recpill::render(lv.layer.bytes(), lw, lh, lv.scale, 0, false, false, true, None);
+        }
+        let alpha = if reduced { ((1.0 - k) * 255.0) as u8 } else { count::pill_leave(lv.layer.bytes(), lw, lh, lv.scale, k, false) };
+        lv.layer.present(lv.pill, lv.pos.0, lv.pos.1, alpha);
+        false
+    });
+    if done {
+        leave_now();
+        if let Some(a) = BACK.with(|b| b.take()) {
+            back_now(a);
+        }
+    }
+    done
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => return 3, // MA_NOACTIVATE
+        WM_TIMER if wp == T_LEAVE => {
+            leave_frame();
+            return 0;
+        }
+        WM_TIMER if wp == T_FIRST => {
+            // (the first frame is taken, or the recording is over: the control shows now)
+            let go = REC.with(|c| c.try_borrow().ok().map(|g| g.as_ref().map(|r| r.first.load(Ordering::SeqCst) || r.stopping).unwrap_or(true)).unwrap_or(false));
+            if go {
+                KillTimer(hwnd, T_FIRST);
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            return 0;
+        }
+        WM_TIMER if wp == T_INTRO => {
+            let done = REC.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(|r| r.intro_frame())).unwrap_or(true));
+            if done {
+                KillTimer(hwnd, T_INTRO);
+            }
+            return 0;
+        }
         WM_LBUTTONUP => {
             // Which of the two round buttons was clicked, in design units from the control's
             // left edge.
@@ -377,7 +626,57 @@ pub fn toggle_pause() {
 }
 
 impl Rec {
+    /// One frame of the way from the countdown into the recording; true once it is over and
+    /// the control and the frame stand as they always do.
+    fn intro_frame(&mut self) -> bool {
+        let Some(intro) = self.intro.as_mut() else { return true };
+        let t = intro.t0.elapsed().as_secs_f32();
+        let reduced = intro.from.reduced;
+        let s = self.scale;
+        let (lw, lh) = (self.layer.w, self.layer.h);
+        let k = t / if reduced { INTRO_FADE } else { INTRO };
+        if k >= 1.0 || self.stopping {
+            self.intro = None;
+            unsafe {
+                if !self.frame.is_null() {
+                    ShowWindow(self.frame, SW_SHOWNOACTIVATE);
+                }
+            }
+            self.render();
+            return true;
+        }
+        // The control: out of the countdown's shape, from its place to the control's own.
+        count::pill_morph(self.layer.bytes(), lw, lh, s, k, &intro.from);
+        let e = if reduced { 1.0 } else { crate::ui::anim::ease_in_out(k) };
+        let (fx, fy) = (intro.from.x - lw / 2, intro.from.y - lh / 2);
+        let (x, y) = (fx + ((self.pos.0 - fx) as f32 * e).round() as i32, fy + ((self.pos.1 - fy) as f32 * e).round() as i32);
+        if !self.pill.is_null() {
+            self.layer.present(self.pill, x, y, 255);
+        }
+        // The frame: it draws itself round the area from the point nearest the countdown
+        // (with less motion it fades in whole).
+        let (l, tp, w, h) = intro.area;
+        let g = (4.0 * s).ceil() as i32;
+        let bw = (2.0 * s).round().max(2.0);
+        let (run, alpha) = if reduced { (1.0, (k * 255.0) as u8) } else { (crate::ui::anim::ease_out((t / INTRO_FRAME).min(1.0)), 255) };
+        let rects = [(l - g, tp - g, w + 2 * g, g), (l - g, tp + h, w + 2 * g, g), (l - g, tp, g, h), (l + w, tp, g, h)];
+        let start = intro.start;
+        for (pane, (x, y, pw, ph)) in intro.strips.iter_mut().zip(rects) {
+            pane.show(x, y, pw, ph, alpha, |buf| {
+                buf.fill(0);
+                if let Some(mut pm) = tiny_skia::PixmapMut::from_bytes(buf, pw as u32, ph as u32) {
+                    count::box_run(&mut pm, (l - x) as f32, (tp - y) as f32, w as f32, h as f32, bw, crate::draw::RED, 255, start, run);
+                }
+            });
+        }
+        false
+    }
+
     fn render(&mut self) {
+        // (still arriving from a countdown: that draws it)
+        if self.intro.is_some() && !self.stopping {
+            return;
+        }
         let (lw, lh) = (self.layer.w, self.layer.h);
         // The clock counts recorded time only.
         let paused = self.paused_since.is_some();
@@ -401,7 +700,7 @@ mod gif_rec {
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Graphics::Gdi as gdi;
 
-    pub fn record(x: i32, y: i32, w: i32, h: i32, path: &Path, stop: &AtomicBool, paused: &AtomicBool) -> Option<()> {
+    pub fn record(x: i32, y: i32, w: i32, h: i32, path: &Path, stop: &AtomicBool, paused: &AtomicBool, first: &AtomicBool) -> Option<()> {
         if w > 65535 || h > 65535 {
             return None;
         }
@@ -457,6 +756,7 @@ mod gif_rec {
                     }
                     crate::capture::draw_cursor(mem, x, y);
                     gdi::GdiFlush();
+                    first.store(true, Ordering::SeqCst);
                     let src = std::slice::from_raw_parts(bits as *const u8, len);
                     for (d, s) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(src.chunks_exact(4)) {
                         d.copy_from_slice(&[s[2], s[1], s[0], 255]);
@@ -504,11 +804,11 @@ mod mf {
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
     use windows_sys::Win32::Graphics::Gdi as gdi;
 
-    pub fn record(x: i32, y: i32, w: i32, h: i32, path: &Path, stop: &AtomicBool, paused: &AtomicBool) -> Result<()> {
+    pub fn record(x: i32, y: i32, w: i32, h: i32, path: &Path, stop: &AtomicBool, paused: &AtomicBool, first: &AtomicBool) -> Result<()> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
-            let r = run(x, y, w, h, path, stop, paused);
+            let r = run(x, y, w, h, path, stop, paused, first);
             let _ = MFShutdown();
             CoUninitialize();
             r
@@ -526,7 +826,8 @@ mod mf {
         Ok(t)
     }
 
-    unsafe fn run(x: i32, y: i32, w: i32, h: i32, path: &Path, stop: &AtomicBool, paused: &AtomicBool) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run(x: i32, y: i32, w: i32, h: i32, path: &Path, stop: &AtomicBool, paused: &AtomicBool, first: &AtomicBool) -> Result<()> {
         let mut attrs: Option<IMFAttributes> = None;
         MFCreateAttributes(&mut attrs, 1)?;
         let attrs = attrs.unwrap();
@@ -599,6 +900,7 @@ mod mf {
                 }
                 crate::capture::draw_cursor(mem, x, y);
                 gdi::GdiFlush();
+                first.store(true, Ordering::SeqCst);
                 let ts = (t0.elapsed().saturating_sub(held).as_nanos() / 100) as i64;
 
                 let buf = MFCreateMemoryBuffer(len)?;
@@ -634,5 +936,89 @@ mod mf {
         gdi::DeleteDC(mem);
         gdi::ReleaseDC(null_mut(), screen);
         res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Not a test: pictures of a recording's stop for a look at the way back to the menu
+    /// (`cargo test --release -- --ignored pictures_of_the_stop`), over a made-up screen
+    /// (`SKYSHOT_SELFTEST_SCREEN`), into `SKYSHOT_STRIP_DIR`: the control saving, then leaving
+    /// (`stop-ms.png`). `SKYSHOT_STRIP_AREA` is the area (l t r b), `SKYSHOT_STRIP_SCALE` the
+    /// scale.
+    #[test]
+    #[ignore]
+    fn pictures_of_the_stop() {
+        let (Ok(f), Ok(dir)) = (std::env::var("SKYSHOT_SELFTEST_SCREEN"), std::env::var("SKYSHOT_STRIP_DIR")) else { return };
+        let screen = output::decode_png(&std::fs::read(f).unwrap()).unwrap();
+        let s: f32 = std::env::var("SKYSHOT_STRIP_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+        let a: Vec<i32> = std::env::var("SKYSHOT_STRIP_AREA").unwrap().split_whitespace().map(|v| v.parse().unwrap()).collect();
+        let (l, t, r, b) = (a[0], a[1], a[2], a[3]);
+        let (ww, wh) = (((PW + 2.0 * PM) * s).round() as i32, ((PH + 2.0 * PM) * s).round() as i32);
+        let (px, py, _) = crate::ui::hand::place((l, t, r, b), (0, 0, screen.w as i32, screen.h as i32), ww, wh, true);
+        // (a premultiplied picture laid over the screen at x, y)
+        let lay = |img: &mut output::Image, buf: &[u8], x: i32, y: i32, w: i32, h: i32, alpha: u8| {
+            for j in 0..h {
+                for i in 0..w {
+                    let (k, d) = (((j * w + i) * 4) as usize, (((y + j) * img.w as i32 + x + i) * 4) as usize);
+                    let al = buf[k + 3] as u32 * alpha as u32 / 255;
+                    for c in 0..3 {
+                        img.px[d + c] = ((buf[k + c] as u32 * alpha as u32 / 255) + img.px[d + c] as u32 * (255 - al) / 255).min(255) as u8;
+                    }
+                }
+            }
+        };
+        let g = (4.0 * s).ceil() as i32;
+        let (w, h) = ((r - l) & !1, (b - t) & !1);
+        let (fw, fh) = (w + 2 * g, h + 2 * g);
+        let mut frame = vec![0u8; (fw * fh * 4) as usize];
+        recpill::render_frame(&mut frame, fw, fh, g, w, h, s);
+        for ms in [-1, 0, 40, 80, 120, 160] {
+            let mut img = output::Image { w: screen.w, h: screen.h, px: screen.px.clone() };
+            let mut pill = vec![0u8; (ww * wh * 4) as usize];
+            if ms < 0 {
+                // (Stop pressed: saving, the frame still there)
+                lay(&mut img, &frame, l - g, t - g, fw, fh, 255);
+                recpill::render(&mut pill, ww, wh, s, 0, false, false, true, None);
+                lay(&mut img, &pill, px, py, ww, wh, 255);
+            } else if ms < 160 {
+                let alpha = count::pill_leave(&mut pill, ww, wh, s, ms as f32 / 1000.0 / LEAVE, false);
+                lay(&mut img, &pill, px, py, ww, wh, alpha);
+            }
+            std::fs::write(format!("{dir}/stop{ms}.png"), output::encode_png(&img).unwrap()).unwrap();
+        }
+    }
+
+    /// Where the system leaves the stop control out of captures it stands where it always did
+    /// (under the area, above it, or inside at its bottom) and may flow out of the countdown.
+    /// Where it does not, it never lies in the area for the first frame: beside the area where
+    /// there is room, and with none, over it only once the first frame is taken; and it does
+    /// not flow out of the countdown across the area.
+    #[test]
+    fn a_stop_control_in_captures_is_never_in_the_first_frame() {
+        let m = (0, 0, 1920, 1080);
+        let (ww, wh) = (300, 60);
+        // room below
+        let p = plan((400, 300, 1000, 700), m, ww, wh, true, true);
+        assert_eq!(p, Plan { pos: (550, 700), at_once: true, intro: true });
+        assert_eq!(plan((400, 300, 1000, 700), m, ww, wh, false, true), Plan { pos: (550, 700), at_once: true, intro: false });
+        // room above only
+        assert_eq!(plan((400, 300, 1000, 1060), m, ww, wh, true, false).pos, (550, 240));
+        // no room above or below: inside where left out; beside the area where not
+        let tall = (400, 20, 1000, 1060);
+        assert_eq!(plan(tall, m, ww, wh, true, false), Plan { pos: (550, 1000), at_once: true, intro: false });
+        let p = plan(tall, m, ww, wh, false, true);
+        assert!(p.at_once && !p.intro && p.pos.0 >= 1000, "{p:?}");
+        // the whole screen: over the area, but not before the first frame
+        let p = plan((0, 0, 1920, 1080), m, ww, wh, false, true);
+        assert!(!p.at_once && !p.intro, "{p:?}");
+        let inside = |p: Plan, a: (i32, i32, i32, i32)| p.pos.0 < a.2 && p.pos.0 + ww > a.0 && p.pos.1 < a.3 && p.pos.1 + wh > a.1;
+        // never in the first frame of an area where the control is in captures
+        for a in [(400, 300, 1000, 700), tall, (0, 0, 1920, 1080), (1700, 10, 1910, 1070), (5, 5, 300, 1075)] {
+            let p = plan(a, m, ww, wh, false, true);
+            assert!(!(p.at_once && inside(p, a)), "{a:?}: {p:?}");
+        }
     }
 }

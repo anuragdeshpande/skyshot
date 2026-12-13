@@ -85,6 +85,198 @@ pub fn shift_bands(a: &[[u64; BANDS]], b: &[[u64; BANDS]], bottom: usize, near: 
     try_range(near.saturating_sub(8), near + 9).or_else(|| try_range(1, top))
 }
 
+/// How the page moved between two pictures taken while the user scrolls it by hand.
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(test, derive(Debug))]
+pub enum Moved {
+    /// Down the page by so many rows (what it shows moved up).
+    On(usize),
+    /// Back up the page by so many rows.
+    Back(usize),
+    /// More than one distance fits, and none of them clearly better than the rest (a page that
+    /// repeats: a table, a list of rows that look alike).
+    Unsure,
+    /// No distance fits.
+    Nowhere,
+}
+
+/// One distance at which two pictures line up, as `shift_sure` found it.
+struct Fit {
+    /// Row y of the new picture is row y + s of the old one.
+    s: isize,
+    /// Of the rows that say something (unlike the row above them): how many are the same in
+    /// every strip that moves, and how many are not.
+    full: usize,
+    miss: usize,
+}
+
+impl Fit {
+    /// How much of what says something does not fit, 0 to 1.
+    fn rate(&self) -> f32 {
+        self.miss as f32 / (self.full + self.miss).max(1) as f32
+    }
+}
+
+/// How far the page moved between two pictures when nobody knows how far it was asked to
+/// (scrolled by hand), up or down, by their `row_bands`.
+///
+/// A distance fits as in `shift_bands`. But a page that repeats (rows of a table, a pattern)
+/// fits at several distances, and the nearest is not the right one: so every distance that
+/// fits is found, both ways, and they are held against each other across all the rows the
+/// pictures share, in every strip that moves. What tells the rows of such a page apart (a
+/// narrow strip at the side with their numbers) then decides. The one that fits has to beat
+/// every other clearly; when none does, the answer is `Unsure`, never the shortest.
+pub fn shift_sure(prev: &[[u64; BANDS]], cur: &[[u64; BANDS]], bottom: usize) -> Moved {
+    sure(prev, cur, bottom, None)
+}
+
+/// How far the page moved on between two pictures when the automatic capture asked it to
+/// move about `near` rows: where `shift_bands` finds it near there, but only when no other
+/// distance fits as well (`shift_sure`'s look at all of them, the guess among them). On a page
+/// that repeats the guess may fit and be wrong (a few rows instead of a whole stretch, or a
+/// stretch too many): then the distance that clearly fits better is the one, and with none
+/// clearly better the answer is `Unsure`, never the guess. A page that only fits at one
+/// distance is lined up as it always was.
+pub fn shift_checked(a: &[[u64; BANDS]], b: &[[u64; BANDS]], bottom: usize, near: usize) -> Moved {
+    let Some(guess) = shift_bands(a, b, bottom, near) else { return Moved::Nowhere };
+    match sure(a, b, bottom, Some(guess)) {
+        Moved::On(d) => Moved::On(d),
+        // (nothing else to hold it against: as it always was)
+        Moved::Nowhere => Moved::On(guess),
+        // (the page cannot have gone back up; a match back there means it repeats)
+        Moved::Back(_) | Moved::Unsure => Moved::Unsure,
+    }
+}
+
+/// `shift_sure`, with `guess` (a distance on down the page) held against the others however
+/// it does in the first quick look.
+fn sure(prev: &[[u64; BANDS]], cur: &[[u64; BANDS]], bottom: usize, guess: Option<usize>) -> Moved {
+    let h = prev.len().min(cur.len()).saturating_sub(bottom);
+    let y0 = h / 8;
+    let top = h.saturating_sub(y0 + 16);
+    // The strips in which at least a fifth of the rows changed: the page itself.
+    let mut moving = [false; BANDS];
+    let mut n_moving = 0;
+    for (i, m) in moving.iter_mut().enumerate() {
+        let changed = (y0..h).filter(|y| prev[*y][i] != cur[*y][i]).count();
+        *m = changed * 5 >= h - y0;
+        n_moving += *m as usize;
+    }
+    if n_moving == 0 {
+        return Moved::Nowhere;
+    }
+    // One number per row for all the strips that move: two rows that are the same there are
+    // known at one look.
+    let key = |rows: &[[u64; BANDS]]| -> Vec<u64> {
+        rows[..h].iter().map(|r| (0..BANDS).filter(|i| moving[*i]).fold(0xcbf2_9ce4_8422_2325u64, |k, i| (k ^ r[i]).wrapping_mul(0x100_0000_01b3))).collect()
+    };
+    let (kp, kc) = (key(prev), key(cur));
+    let cells = |x: &[u64; BANDS], y: &[u64; BANDS]| (0..BANDS).filter(|i| moving[*i] && x[*i] == y[*i]).count();
+    let mut fits: Vec<Fit> = Vec::new();
+    // (on down the page: the new picture's rows are found further down the old one; back up:
+    // the other way round)
+    for back in [false, true] {
+        let (a, b, ka, kb) = if back { (cur, prev, &kc, &kp) } else { (prev, cur, &kp, &kc) };
+        let same = |y: usize, d: usize| kb[y] == ka[y + d] || cells(&b[y], &a[y + d]) * 5 >= n_moving * 3;
+        // (the rows that say something: unlike the row above them)
+        let saying: Vec<usize> = (y0.max(1)..h).filter(|y| b[*y] != b[*y - 1]).collect();
+        for d in 1..top {
+            let total = h - d - y0;
+            // A look at a few rows first, since most distances fit nowhere: some spread over
+            // all of it, of which half must fit, and some of those that say something, of
+            // which a quarter must (on a page that is mostly empty the empty rows fit
+            // anywhere).
+            if back || guess != Some(d) {
+                let n = total.min(32);
+                let near = (0..n).filter(|i| same(y0 + i * total / n + (i * 7) % (total / n).max(1), d)).count();
+                if near * 2 < n {
+                    continue;
+                }
+                let said = saying.partition_point(|y| *y < h - d);
+                let n = said.min(32);
+                if said < 6 || (0..n).filter(|i| same(saying[i * said / n], d)).count() * 4 < n {
+                    continue;
+                }
+            }
+            let (mut ok, mut evidence, mut full, mut miss) = (0usize, 0usize, 0usize, 0usize);
+            // (the strips of a row that say something: unlike the same strip of the row above,
+            // and of those how many are found there; and the rows with two or more such strips
+            // in which at least half are found, and those in which fewer are)
+            let (mut told, mut found, mut rows_in, mut rows_out) = (0usize, 0usize, 0usize, 0usize);
+            for y in y0..h - d {
+                let whole = kb[y] == ka[y + d];
+                let says = y > 0 && b[y] != b[y - 1];
+                if whole || cells(&b[y], &a[y + d]) * 5 >= n_moving * 3 {
+                    ok += 1;
+                    evidence += says as usize;
+                }
+                if says {
+                    full += whole as usize;
+                    miss += !whole as usize;
+                    let (mut t, mut f) = (0usize, 0usize);
+                    for i in (0..BANDS).filter(|i| moving[*i] && b[y][*i] != b[y - 1][*i]) {
+                        t += 1;
+                        f += (b[y][i] == a[y + d][i]) as usize;
+                    }
+                    (told, found) = (told + t, found + f);
+                    if t >= 2 {
+                        if (t - f) * 2 <= t {
+                            rows_in += 1;
+                        } else {
+                            rows_out += 1;
+                        }
+                    }
+                }
+            }
+            // Most of a row may be the same at any distance where it is empty (the space after
+            // a short line of text, the margin, a flat band): rows that fit in most strips are
+            // no proof then. What has something in it has to be found there too: three in four
+            // of such strips in all, and at least half of them in four times as many rows as
+            // not. True, all are, or nine in ten where one strip is half under a sidebar with
+            // words of its own (it never comes back whole); lines of text laid over other lines
+            // are found in their empty strips and at the edges of flat bands, hardly ever in the
+            // words or the numbers beside them (in the trial, 30 strips of 341). And short of
+            // all of them, as much as four rows full of words: a sliver of flat bands and edges
+            // in common at the end of the area's reach, most but not all found, is too little
+            // to tell.
+            if total >= 16 && ok * 1000 / total >= 750 && evidence >= 6 && (found == told || found >= 4 * n_moving) && found * 4 >= told * 3 && rows_in >= 4 * rows_out {
+                fits.push(Fit { s: if back { -(d as isize) } else { d as isize }, full, miss });
+            }
+        }
+    }
+    // The one of which the least does not fit, and of those the one with the most that does.
+    let Some(best) = fits.iter().min_by(|x, y| x.rate().total_cmp(&y.rate()).then(y.full.cmp(&x.full))) else { return Moved::Nowhere };
+    // Whether `best` is clearly better than another: far less of it does not fit; or, in the
+    // rows of the new picture that both account for, it is the better one in at least six,
+    // and the other in hardly any.
+    let beats = |o: &Fit| -> bool {
+        if o.miss >= 6 && o.rate() >= best.rate() + 0.3 {
+            return true;
+        }
+        let from = 0.max(-best.s).max(-o.s);
+        let to = (h as isize).min(h as isize - best.s).min(h as isize - o.s);
+        let (mut mine, mut theirs) = (0usize, 0usize);
+        for y in from..to.max(from) {
+            let (y, p, q) = (y as usize, (y + best.s) as usize, (y + o.s) as usize);
+            if kp[p] == kp[q] {
+                continue;
+            }
+            let (c, d) = (cells(&cur[y], &prev[p]), cells(&cur[y], &prev[q]));
+            mine += (c > d) as usize;
+            theirs += (d > c) as usize;
+        }
+        mine >= 6 && mine >= theirs * 4
+    };
+    if !fits.iter().all(|o| o.s == best.s || beats(o)) {
+        return Moved::Unsure;
+    }
+    if best.s < 0 {
+        Moved::Back(-best.s as usize)
+    } else {
+        Moved::On(best.s as usize)
+    }
+}
+
 /// Paints over what stood still at the sides of the area while the page moved (a sidebar, the
 /// window's own edges) in the rows just added from `cur`, so that it shows once, at the top,
 /// instead of over and over down the picture. `rows` is the height of the part that moves;
@@ -109,14 +301,16 @@ pub fn still_sides(prev: &[u8], cur: &[u8], w: usize, rows: usize, gap: usize) -
         }
     }
     let still: Vec<bool> = changed.iter().map(|n| *n as usize * 25 <= rows).collect();
-    // How far the still part reaches in from each edge.
+    // How far the still part reaches in from each edge. The columns that moved on the way
+    // count together, not each stretch alone: a scroll bar at the very edge is one stretch,
+    // while a gutter of line numbers moves in many narrow stretches with still columns
+    // between its digits (which alone would never end it), and is the page's.
     let reach = |cols: &mut dyn Iterator<Item = usize>| -> usize {
         let (mut reach, mut moving, mut n) = (0, 0, 0);
         for x in cols {
             n += 1;
             if still[x] {
                 reach = n;
-                moving = 0;
             } else {
                 moving += 1;
                 if moving > gap {
@@ -224,3 +418,130 @@ pub fn settled(a: &[u8], b: &[u8], w: usize) -> bool {
     let rows = a.len() / row;
     a.len() == b.len() && a.chunks_exact(row).zip(b.chunks_exact(row)).filter(|(p, q)| p != q).count() * 50 <= rows
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A picture `w` by `rows` whose pixel at (x, y) is `f(x, y)` (a grey).
+    fn pic(w: usize, rows: usize, f: impl Fn(usize, usize) -> u8) -> Vec<u8> {
+        let mut px = Vec::with_capacity(w * rows * 4);
+        for y in 0..rows {
+            for x in 0..w {
+                let v = f(x, y);
+                px.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        px
+    }
+
+    /// The page's own text, moving: a grey from where on the page it is.
+    fn text(x: usize, y: usize) -> u8 {
+        ((x as u32 * 7 + y as u32 * 131) % 251) as u8
+    }
+
+    #[test]
+    fn a_gutter_of_line_numbers_is_the_pages_and_a_sidebar_beside_a_scroll_bar_stands_still() {
+        let (w, rows, d, gap) = (400, 300, 40, 36);
+        // Line numbers at the left: a grey gutter 100 wide with four digits in it, each 12
+        // wide with 4 still columns between them (a still column between every two would
+        // alone never end a side), on lines 26 rows high; the page moves on by `d` rows.
+        let gutter = |x: usize, y: usize| {
+            if x >= 100 {
+                text(x, y)
+            } else if (10..74).contains(&x) && (x - 10) % 16 < 12 && y % 26 >= 8 && y % 26 < 18 && (x + y) % 3 != 0 {
+                60
+            } else {
+                238
+            }
+        };
+        let (a, b) = (pic(w, rows, gutter), pic(w, rows, |x, y| gutter(x, y + d)));
+        assert_eq!(still_sides(&a, &b, w, rows, gap).0, 0, "the gutter moves with the page");
+        // A sidebar 100 wide that stands still, with a scroll bar 14 wide at the very edge that
+        // moves: the sidebar is a side.
+        let side = |x: usize, y: usize, at: usize| if x < 14 { ((y + at) % 9) as u8 * 20 } else if x < 100 { 238 - (y % 50 == 0) as u8 * 100 } else { text(x, y + at) };
+        let (a, b) = (pic(w, rows, |x, y| side(x, y, 0)), pic(w, rows, |x, y| side(x, y, d)));
+        assert_eq!(still_sides(&a, &b, w, rows, gap).0, 100);
+    }
+
+    /// A page of lines of text, `w` wide and `rows` high: lines 52 rows apart, each with its
+    /// number in a grey gutter at the left, words in dark marks on white (lines of all
+    /// lengths, so the right of many is empty), a tinted flat line every ninth, an empty one
+    /// every thirteenth.
+    fn lines(w: usize, rows: usize) -> Vec<u8> {
+        let mix = |a: usize, b: usize, c: usize| {
+            let mut z = ((a as u64) << 40 ^ (b as u64) << 20 ^ c as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (z ^ (z >> 31)) as usize
+        };
+        pic(w, rows, |x, y| {
+            let (i, r) = (y / 52, y % 52);
+            if x < 112 {
+                // (the line's number: four digits, each a pattern of its own value)
+                let k = (x.saturating_sub(16)) / 14;
+                let digit = i / 10usize.pow(3 - k.min(3) as u32) % 10;
+                let on = (16..72).contains(&x) && (14..34).contains(&r) && mix(digit, (x - 16) % 14 / 3, (r - 14) / 4) % 3 == 0;
+                return if on { 80 } else { 238 };
+            }
+            if i % 9 == 4 {
+                return 214;
+            }
+            if i % 13 == 6 || !(12..40).contains(&r) {
+                return 255;
+            }
+            let end = 112 + 200 + mix(i, 0, 0) % (w - 340);
+            if x >= end || (x - 112) % (40 + mix(i, x / 97, 1) % 60) < 10 {
+                return 255;
+            }
+            if mix(i * 52 + r, x / 3, 7) % 4 == 0 { 30 } else { 255 }
+        })
+    }
+
+    #[test]
+    fn lines_of_text_over_other_lines_are_no_fit() {
+        let (w, rows, h) = (960, 3700, 720);
+        let page = lines(w, rows);
+        let at = |y: usize| row_bands(&page[y * w * 4..(y + h) * w * 4], w, h);
+        // what truly moved is found, by any distance the area shares
+        for (from, to) in [(0, 13), (560, 600), (300, 520), (560, 1000), (900, 1400)] {
+            assert_eq!(shift_sure(&at(from), &at(to), 48), Moved::On(to - from), "{from} to {to}");
+            assert_eq!(shift_sure(&at(to), &at(from), 48), Moved::Back(to - from), "{to} back to {from}");
+        }
+        // and nothing for a jump further than the area, either way, from anywhere: its empty
+        // strips, its flat bands and their edges fit here and there (before, dozens of these were
+        // joined at a wrong distance)
+        for jump in [800usize, 1000, 1440] {
+            for from in (0..1500).step_by(3) {
+                for (a, b) in [(from, from + jump), (from + jump, from)] {
+                    let got = shift_sure(&at(a), &at(b), 48);
+                    assert!(matches!(got, Moved::Nowhere | Moved::Unsure), "{a} to {b}: {got:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_beside_a_sidebar_half_over_a_strip_still_fits() {
+        // (the sidebar ends in the middle of the second strip: in that strip, rows of the page
+        // never come back whole)
+        let (w, rows, h) = (960, 3000, 720);
+        let page = lines(w, rows);
+        let view = |y: usize| {
+            let mut v = page[y * w * 4..(y + h) * w * 4].to_vec();
+            for (r, row) in v.chunks_exact_mut(w * 4).enumerate() {
+                // (its own lines of words, standing still)
+                for x in 0..90 {
+                    let g = if (8..20).contains(&(r % 26)) && x >= 8 && (x * 7 + r * 13) % 5 < 2 { 40 } else { 245 };
+                    row[x * 4..x * 4 + 3].copy_from_slice(&[g; 3]);
+                }
+            }
+            v
+        };
+        let at = |y: usize| row_bands(&view(y), w, h);
+        for (from, to) in [(0, 13), (560, 600), (300, 520), (100, 600)] {
+            assert_eq!(shift_sure(&at(from), &at(to), 48), Moved::On(to - from), "{from} to {to}");
+        }
+    }
+}
+

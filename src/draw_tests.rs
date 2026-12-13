@@ -703,7 +703,9 @@ fn the_distance_to_a_stretch_is_to_its_nearest_point() {
 
 // ---------------------------------------------------------------- icons and small parts
 
-const ICONS: [Icon; 46] = [
+const ICONS: [Icon; 51] = [
+    Icon::Backdrop, Icon::Margin,
+    Icon::Wheel, Icon::Stopwatch, Icon::Camera,
     Icon::Arrow, Icon::Undo, Icon::Copy, Icon::Save, Icon::Close, Icon::Area, Icon::Monitor, Icon::Video, Icon::Folder, Icon::Power, Icon::Stop, Icon::Blur,
     Icon::Install, Icon::Rect, Icon::Text, Icon::Pause, Icon::Play, Icon::Trash, Icon::Check, Icon::Info, Icon::Step, Icon::Scroll, Icon::Move, Icon::Pdf,
     Icon::Gear, Icon::Keys, Icon::Pin, Icon::Ellipse, Icon::Line, Icon::Filled, Icon::Double, Icon::Triangle, Icon::Star, Icon::Pen, Icon::Marker, Icon::Callout,
@@ -766,6 +768,8 @@ fn the_spectrum_dot_and_the_spinner_draw() {
 
 #[test]
 fn every_theme_has_its_own_colours() {
+    // (the theme is one for the whole program: no other test may switch it meanwhile)
+    let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let before = theme();
     let mut seen = Vec::new();
     for t in 0..3 {

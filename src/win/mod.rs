@@ -2,6 +2,7 @@
 
 pub mod capture;
 pub mod clip;
+pub mod count;
 pub mod devices;
 pub mod fade;
 pub mod film;
@@ -11,6 +12,7 @@ pub mod flyout;
 pub mod layer;
 pub mod menucap;
 pub mod ocr;
+pub mod oneocr;
 pub mod overlay;
 pub mod pick;
 pub mod pin;
@@ -23,6 +25,7 @@ pub mod secret;
 pub mod settings;
 pub mod setup;
 pub mod setupwin;
+pub mod sound;
 pub mod text;
 pub mod thumb;
 pub mod toast;
@@ -382,6 +385,43 @@ pub fn desktop_menu(on: bool) {
     }
 }
 
+/// Whether the right-click entries are in this PC's registry now.
+pub fn desktop_menu_here() -> bool {
+    unsafe {
+        let mut key: HKEY = null_mut();
+        let there = RegOpenKeyExW(HKEY_CURRENT_USER, wide(MENU_KEYS[0]).as_ptr(), 0, KEY_READ, &mut key) == 0;
+        if there {
+            RegCloseKey(key);
+        }
+        there
+    }
+}
+
+/// Whether the right-click entries are on, of a copy that is portable or not, with the
+/// setting as it is kept and the entries on this PC or not. An ordinary copy goes by its
+/// setting (and writes the entries again at each start, so that they follow the program). A
+/// portable copy's settings travel with it, so it goes by this PC alone: carried to another
+/// PC it writes nothing there until the switch is clicked there.
+pub fn desktop_menu_wanted(portable: bool, setting: bool, here: bool) -> bool {
+    if portable { here } else { setting }
+}
+
+/// The same for this copy, as its switch shows it.
+pub fn desktop_menu_on() -> bool {
+    let portable = config::portable().is_some();
+    desktop_menu_wanted(portable, config::get().desktop_menu, portable && desktop_menu_here())
+}
+
+/// The switch of the right-click entries is clicked. (A portable copy keeps no word of it in
+/// its settings: see `desktop_menu_wanted`.)
+pub fn toggle_desktop_menu() {
+    let on = !desktop_menu_on();
+    if config::portable().is_none() {
+        config::update(|c| c.desktop_menu = on);
+    }
+    desktop_menu(on);
+}
+
 pub fn remove_run_entry() {
     unsafe {
         RegDeleteKeyValueW(HKEY_CURRENT_USER, wide(RUN_KEY).as_ptr(), wide("Skyshot").as_ptr());
@@ -527,6 +567,52 @@ fn add_icon() {
     }
 }
 
+thread_local! {
+    /// The size the tray icon was drawn at, in pixels.
+    static ICON_SIZE: Cell<u32> = const { Cell::new(0) };
+}
+
+/// The size of the tray's small icons at a scale (96 dots per inch is 100 %).
+pub fn icon_size_for(dpi: u32) -> u32 {
+    unsafe { windows_sys::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CXSMICON, dpi).max(16) as u32 }
+}
+
+/// The size the tray icon should have now: at the scale of the screen the taskbar is on.
+fn tray_icon_size() -> u32 {
+    use windows_sys::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTOPRIMARY};
+    unsafe {
+        let bar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
+        let dpi = if bar.is_null() { windows_sys::Win32::UI::HiDpi::GetDpiForSystem() } else { layer::monitor_dpi(MonitorFromWindow(bar, MONITOR_DEFAULTTOPRIMARY)) };
+        icon_size_for(dpi)
+    }
+}
+
+/// Draws the tray icon again when the size it should have changed (the scale or the screens
+/// changed); `shown`: it is in the tray, and is changed there.
+fn icon_again(shown: bool) {
+    let size = tray_icon_size();
+    if size == ICON_SIZE.with(|s| s.get()) {
+        return;
+    }
+    let new = make_icon(size);
+    if new.is_null() {
+        return;
+    }
+    let old = ICON.with(|i| i.replace(new));
+    ICON_SIZE.with(|s| s.set(size));
+    unsafe {
+        if shown {
+            let mut d = nid();
+            d.uFlags = NIF_ICON;
+            d.hIcon = new;
+            Shell_NotifyIconW(NIM_MODIFY, &d);
+        }
+        if !old.is_null() {
+            DestroyIcon(old);
+        }
+    }
+}
+
 /// The tray icon, drawn in code.
 fn make_icon(size: u32) -> HICON {
     let Some(mut pix) = tiny_skia::Pixmap::new(size, size) else { return null_mut() };
@@ -569,14 +655,28 @@ pub fn full_save() {
     let cfg = config::get();
     let Some(shot) = capture::capture(cfg.capture_cursor) else { return };
     let Some(img) = output::crop(&shot, 0, 0, shot.w, shot.h, &[]) else { return };
-    let Some(path) = output::target(false, "Screenshot", "png", 0) else { return };
+    let path = match output::place(false, "Screenshot", "png", 0) {
+        Ok(path) => path,
+        // (a portable copy whose own folder cannot be made: said, and the picture stays on its
+        // card, to copy or to save once a folder is chosen)
+        Err(output::Unplaced::Unavailable(dir)) => {
+            crate::sound::play(crate::sound::Sound::Error);
+            output::unavailable(&dir);
+            thumb::show("Could not save", img);
+            return;
+        }
+        Err(_) => return,
+    };
     // (written whole or not at all: a picture that is replaced survives a full disk)
     let ok = output::encode_png(&img).map(|d| config::write_safely(&path, &d)).unwrap_or(false);
     // Always shown, whatever the notification setting: nothing else shows that it happened.
     if ok {
         config::count(config::Counted::Shot);
+        crate::sound::play(crate::sound::Sound::Shutter);
+        thumb::fly_from(shot.x, shot.y, shot.w, shot.h);
         thumb::show("Saved", img);
     } else {
+        crate::sound::play(crate::sound::Sound::Error);
         notify("Skyshot", "The screenshot could not be saved.");
     }
 }
@@ -706,8 +806,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         m if m != 0 && m == TASKBAR_CREATED.with(|t| t.get()) => {
+            // (a new taskbar may stand on a screen of another scale)
+            icon_again(false);
             add_icon();
             0
+        }
+        // The scale or the screens changed: the tray icon is drawn again at the size it should
+        // have now.
+        layer::WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            if !ICON.with(|i| i.get()).is_null() {
+                icon_again(true);
+            }
+            if msg == layer::WM_DPICHANGED { 0 } else { DefWindowProcW(hwnd, msg, wp, lp) }
         }
         // "Skyshot" was chosen in a right-click menu (`--capture`, which waits for this
         // answer and ends): an area is captured once that menu is off the screen, the mouse
@@ -769,6 +879,11 @@ pub fn run() {
         // answered in the window that offered the update)
         if args.len() == 2 && args[1] == "--update" && setup::is_setup_name() {
             setup::run_update();
+            return;
+        }
+        // (the same for a portable copy: it is replaced where it is, and nothing is installed)
+        if args.len() == 3 && args[1] == "--update-portable" && setup::is_setup_name() {
+            setup::run_update_portable(std::path::Path::new(&args[2]));
             return;
         }
         if args.len() == 3 && args[1] == "--selftest-setup" {
@@ -924,6 +1039,10 @@ pub fn run() {
         }
         if args.len() == 3 && args[1] == "--selftest-swipe" {
             thumb::selftest_swipe(&args[2]);
+            return;
+        }
+        if args.len() == 3 && args[1] == "--selftest-flight" {
+            thumb::selftest_flight(&args[2]);
             return;
         }
         if args.len() == 4 && args[1] == "--selftest-drag" {
@@ -1088,18 +1207,23 @@ End skyshot.exe in Task Manager, then start Skyshot again.").as_ptr(), wide("Sky
             // Earlier versions asked for autostart with a Run entry that Windows ignored: turn
             // (the right-click entries, of the desktop and of folders, follow this program,
             // wherever it now is; a PC that had only the desktop's gets the others here)
-            if config::get().desktop_menu {
+            // (a portable copy: only on a PC that already has them, see `desktop_menu_wanted`)
+            if desktop_menu_on() {
                 desktop_menu(true);
             }
             TASKBAR_CREATED.with(|t| t.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr())));
-            ICON.with(|i| i.set(make_icon(GetSystemMetrics(SM_CXSMICON).max(16) as u32)));
+            icon_again(false);
             add_icon();
+            // (the system's text readied meanwhile: the first line drawn in a run took 140 ms)
+            crate::ui::settings::warm_text();
 
             update::start();
             // Sharing between computers runs whenever this one is in a group.
             // (read now: a history that is not kept forgets the earlier run from this moment)
             crate::history::start();
             clip::start(hwnd);
+            // (the sounds made now, while nothing waits: the first is heard on time)
+            crate::sound::warm();
             // (a settings file that could not be read was kept aside: the user is told)
             for name in config::take_set_aside() {
                 notify("Settings could not be read", &format!("{name} was kept as {name}.bad, and Skyshot started with the usual settings for it."));
@@ -1124,12 +1248,61 @@ End skyshot.exe in Task Manager, then start Skyshot again.").as_ptr(), wide("Sky
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        // (the sharper text recognition lets go of its model)
+        oneocr::release();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tray icon is drawn at the size of the small icons at the taskbar's scale, and again
+    /// only when that size changes.
+    #[test]
+    fn the_tray_icon_is_drawn_at_the_size_of_the_taskbars_scale() {
+        use windows_sys::Win32::Graphics::Gdi::{DeleteObject, GetObjectW, BITMAP};
+        assert_eq!(icon_size_for(96), 16);
+        assert_eq!(icon_size_for(144), 24);
+        assert_eq!(icon_size_for(192), 32);
+        unsafe {
+            for size in [16u32, 24, 32, 40] {
+                let icon = make_icon(size);
+                assert!(!icon.is_null());
+                let mut ii: ICONINFO = zeroed();
+                assert_ne!(GetIconInfo(icon, &mut ii), 0);
+                let mut bm: BITMAP = zeroed();
+                GetObjectW(ii.hbmColor, size_of::<BITMAP>() as i32, &mut bm as *mut BITMAP as *mut _);
+                assert_eq!((bm.bmWidth, bm.bmHeight), (size as i32, size as i32));
+                DeleteObject(ii.hbmColor);
+                DeleteObject(ii.hbmMask);
+                DestroyIcon(icon);
+            }
+            // (made at the taskbar's size; asked again with nothing changed, it stays the same icon)
+            icon_again(false);
+            let (first, size) = (ICON.with(|i| i.get()), ICON_SIZE.with(|s| s.get()));
+            assert!(!first.is_null() && size == tray_icon_size());
+            icon_again(false);
+            assert_eq!(ICON.with(|i| i.get()), first);
+            // (another size wanted: drawn anew, the old one let go)
+            ICON_SIZE.with(|s| s.set(1));
+            icon_again(false);
+            assert_ne!(ICON.with(|i| i.get()), first);
+            assert_eq!(ICON_SIZE.with(|s| s.get()), size);
+            DestroyIcon(ICON.with(|i| i.replace(null_mut())));
+        }
+    }
+
+    #[test]
+    fn a_portable_copy_never_writes_its_right_click_entries_by_itself() {
+        // (an ordinary copy goes by its setting, whatever this PC has)
+        assert!(desktop_menu_wanted(false, true, false) && desktop_menu_wanted(false, true, true));
+        assert!(!desktop_menu_wanted(false, false, true) && !desktop_menu_wanted(false, false, false));
+        // (a portable one by this PC alone: carried here with the setting on, it writes
+        // nothing; its entries are written again only where they already are)
+        assert!(!desktop_menu_wanted(true, true, false) && !desktop_menu_wanted(true, false, false));
+        assert!(desktop_menu_wanted(true, false, true) && desktop_menu_wanted(true, true, true));
+    }
 
     #[test]
     fn the_desktop_menus_capture_waits_out_the_fade_counted_from_its_start() {

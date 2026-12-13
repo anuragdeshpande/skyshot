@@ -1852,6 +1852,18 @@ mod tests {
         ONE.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// A port that is free for both TCP and UDP and lies below the range the system hands out
+    /// by itself (49152 and up): a port taken from that range and let go could be handed to
+    /// another test running at the same time before this one took it again ("Port 51201 is in
+    /// use by another program").
+    fn fixed_free_port() -> u16 {
+        let start = 20_000 + (std::process::id() % 5_000) as u16;
+        (0..5_000u16)
+            .map(|k| 20_000 + (start - 20_000 + k) % 10_000)
+            .find(|&p| TcpListener::bind((Ipv4Addr::LOCALHOST, p)).is_ok() && UdpSocket::bind((Ipv4Addr::LOCALHOST, p)).is_ok())
+            .expect("a free port between 20000 and 30000")
+    }
+
     /// The two ends of a connection on this computer.
     fn pair() -> (TcpStream, TcpStream) {
         let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -1925,7 +1937,7 @@ mod tests {
         let _one = one();
         // (on this computer only, on a port of its own: see `test_ports` and `targets`)
         let loopback = TEST_LOOPBACK.swap(true, Ordering::SeqCst);
-        let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
+        let free = fixed_free_port();
         let port = std::mem::replace(&mut lock().port, free);
         assert!(start(), "{}", view().note);
         stop();

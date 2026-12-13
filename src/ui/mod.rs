@@ -3,6 +3,7 @@
 
 pub mod anim;
 pub mod devices;
+pub mod hand;
 pub mod history;
 pub mod note;
 pub mod overlay;
@@ -14,6 +15,7 @@ pub mod print;
 pub mod private;
 pub mod recpill;
 pub mod settings;
+pub mod setlive;
 pub mod welcome;
 pub mod words;
 pub mod setup;
@@ -37,11 +39,90 @@ pub fn store_copy() -> bool {
 }
 
 /// Shortcut names as this system writes them: "Ctrl+C" on Windows, "⌘C" on a Mac (and
-/// "Alt+drag", "⌥drag").
+/// "Alt+drag", "⌥drag"; "Ctrl+Shift+P", "⇧⌘P").
 pub fn keys(s: &str) -> String {
     if cfg!(target_os = "macos") {
-        s.replace("Ctrl+", "⌘").replace("Alt+", "⌥")
+        mac_keys_in(s)
     } else {
         s.to_string()
+    }
+}
+
+/// Every shortcut in a text written the Mac's way ("Copy (Ctrl+C)" is "Copy (⌘C)"): a tooltip
+/// says its shortcut at the end of a sentence, where `mac_keys` on the whole of it changed
+/// nothing. A shortcut is Ctrl, Alt or Shift joined by plus signs to a key (a word or one sign);
+/// one that begins with another name ("Win+Alt+V") is left as it is.
+pub fn mac_keys_in(s: &str) -> String {
+    const MODS: [&str; 3] = ["Ctrl+", "Alt+", "Shift+"];
+    let mut out = String::new();
+    let mut rest = s;
+    let mut prev: Option<char> = None;
+    while !rest.is_empty() {
+        let starts = MODS.iter().any(|m| rest.starts_with(m)) && !prev.is_some_and(|c| c.is_alphanumeric() || c == '+');
+        if starts {
+            let mut end = 0;
+            while let Some(m) = MODS.iter().find(|m| rest[end..].starts_with(**m)) {
+                end += m.len();
+            }
+            let tail = &rest[end..];
+            let key_len = match tail.chars().next() {
+                Some(c) if c.is_alphanumeric() => tail.find(|c: char| !c.is_alphanumeric()).unwrap_or(tail.len()),
+                Some(c) if !c.is_whitespace() && c != ')' => c.len_utf8(),
+                _ => 0,
+            };
+            if key_len > 0 {
+                let chunk = &rest[..end + key_len];
+                out.push_str(&mac_keys(chunk));
+                prev = chunk.chars().last();
+                rest = &rest[end + key_len..];
+                continue;
+            }
+        }
+        let c = rest.chars().next().unwrap_or(' ');
+        out.push(c);
+        prev = Some(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+/// A shortcut written the Mac's way: its symbols in Apple's order (Option, Shift, Command)
+/// and the key straight after them, with no plus signs ("Ctrl+Shift+P" was "⌘Shift+P").
+pub fn mac_keys(s: &str) -> String {
+    let parts: Vec<&str> = s.split('+').collect();
+    let (mods, key) = parts.split_at(parts.len().saturating_sub(1));
+    if mods.iter().any(|m| !matches!(*m, "Ctrl" | "Alt" | "Shift")) {
+        return s.to_string();
+    }
+    let has = |m: &str| mods.contains(&m);
+    let mut out = String::new();
+    for (name, sym) in [("Alt", "⌥"), ("Shift", "⇧"), ("Ctrl", "⌘")] {
+        if has(name) {
+            out.push_str(sym);
+        }
+    }
+    out + key.first().copied().unwrap_or("")
+}
+
+#[cfg(test)]
+mod key_tests {
+    #[test]
+    fn mac_shortcuts_use_apples_symbols_in_apples_order() {
+        use super::mac_keys;
+        assert_eq!(mac_keys("Ctrl+C"), "⌘C");
+        assert_eq!(mac_keys("Ctrl+Shift+P"), "⇧⌘P");
+        assert_eq!(mac_keys("Alt+drag"), "⌥drag");
+        assert_eq!(mac_keys("Ctrl+drag"), "⌘drag");
+        assert_eq!(mac_keys("Ctrl+Alt+Shift+F"), "⌥⇧⌘F");
+        assert_eq!(mac_keys("Esc"), "Esc");
+        assert_eq!(mac_keys("Win+Alt+V"), "Win+Alt+V");
+        // (in a sentence, as a tooltip says it)
+        use super::mac_keys_in;
+        assert_eq!(mac_keys_in("Delay capture: takes the area again after 3, 5 or 10 s (Ctrl+D)"), "Delay capture: takes the area again after 3, 5 or 10 s (⌘D)");
+        assert_eq!(mac_keys_in("Save as PDF (Ctrl+Shift+P)"), "Save as PDF (⇧⌘P)");
+        assert_eq!(mac_keys_in("Ctrl+C"), "⌘C");
+        assert_eq!(mac_keys_in("Alt+drag to move it"), "⌥drag to move it");
+        assert_eq!(mac_keys_in("Win+Alt+V and Ctrl+Z"), "Win+Alt+V and ⌘Z");
+        assert_eq!(mac_keys_in("Size (drag, or use the mouse wheel)"), "Size (drag, or use the mouse wheel)");
     }
 }

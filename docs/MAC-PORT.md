@@ -3,6 +3,29 @@
 This is for whoever starts the macOS version (a new session on the Mac, with no memory of the
 work that produced the Windows version). Read it together with the README and the code.
 
+## The parity rule (the owner, 13 Dec 2026)
+
+**Everything the user sees or feels is the same on the Mac as on Windows**: every window,
+panel, icon, text, colour, size, spacing, sound, and **every animation and its timing**
+(arriving, leaving, sliding, flying, morphing, fading, the countdown, the recording control,
+the card, the live preview, the welcome, history, pin, print, By hand). Behaviour, keys and
+defaults match too, with the Mac's Cmd in place of Ctrl.
+
+The only differences allowed are the ones the system itself forces or that only exist on one
+system: Windows-only features (portable copy, the Snipping Tool text engine, the desktop
+right-click entry, the Store's MSIX), Mac-only needs (Screen Recording and Accessibility
+permissions, the menu bar instead of the tray, Vision for text), and what the system draws
+itself (title bars, native dialogs). Each of those is written in FEATURES as such.
+
+How it is kept:
+- A change on one system is not done until the other has it, or a FEATURES row says why it
+  cannot. "Not yet" on the Mac column is a to-do, not an answer, and nothing ships with one.
+- Motion is shared code wherever it can be (`src/ui`, `ui::anim`). Where a window must move
+  through system code, both systems call the same shared timings and curves.
+- Every new animation is filmed on both systems and compared before it counts as done.
+- Before a release, the Mac session goes through all of Windows' motion and looks against
+  the Mac, and reports a table. Nothing is released with a known gap.
+
 ## What Skyshot is
 
 A small screenshot and screen-recording tool that sits in the tray. One hotkey freezes the screen,

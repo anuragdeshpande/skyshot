@@ -13,6 +13,16 @@
 //! typed in keeps its keyboard and a click pastes straight into it. It is see-through while the
 //! pointer is elsewhere and solid under it; it is moved by its header and opens where it was
 //! left. Entries have pins of their own (history.rs).
+//!
+//! What is typed goes into the search field at its top (ui/history.rs: the list then shows what
+//! has the words, texts by their text and pictures by the words read on them, src/history.rs
+//! `read_pictures`); Delete takes a letter back, Option+Delete a word, Cmd+Delete all of it, and
+//! Esc empties the field before it closes the window. The arrows and Return are the list's, as
+//! before. The pinned window takes the keyboard only for its search, when its field is clicked
+//! (without bringing Skyshot forward), and gives it back at a paste or at Esc.
+//!
+//! "Mark up" on a picture's row (or a right click on it) opens the picture in the capture
+//! overlay (markup.rs): the window steps aside meanwhile and goes once the overlay is open.
 
 use super::capture;
 use super::ffi::*;
@@ -57,6 +67,11 @@ struct Win {
     flash: Option<((bool, String), f32, Did)>,
     last: Instant,
     ticking: bool,
+    /// The history as it is searched (ui/history.rs `Found`).
+    found: crate::ui::history::Found,
+    /// Stepped aside while a picture of it opens in the capture overlay (`Act::MarkUp`): it is
+    /// not closed for losing the keyboard then, and comes back when the overlay did not open.
+    hidden: bool,
 }
 
 thread_local! {
@@ -129,13 +144,25 @@ impl Win {
         }
     }
 
-    /// Reads the list again, keeping the chosen entry chosen wherever it went.
+    /// Reads the list again, keeping the chosen entry chosen wherever it went. (The change
+    /// count is read before the list: words read on a picture meanwhile show at the next look.)
     fn reload(&mut self) {
-        self.seen = crate::history::changes();
         let chosen = self.view.entries.get(self.view.selected).map(|e| e.id());
-        self.view.entries = crate::ui::history::shown();
+        (self.seen, self.found) = crate::ui::history::Found::snapshot();
+        self.view.entries = self.found.shown();
         self.view.selected = chosen.and_then(|c| self.view.entries.iter().position(|e| e.id() == c)).unwrap_or(0);
         follow(&mut self.view);
+    }
+
+    /// The search field changed: the list shows what has its words now, from the top.
+    fn search(&mut self) {
+        self.view.entries = self.found.shown();
+        (self.view.selected, self.view.scroll) = (0, 0);
+        // (another row, or none, lies under the pointer now)
+        if self.view.hover.is_some() {
+            self.rehover();
+        }
+        self.render();
     }
 
     /// The window's top left corner, shadow room included (points, from the top-left of the
@@ -216,10 +243,13 @@ fn open_at(at: Option<(f64, f64)>) {
         let ws: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
         msg_send![&*ws, frontmostApplication]
     };
-    let seen = crate::history::changes();
-    let view = View { entries: crate::ui::history::shown(), scroll: 0, selected: 0, hover: None, this: "This Mac", pinned, flash: None };
     crate::ui::history::opened();
-    let mut w = Win { surface, bd, s, view, before, wheel: 0.0, seen, drag: None, solid: 1.0, inside: true, flash: None, last: Instant::now(), ticking: false };
+    // (the window that is not pinned has the keyboard, and so has its search field)
+    crate::ui::history::set_focus(!pinned);
+    // (the list and the change count it is as new as, read as `reload` reads them)
+    let (seen, found) = crate::ui::history::Found::snapshot();
+    let view = View { entries: found.shown(), scroll: 0, selected: 0, hover: None, this: "This Mac", pinned, flash: None };
+    let mut w = Win { surface, bd, s, view, before, wheel: 0.0, seen, drag: None, solid: 1.0, inside: true, flash: None, last: Instant::now(), ticking: false, found, hidden: false };
     w.render();
     WIN.with(|c| *c.borrow_mut() = Some(w));
     WIN.with(|c| {
@@ -296,6 +326,13 @@ enum Act {
     Copy(Entry),
     /// The window's own pin.
     PinWindow,
+    /// A picture, opened in the capture overlay to be marked up again.
+    MarkUp(Entry),
+    /// A click on the search field of the pinned window: it takes the keyboard for the search.
+    Search,
+    /// Esc in the pinned window, its search field empty: the keyboard goes back to the app
+    /// that had it.
+    Back,
 }
 
 fn click(w: &mut Win, item: Item, right: bool) -> Act {
@@ -306,6 +343,13 @@ fn click(w: &mut Win, item: Item, right: bool) -> Act {
             w.reload();
             w.view.scroll = 0;
             w.render();
+            Act::None
+        }
+        // (the search field: the window that is not pinned has the keyboard already)
+        Item::Search if !right && w.view.pinned => Act::Search,
+        Item::Erase if !right => {
+            crate::ui::history::escape();
+            w.search();
             Act::None
         }
         Item::Close if !right => Act::Close,
@@ -352,7 +396,10 @@ fn click(w: &mut Win, item: Item, right: bool) -> Act {
             w.render();
             Act::None
         }
+        // ("Mark up" on a picture's row; a right click anywhere on that row does the same)
+        Item::RowEdit(i) => w.view.entries.get(i).cloned().map(Act::MarkUp).unwrap_or(Act::None),
         Item::Row(i) => match w.view.entries.get(i).cloned() {
+            Some(e) if right && crate::ui::history::marks_up(&e) => Act::MarkUp(e),
             Some(e) if right => Act::Copy(e),
             Some(e) => Act::Paste(e),
             None => Act::None,
@@ -493,6 +540,8 @@ fn perform(act: Act) {
                 let Ok(mut g) = c.try_borrow_mut() else { return };
                 let Some(w) = g.as_mut() else { return };
                 w.view.pinned = now;
+                // (pinned, it has the keyboard only while its search field is clicked)
+                crate::ui::history::set_focus(!now);
                 if now {
                     // (the keyboard goes back to the app that had it: pasting goes there)
                     w.inside = w.pointer_inside();
@@ -515,9 +564,86 @@ fn perform(act: Act) {
                 w.render();
             });
         }
+        Act::Search => {
+            // (the pinned panel takes the keys without bringing Skyshot forward: the app in front
+            // stays the one a paste goes to)
+            WIN.with(|c| {
+                let Ok(mut g) = c.try_borrow_mut() else { return };
+                let Some(w) = g.as_mut() else { return };
+                w.surface.take_keys(true);
+                if crate::ui::history::set_focus(true) {
+                    w.render();
+                }
+            });
+        }
+        Act::Back => give_keys_back(),
+        Act::MarkUp(e) => {
+            // The picture as it is kept, whole, see-through pixels and all.
+            let img = crate::history::image_png(&e).as_deref().and_then(crate::output::decode_png_clear).map(|(img, _)| img);
+            let Some(img) = img else {
+                crate::notify("Skyshot", "That screenshot could not be opened.");
+                return;
+            };
+            // (the overlay cannot open now: the window stays as it is, and nothing flickers)
+            if let Err(why) = super::overlay::can_open() {
+                crate::notify("Skyshot", why.words());
+                return;
+            }
+            // (unpinned, this window has the keyboard: when the overlay closes, it goes back to
+            // the app that had it before this window opened)
+            let hand_back = WIN.with(|c| c.borrow().as_ref().filter(|w| !w.view.pinned).and_then(|w| w.before.clone()));
+            match super::markup::mark_up(img, hide_for_overlay, super::overlay::try_open_picture, || close(false), |_| show_again()) {
+                Ok(()) => super::overlay::give_keys_back_to(hand_back),
+                Err(why) => crate::notify("Skyshot", why.words()),
+            }
+        }
         Act::Paste(e) => put_and(e, true),
         Act::Copy(e) => put_and(e, false),
     }
+}
+
+/// See `Act::MarkUp`: the window goes off the screen, and out of the screen's picture, but
+/// stays. (Its losing the keyboard meanwhile is not taken for a click elsewhere: `hidden`.)
+fn hide_for_overlay() {
+    WIN.with(|c| {
+        if let Some(w) = c.borrow_mut().as_mut() {
+            w.hidden = true;
+        }
+        // (held only to be read: what macOS says while the window goes finds it busy, and is
+        // let pass)
+        if let Some(w) = c.borrow().as_ref() {
+            super::markup::step_aside(&w.surface);
+        }
+    });
+}
+
+/// See `Act::MarkUp`: the overlay did not open. The window is back where it was, as it was
+/// (its search, its place in the list), with the keyboard unless it is pinned; the caller says
+/// why, once.
+fn show_again() {
+    WIN.with(|c| {
+        if let Some(w) = c.borrow().as_ref() {
+            super::markup::step_back(&w.surface, !w.view.pinned, false);
+        }
+        if let Some(w) = c.borrow_mut().as_mut() {
+            w.hidden = false;
+            w.last = Instant::now();
+            w.rehover();
+            w.render();
+        }
+    });
+}
+
+/// The pinned window gives the keyboard it took for its search back to the app in front.
+fn give_keys_back() {
+    WIN.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return };
+        let Some(w) = g.as_mut().filter(|w| w.view.pinned) else { return };
+        w.surface.give_keys_back();
+        if crate::ui::history::set_focus(false) {
+            w.render();
+        }
+    });
 }
 
 /// Puts the entry on the pasteboard and, for a paste, sends Cmd+V to where the user was. The
@@ -538,6 +664,8 @@ fn put_and(e: Entry, paste: bool) {
     // (a test can ask for another app to seem in front by then: `SKYSHOT_HISTORY_OTHER_FRONT=1`)
     let expect = if super::test_env("SKYSHOT_HISTORY_OTHER_FRONT").is_some() { Some(-1) } else { expect };
     let expect = expect.filter(|&p| p != 0 && p != std::process::id() as i32);
+    // (the pinned window searched has the keyboard: it goes back first, for Cmd+V to land there)
+    give_keys_back();
     if !put(&e) {
         crate::notify("Skyshot", if e.is_image() { "That screenshot could not be copied." } else { "That could not be copied. Try again." });
         return;
@@ -580,6 +708,15 @@ pub fn event(ev: Ev) {
         match ev {
             Ev::Draw(dirty) => {
                 w.surface.blit(dirty);
+                Act::None
+            }
+            // (moved to a screen with another scaling: drawn anew at it, its glass too)
+            Ev::Rescale(k) => {
+                if w.surface.rescale(k) {
+                    w.s = k as f32;
+                    w.bd = w.surface.glass_behind(M as f64, W as f64, H as f64);
+                    w.render();
+                }
                 Act::None
             }
             // The header moves the window (its pin and × excepted), as a title bar would.
@@ -641,7 +778,9 @@ pub fn event(ev: Ev) {
                 }
                 Act::None
             }
-            // Up and Down choose, Return pastes, Esc closes (the pinned window has no keys).
+            // Up and Down choose, Return pastes, Esc empties the search field and then closes;
+            // what else is typed goes into the search field (the pinned window has keys only
+            // while its search field has the keyboard).
             Ev::Key(k) => match k.code {
                 125 | 126 if !w.view.entries.is_empty() => {
                     let n = w.view.entries.len();
@@ -652,15 +791,57 @@ pub fn event(ev: Ev) {
                     Act::None
                 }
                 36 | 76 => click(w, Item::Row(w.view.selected), false),
+                53 if crate::ui::history::escape() => {
+                    w.search();
+                    Act::None
+                }
+                // (the pinned window stays open: Esc gives the keyboard back)
+                53 if w.view.pinned => Act::Back,
                 53 => Act::Close,
+                _ if crate::ui::history::SEARCH => {
+                    if typed(&k) {
+                        w.search();
+                    }
+                    Act::None
+                }
                 _ => Act::None,
             },
-            // (clicked somewhere else: the window goes, as a menu would; a pinned one stays)
-            Ev::ResignKey if !w.view.pinned => Act::Close,
+            // (clicked somewhere else: the window goes, as a menu would; a pinned one stays,
+            // its search field without the keyboard now; and not while it stepped aside for a
+            // picture opening in the overlay)
+            Ev::ResignKey if !w.view.pinned && !w.hidden => Act::Close,
+            Ev::ResignKey if w.view.pinned => {
+                w.surface.take_keys(false);
+                if crate::ui::history::set_focus(false) {
+                    w.render();
+                }
+                Act::None
+            }
             _ => Act::None,
         }
     });
     perform(act);
+}
+
+/// A key for the search field: Delete takes back a letter (with Option a word, with Cmd all
+/// of it); a key that types something adds it. True when the field changed. (The other keys,
+/// the arrows, Tab and those with Cmd or Ctrl held, type nothing here.)
+fn typed(k: &super::surface::KeyEv) -> bool {
+    match k.code {
+        // (Delete, the key left of the Backspace's place on a Mac's keyboard)
+        51 if k.cmd => crate::ui::history::escape(),
+        51 => crate::ui::history::erase(k.opt),
+        _ if k.cmd || k.ctrl => false,
+        _ => {
+            let mut changed = false;
+            // (AppKit gives the keys that type nothing, the arrows, F1 and so on, letters of
+            // their own in this range: they are not text)
+            for c in k.chars.chars().filter(|c| !('\u{f700}'..='\u{f8ff}').contains(c)) {
+                changed |= crate::ui::history::type_char(c);
+            }
+            changed
+        }
+    }
 }
 
 /// For the tests: `SKYSHOT_HISTORY_TEST=folder` opens the window, saves a picture of the
@@ -807,4 +988,57 @@ pub fn test_drive(dir: std::path::PathBuf) {
         }
         super::log(&format!("history test: after the click the window is open: {} (pinned {pinned})", is_open()));
     });
+}
+
+/// For the live tests (markup.rs): whether the window has the keyboard.
+pub fn test_focus() -> bool {
+    WIN.with(|c| c.borrow().as_ref().map(|w| unsafe { msg_send![&*w.surface.win, isKeyWindow] }).unwrap_or(false))
+}
+
+/// For the live tests: the rows the list shows, a picture as "picture", a text by its start.
+pub fn test_rows() -> Vec<String> {
+    WIN.with(|c| c.borrow().as_ref().map(|w| w.view.entries.iter().map(|e| if e.is_image() { "picture".to_string() } else { e.text.chars().take(24).collect() }).collect()).unwrap_or_default())
+}
+
+/// For the live tests: a key as macOS sends it to the window (`code`, what it types).
+pub fn test_key(code: u16, chars: &str) {
+    event(Ev::Key(super::surface::KeyEv { code, chars: chars.into(), plain: chars.into(), cmd: false, shift: false, ctrl: false, opt: false }));
+}
+
+/// The same with Option held.
+pub fn test_key_opt(code: u16) {
+    event(Ev::Key(super::surface::KeyEv { code, chars: "\u{7f}".into(), plain: "\u{7f}".into(), cmd: false, shift: false, ctrl: false, opt: true }));
+}
+
+/// For the live tests: a click on "Mark up" of the first picture in the list, as the mouse
+/// gives it. False when the list has no picture.
+pub fn test_mark_up() -> bool {
+    let act = WIN.with(|c| {
+        let mut g = c.borrow_mut();
+        let w = g.as_mut()?;
+        let i = w.view.entries.iter().position(|e| e.is_image())?;
+        Some(click(w, Item::RowEdit(i), false))
+    });
+    match act {
+        Some(a) => {
+            perform(a);
+            true
+        }
+        None => false,
+    }
+}
+
+/// For the live tests: whether the window is on the screen now.
+pub fn test_shown() -> bool {
+    WIN.with(|c| c.borrow().as_ref().map(|w| unsafe { msg_send![&*w.surface.win, isVisible] }).unwrap_or(false))
+}
+
+/// For the live tests: the window closes.
+pub fn test_close() {
+    close(false);
+}
+
+/// For the live test: the window's buffer (px), its scale, and whether it has its glass.
+pub fn test_size() -> Option<(i32, i32, f32, bool)> {
+    WIN.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|w| (w.surface.w, w.surface.h, w.s, w.bd.is_some()))))
 }

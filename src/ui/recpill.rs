@@ -42,6 +42,18 @@ pub fn render_frame(buf: &mut [u8], lw: i32, lh: i32, g: i32, w: i32, h: i32, s:
     }
 }
 
+/// The body of such a control: a glass capsule `pw` units long and `PH` high with its soft
+/// shadow, `o` pixels in from the window's corner. (Scrolling by hand has the same: ui/hand.rs.)
+pub fn capsule(pm: &mut PixmapMut, o: f32, pw: f32, s: f32) {
+    for i in (1..=8).rev() {
+        let g = i as f32 * 1.5 * s;
+        let f = 1.0 - i as f32 / 9.0;
+        fill_rrect(pm, o - g, o - g + 3.0 * s, pw * s + 2.0 * g, PH * s + 2.0 * g, PH * s / 2.0 + g, 0x000000, (16.0 * f * f).round().max(1.0) as u8);
+    }
+    fill_rrect(pm, o, o, pw * s, PH * s, PH * s / 2.0, glass_rgb(), 240);
+    stroke_rrect(pm, o, o, pw * s, PH * s, PH * s / 2.0, 1.0, layer(), la(40));
+}
+
 /// The control: `secs` of recorded time, a dot that blinks, the two buttons; or "Saving…"
 /// once it was stopped.
 pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, secs: u64, paused: bool, blink: bool, stopping: bool, hover: Option<Button>) {
@@ -52,13 +64,7 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, secs: u64, paused: bool,
         // (the control starts on a whole pixel at every scaling, so its edge stays sharp)
         let o = (PM * s).round();
         let u = |v: f32| o + v * s;
-        for i in (1..=8).rev() {
-            let g = i as f32 * 1.5 * s;
-            let f = 1.0 - i as f32 / 9.0;
-            fill_rrect(&mut pm, u(0.0) - g, u(0.0) - g + 3.0 * s, PW * s + 2.0 * g, PH * s + 2.0 * g, PH * s / 2.0 + g, 0x000000, (16.0 * f * f).round().max(1.0) as u8);
-        }
-        fill_rrect(&mut pm, u(0.0), u(0.0), PW * s, PH * s, PH * s / 2.0, glass_rgb(), 240);
-        stroke_rrect(&mut pm, u(0.0), u(0.0), PW * s, PH * s, PH * s / 2.0, 1.0, layer(), la(40));
+        capsule(&mut pm, o, PW, s);
         if !stopping {
             // A blinking red dot while it records, a steady amber one while it is paused.
             if paused {

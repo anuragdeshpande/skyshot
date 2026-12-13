@@ -5,33 +5,71 @@
 //! content moved, and only the new rows are added at the bottom. It ends when the page stops
 //! moving, when Esc is pressed, or at a generous height limit. Scrolling another app's window
 //! needs the Accessibility permission.
+//!
+//! The scrolling and the joining are the shared `ui::hand::auto` (the same as on Windows, with
+//! its checks: a step that lines up at more than one distance goes back and tries a shorter
+//! one, and a look at the screen that fails keeps what was joined); here is only what it asks
+//! of the system (`Wheel`). "By hand", where the user scrolls, is in hand.rs; both end here,
+//! in `finished`.
 
-use super::capture::capture_points;
+use super::capture::Lens;
 use super::ffi::*;
 use crate::output::{self, Image};
-use crate::ui::stitch::{clear_leaving_side, paint_sides, row_bands, settled, shift_bands, still_bottom, still_sides};
+use crate::ui::hand;
 use objc2_foundation::NSPoint;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// The tallest picture, in points (a Retina screen has two pixels to the point): about sixty
 /// screens of page.
-const MAX_HEIGHT: f64 = 60_000.0;
+pub(super) const MAX_HEIGHT: f64 = 60_000.0;
 const MAX_STEPS: usize = 400;
+/// How far one notch of the wheel moves the page, in points. A Mac's wheel is posted in
+/// points, not in notches: this makes one. Small enough that a single notch, the first step,
+/// still leaves the smallest area (120 points, less its bottom edge) more than half in common
+/// with the picture before; the steps after it are measured and take as many as fit.
+pub(super) const NOTCH_PT: i32 = 40;
 
-static ACTIVE: AtomicBool = AtomicBool::new(false);
+pub(super) static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Whether the last capture ended at the height limit instead of at the end of the page.
-static CUT: AtomicBool = AtomicBool::new(false);
-/// Whether the last capture stopped because two pictures in a row could not be lined up (the
-/// page changed under it): only the part before that was saved.
-static PART: AtomicBool = AtomicBool::new(false);
+pub(super) static CUT: AtomicBool = AtomicBool::new(false);
+/// Whether the last capture ended before the end of the page: a step that could not be lined
+/// up for sure, a look at the screen that gave no picture, or the most steps. Only the part
+/// before that was saved.
+pub(super) static PART: AtomicBool = AtomicBool::new(false);
 /// Whether the user stopped the last capture (Esc, a click, or the mouse moved).
-static STOPPED: AtomicBool = AtomicBool::new(false);
+pub(super) static STOPPED: AtomicBool = AtomicBool::new(false);
 /// The most picture the capture holds, whatever the height: as on Windows.
-const MAX_BYTES: usize = 600_000_000;
+pub(super) const MAX_BYTES: usize = 600_000_000;
 
 pub fn active() -> bool {
     ACTIVE.load(Ordering::SeqCst)
+}
+
+/// Whether Skyshot may post and watch the mouse and the keys (Accessibility); when not,
+/// macOS is asked, and the user is told where to allow it.
+pub(super) fn trusted_or_ask() -> bool {
+    if unsafe { AXIsProcessTrusted() } {
+        return true;
+    }
+    // (macOS shows where to allow it)
+    unsafe {
+        let key = kAXTrustedCheckOptionPrompt as *const objc2::runtime::AnyObject;
+        let yes: objc2::rc::Retained<objc2::runtime::AnyObject> = objc2::msg_send![objc2::class!(NSNumber), numberWithBool: true];
+        let opts: objc2::rc::Retained<objc2::runtime::AnyObject> = objc2::msg_send![objc2::class!(NSDictionary), dictionaryWithObject: &*yes, forKey: key];
+        AXIsProcessTrustedWithOptions(objc2::rc::Retained::as_ptr(&opts) as Ref);
+    }
+    // (macOS only puts its question once: after that the settings page is opened here)
+    let _ = std::process::Command::new("open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility").spawn();
+    crate::notify("Skyshot needs permission", "Allow it under Accessibility to scroll pages");
+    false
+}
+
+/// Clears what the last capture left, before the next one begins.
+pub(super) fn reset() {
+    for flag in [&CUT, &PART, &STOPPED] {
+        flag.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Starts a scrolling capture of the rectangle (points on the screen).
@@ -40,63 +78,66 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, scale: f64) {
         crate::notify("Skyshot", "Select a taller area of the page to scroll through.");
         return;
     }
-    if !unsafe { AXIsProcessTrusted() } {
-        // (macOS shows where to allow it)
-        unsafe {
-            let key = kAXTrustedCheckOptionPrompt as *const objc2::runtime::AnyObject;
-            let yes: objc2::rc::Retained<objc2::runtime::AnyObject> = objc2::msg_send![objc2::class!(NSNumber), numberWithBool: true];
-            let opts: objc2::rc::Retained<objc2::runtime::AnyObject> = objc2::msg_send![objc2::class!(NSDictionary), dictionaryWithObject: &*yes, forKey: key];
-            AXIsProcessTrustedWithOptions(objc2::rc::Retained::as_ptr(&opts) as Ref);
-        }
-        // (macOS only puts its question once: after that the settings page is opened here)
-        let _ = std::process::Command::new("open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility").spawn();
-        crate::notify("Skyshot needs permission", "Allow it under Accessibility to scroll pages");
+    if !trusted_or_ask() {
         return;
     }
     if ACTIVE.swap(true, Ordering::SeqCst) {
         return;
     }
-    CUT.store(false, Ordering::SeqCst);
-    PART.store(false, Ordering::SeqCst);
-    STOPPED.store(false, Ordering::SeqCst);
+    reset();
     output::PNG_SCALE.store((scale * 100.0).round() as u32, Ordering::Relaxed);
     crate::notify("Scrolling down the page", "Move the mouse, click or press Esc to stop here.");
     std::thread::spawn(move || {
         let t0 = std::time::Instant::now();
-        let done = run(x, y, w, h).and_then(|img| {
+        let mut wheel = Wheel { middle: (x + w / 2.0, y + h / 2.0), lens: Lens::new(x, y, w, h), first: None, scale: 1.0 };
+        let done = run(w, &mut wheel).and_then(|img| {
             super::log(&format!("scroll: {} x {} px captured in {:.1} s", img.w, img.h, t0.elapsed().as_secs_f64()));
-            let png = output::encode_png_at(&img, (scale * 100.0).round() as u32)?;
-            // (the picture itself for the card in the corner, and for the clipboard history
-            // when it can keep it)
-            let history = png.len() <= crate::history::MAX_IMAGE_BYTES;
-            Some(Done { png, page: img, history, scale })
+            pack(img, scale)
         });
         super::log(&format!("scroll: done in {:.1} s", t0.elapsed().as_secs_f64()));
-        let ptr = done.map(|d| Box::into_raw(Box::new(d)) as usize).unwrap_or(0);
-        super::scroll_done(ptr);
+        super::scroll_done(done.map(|d| Box::into_raw(Box::new(d)) as usize).unwrap_or(0));
     });
 }
 
 /// What the capture thread hands to the main thread: the page packed as a PNG, the page itself
 /// (for the card), whether the clipboard history can keep it, and the screen's pixels to the
 /// point.
-struct Done {
+pub(super) struct Done {
     png: Vec<u8>,
     page: Image,
     history: bool,
     scale: f64,
 }
 
+/// The page, packed as a PNG once, on the capture's own thread: the clipboard and the file
+/// share it.
+pub(super) fn pack(img: Image, scale: f64) -> Option<Done> {
+    let png = output::encode_png_at(&img, (scale * 100.0).round() as u32)?;
+    // (the picture itself for the card in the corner, and for the clipboard history when it
+    // can keep it)
+    let history = png.len() <= crate::history::MAX_IMAGE_BYTES;
+    Some(Done { png, page: img, history, scale })
+}
+
 /// The capture thread is done (`ptr` carries the picture, or 0): copy it, save it, say so.
 /// The history and the other computers get the page only once it is really on the clipboard.
+/// A page that went neither to the clipboard nor to a file is not let go: its card keeps it.
 pub fn finished(ptr: usize) {
-    ACTIVE.store(false, Ordering::SeqCst);
-    if ptr == 0 {
-        crate::notify("Skyshot", "The page could not be captured.");
+    if !ACTIVE.swap(false, Ordering::SeqCst) {
+        // (not one of ours: a stray call)
         return;
     }
-    // (packed as a PNG once, on the capture's own thread: the clipboard and the file share it)
-    let Done { png, page, history, scale } = unsafe { *Box::from_raw(ptr as *mut Done) };
+    let done = (ptr != 0).then(|| unsafe { *Box::from_raw(ptr as *mut Done) });
+    // (scrolled by hand: its control and its watch on the mouse and the keys go first)
+    if super::byhand::close() {
+        // (Esc: nothing is kept, and nothing is said)
+        return;
+    }
+    let Some(Done { png, page, history, scale }) = done else {
+        crate::sound::play(crate::sound::Sound::Error);
+        crate::notify("Skyshot", "The page could not be captured.");
+        return;
+    };
     let t0 = std::time::Instant::now();
     let copied = output::copy_png(&png);
     super::log(&format!("scroll: {} MB on the clipboard ({copied}) in {:.0} ms", png.len() / 1_000_000, t0.elapsed().as_secs_f64() * 1000.0));
@@ -116,31 +157,70 @@ pub fn finished(ptr: usize) {
             });
         }
     }
-    let Some(path) = output::target(false, "Screenshot", "png", 0) else {
-        // (the save dialog was cancelled: the page is on the clipboard, if it got there)
-        if copied {
-            // (the card in the corner, as after any capture)
-            super::thumb::show(page, scale, "Page copied");
-        } else {
-            crate::notify("Skyshot", "The page could not be copied, and was not saved.");
+    let filed = match output::place(false, "Screenshot", "png", 0) {
+        Ok(path) => {
+            let written = crate::config::write_safely(&path, &png);
+            super::log(&format!("scroll: file written ({written}) {:.0} ms after the capture ended", t0.elapsed().as_secs_f64() * 1000.0));
+            if written {
+                Filed::Written
+            } else {
+                // (the empty file that held the name)
+                if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
+                    let _ = std::fs::remove_file(&path);
+                }
+                Filed::Failed
+            }
         }
-        return;
+        Err(output::Unplaced::Cancelled) => Filed::Cancelled,
+        Err(output::Unplaced::NoDialog) => Filed::NoDialog,
+        Err(output::Unplaced::Unavailable(dir)) => {
+            output::unavailable(&dir);
+            Filed::Unavailable
+        }
     };
-    let written = crate::config::write_safely(&path, &png);
-    super::log(&format!("scroll: file written {:.0} ms after the capture ended", t0.elapsed().as_secs_f64() * 1000.0));
-    if written {
-        // (a page cut at the height limit, or stopped early, says so: else it looks like a
-        // fault. Short, to fit the card's strip; the card's own button copies it again.)
-        let part = PART.swap(false, Ordering::SeqCst);
-        let cut = CUT.swap(false, Ordering::SeqCst);
-        let stopped = STOPPED.swap(false, Ordering::SeqCst);
-        let title = if cut || stopped || part { "Part saved" } else { "Page saved" };
-        // (the card in the corner, as after any capture: the page, and what to do with it next)
-        super::thumb::show(page, scale, title);
-    } else if copied {
-        crate::notify("Skyshot", "The page was copied, but could not be saved.");
-    } else {
-        crate::notify("Skyshot", "The page could not be copied or saved.");
+    // (a page cut at the height limit, or stopped early, says so: else it looks like a fault)
+    let part = [&PART, &CUT, &STOPPED].map(|f| f.swap(false, Ordering::SeqCst)).contains(&true);
+    crate::sound::play(if copied || matches!(filed, Filed::Written) { crate::sound::Sound::Shutter } else { crate::sound::Sound::Error });
+    let (card, note) = told(copied, filed, part);
+    super::log(&format!("scroll: copied {copied}, file {filed:?}, a part {part}: the card says {card:?}"));
+    if let Some(note) = note {
+        crate::notify("Skyshot", note);
+    }
+    // (the card in the corner, as after any capture: the page, and what to do with it next)
+    if let Some(card) = card {
+        super::thumb::show(page, scale, card);
+    }
+}
+
+/// What became of the page's file.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Filed {
+    Written,
+    /// The save dialog was cancelled.
+    Cancelled,
+    /// The save dialog could not be shown: nothing was chosen.
+    NoDialog,
+    /// It could not be written.
+    Failed,
+    /// A portable copy's own folder cannot be made (that was said already).
+    Unavailable,
+}
+
+/// What is shown once the page went out (`part`: it is not the whole page): the words of its
+/// card (None: no card), and a note. The page is never let go before it is on the clipboard
+/// or in a file: when neither took it, its card keeps it, with Copy and Save to try again,
+/// and says what failed. (Short, to fit the card's strip.) The same as on Windows.
+fn told(copied: bool, filed: Filed, part: bool) -> (Option<&'static str>, Option<&'static str>) {
+    match (copied, filed) {
+        (_, Filed::Written) => (Some(if part { "Part saved" } else { "Page saved" }), None),
+        // (the page is on the clipboard, if not in a file)
+        (true, Filed::Cancelled | Filed::NoDialog) => (Some(if part { "Part copied" } else { "Page copied" }), None),
+        (true, Filed::Failed) => (None, Some("The page was copied, but could not be saved.")),
+        (true, Filed::Unavailable) => (None, None),
+        // (neither: the card keeps it)
+        (false, Filed::Cancelled) => (Some("Could not copy"), None),
+        (false, Filed::NoDialog | Filed::Failed) => (Some("Could not save"), Some("The page could not be copied or saved. It is still on its card: try Copy or Save again.")),
+        (false, Filed::Unavailable) => (Some("Could not save"), None),
     }
 }
 
@@ -162,6 +242,7 @@ pub fn test_finish() {
     let page = Image { w, h, px };
     let Some(png) = output::encode_png_at(&page, 200) else { return };
     let history = png.len() <= crate::history::MAX_IMAGE_BYTES;
+    ACTIVE.store(true, Ordering::SeqCst);
     finished(Box::into_raw(Box::new(Done { png, page, history, scale: 2.0 })) as usize);
     super::later(1.0, || {
         let (shown, open, label) = super::thumb::test_state();
@@ -236,160 +317,133 @@ fn esc_down() -> bool {
     unsafe { CGEventSourceKeyState(0, 53) }
 }
 
-/// Scrolls the page down a little and returns its picture once it has come to rest.
-fn step(x: f64, y: f64, w: f64, h: f64, by: i32) -> Option<Vec<u8>> {
-    // The wheel goes to the window under the pointer, so the pointer is put back over the page
-    // every time.
-    park(x + w / 2.0, y + h / 2.0);
-    wheel(x + w / 2.0, y + h / 2.0, by);
-    // Smooth scrolling has settled when two pictures in a row are (all but) the same.
-    // (at most three looks: a page with something that never stops moving, a spinner or a
-    // film, must not hold every step up)
-    std::thread::sleep(Duration::from_millis(120));
-    let (pw, _, mut cur) = capture_points(x, y, w, h)?;
-    for _ in 0..3 {
-        std::thread::sleep(Duration::from_millis(50));
-        let again = capture_points(x, y, w, h)?.2;
-        let done = settled(&again, &cur, pw as usize);
-        cur = again;
-        if done {
-            break;
-        }
-    }
-    Some(cur)
+/// How many points the wheel is turned for so many notches (down the page; up when negative).
+fn points(notches: i32) -> i32 {
+    notches.saturating_mul(NOTCH_PT)
 }
 
-fn run(x: f64, y: f64, w: f64, h: f64) -> Option<Image> {
+/// The page under the area and the user, for `hand::auto`, on the capture's own thread.
+struct Wheel {
+    /// The middle of the area (points): where the pointer is kept, so that the wheel goes to
+    /// the window there.
+    middle: (f64, f64),
+    lens: Lens,
+    /// The first picture, taken to learn its size in pixels: it is the first one `auto` asks
+    /// for.
+    first: Option<Vec<u8>>,
+    /// The area's pixels to the point, known with the first picture.
+    scale: f64,
+}
+
+impl hand::Pager for Wheel {
+    fn wheel(&mut self, notches: i32) {
+        // The wheel goes to the window under the pointer, so the pointer is put back over the
+        // page every time.
+        let (x, y) = self.middle;
+        park(x, y);
+        wheel(x, y, points(notches));
+    }
+
+    fn wait(&mut self, ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+
+    fn grab(&mut self) -> Option<Vec<u8>> {
+        if let Some(first) = self.first.take() {
+            return Some(first);
+        }
+        self.lens.shoot().map(|(_, _, px)| px)
+    }
+
+    fn stops(&mut self) -> Option<&'static str> {
+        user_stops(self.middle.0, self.middle.1)
+    }
+
+    fn log(&mut self, line: &str) {
+        super::log(line);
+    }
+
+    /// The wheel is posted in points, a notch being `NOTCH_PT` of them: a page that follows
+    /// it to the point moves so many rows.
+    fn px_per_notch(&self) -> Option<f64> {
+        Some(points(1) as f64 * self.scale)
+    }
+
+    fn keeps_unjoined(&self) -> bool {
+        unjoined_dir().is_some()
+    }
+
+    fn unjoined(&mut self, prev: &[u8], cur: &[u8], w: usize, h: usize) {
+        keep_unjoined(prev, cur, w, h);
+    }
+}
+
+/// Where the two pictures of a step that could not be joined are kept: in a test with
+/// `SKYSHOT_OUT_DIR` only (an ordinary run never keeps a picture of the screen for this).
+pub(super) fn unjoined_dir() -> Option<std::path::PathBuf> {
+    super::test_env("SKYSHOT_OUT_DIR").map(std::path::PathBuf::from)
+}
+
+/// Keeps the picture joined last and the one that could not be joined to it, as PNGs to the
+/// byte (`unjoined-N-prev.png`, `unjoined-N-cur.png`), for replaying the step without the
+/// screen (ui/hand.rs `replay_an_unjoined_step`).
+pub(super) fn keep_unjoined(prev: &[u8], cur: &[u8], w: usize, h: usize) {
+    static KEPT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let Some(dir) = unjoined_dir() else { return };
+    let n = KEPT.fetch_add(1, Ordering::SeqCst);
+    for (name, px) in [("prev", prev), ("cur", cur)] {
+        let path = dir.join(format!("unjoined-{n}-{name}.png"));
+        let img = Image { w: w as u32, h: h as u32, px: px.to_vec() };
+        let ok = output::encode_png_at(&img, 100).map(|d| std::fs::write(&path, d).is_ok()).unwrap_or(false);
+        super::log(&format!("scroll: kept the step that could not be joined, its {name} picture: {} ({ok})", path.display()));
+    }
+}
+
+/// The automatic capture of an area `w` points wide, through its page: the real one
+/// (`Wheel`), or the test's own (wholetest.rs).
+pub(super) fn run(w: f64, p: &mut (impl hand::Pager + Area)) -> Option<Image> {
     // Let the overlay leave the screen, then park the pointer over the page: the wheel goes to
     // the window under it.
     std::thread::sleep(Duration::from_millis(300));
-    park(x + w / 2.0, y + h / 2.0);
+    p.ready();
     std::thread::sleep(Duration::from_millis(120));
-
-    let (pw, ph, mut prev) = capture_points(x, y, w, h)?;
+    // (the first picture says how many pixels the area has: it is the first one joined)
+    let (pw, ph, first) = p.lens().shoot()?;
+    super::log(&format!("scroll: the area is looked at {}", p.lens().depth().words()));
     let (wu, hu) = (pw as usize, ph as usize);
-    let row = wu * 4;
     let scale = pw as f64 / w;
-    // (two thirds of the area at a time: few pictures, and two in a row still overlap enough
-    // to be lined up)
-    let by = ((h * 0.66) as i32).clamp(60, 800);
-    // The bottom edge of the area (a window's rounded corners, a bar that stays at the bottom)
-    // is kept back while the page moves and added once, at the very end. How high it is shows
-    // in the first two pictures: the rows at the bottom that did not move.
-    let mut bottom = ((24.0 * scale) as usize).min(hu / 4);
-    let mut out: Vec<u8> = Vec::new();
-    let mut prev_bands = row_bands(&prev, wu, hu);
-    // (a scroll bar is at most this wide)
-    let gap = (18.0 * scale) as usize;
-    // How wide the still sides were in the last step, the width they had in most steps, the
-    // last picture in which each stood still, and where the rows of the last step begin.
-    let mut sides = (0usize, 0usize);
-    let mut steady = (0usize, 0usize);
-    let mut seen: (std::collections::HashMap<usize, u32>, std::collections::HashMap<usize, u32>) = Default::default();
-    let mut still: (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
-    let mut last_at = 0usize;
+    p.set_first(first, scale);
+    let max_rows = ((MAX_HEIGHT * scale) as usize).min(MAX_BYTES / (wu * 4).max(1));
+    // The pictures are joined by the code that joins them when the page is scrolled by hand
+    // (ui/hand.rs `Joiner`): the bottom edge of the area (a window's rounded corners, a bar
+    // that stays at the bottom) is kept back while the page moves and added once, at the very
+    // end; what stands still at the sides shows once, at the top.
+    let page = hand::auto(p, wu, hu, scale as f32, max_rows, MAX_STEPS)?;
+    PART.store(page.part, Ordering::SeqCst);
+    CUT.store(page.cut, Ordering::SeqCst);
+    STOPPED.store(page.stopped, Ordering::SeqCst);
+    Some(Image { w: pw as u32, h: page.rows as u32, px: page.px })
+}
 
-    for i in 0..MAX_STEPS {
-        // (the first look comes after the pointer was put in place)
-        if let Some(why) = user_stops(x + w / 2.0, y + h / 2.0) {
-            super::log(&format!("scroll: stopped by {why}"));
-            STOPPED.store(true, Ordering::SeqCst);
-            break;
-        }
-        if out.len() / row >= ((MAX_HEIGHT * scale) as usize).min(MAX_BYTES / row) {
-            super::log("scroll: stopped at the height limit");
-            CUT.store(true, Ordering::SeqCst);
-            break;
-        }
-        let t_step = std::time::Instant::now();
-        let mut cur = step(x, y, w, h, by)?;
-        if cur.len() != prev.len() {
-            break;
-        }
-        let t_shot = t_step.elapsed();
-        if settled(&cur, &prev, wu) {
-            // Nothing moved. Before calling it the end of the page, try once more: the pointer
-            // may have been moved off the page in the meantime.
-            cur = step(x, y, w, h, by)?;
-            if cur.len() != prev.len() || settled(&cur, &prev, wu) {
-                super::log("scroll: nothing moved twice: the end of the page");
-                break;
-            }
-        }
-        let cur_bands = row_bands(&cur, wu, hu);
-        if i == 0 {
-            bottom = bottom.max(still_bottom(&prev_bands, &cur_bands).min(hu / 3));
-            out = prev[..(hu - bottom) * row].to_vec();
-            last_at = out.len();
-        }
-        let moved = shift_bands(&prev_bands, &cur_bands, bottom, (by as f64 * scale).round() as usize);
-        super::log(&format!("scroll: step by {by} pt, picture {wu}x{hu}, bottom {bottom} px, content moved {moved:?} px ({:.0} ms to scroll and settle, {:.0} ms in all)", t_shot.as_secs_f64() * 1000.0, t_step.elapsed().as_secs_f64() * 1000.0));
-        // (in test mode only: the two pictures that would not line up, for looking into it; a
-        // log of an ordinary run never holds a picture of the screen)
-        if moved.is_none() && super::test_mode() {
-            for (name, px) in [("scroll-a.png", &prev), ("scroll-b.png", &cur)] {
-                let img = Image { w: pw as u32, h: ph as u32, px: px.clone() };
-                let _ = std::fs::write(output::pictures_dir().join(name), output::encode_png(&img).unwrap_or_default());
-            }
-        }
-        let Some(d) = moved else {
-            super::log("scroll: the pictures did not line up: stopped, the part so far is kept");
-            PART.store(true, Ordering::SeqCst);
-            break;
-        };
-        // The last d rows of the new picture (above its bottom edge) are new. What stands
-        // still at their sides was already shown at the top: there it is left plain.
-        let content = hu - bottom;
-        let at = out.len();
-        out.extend_from_slice(&cur[(content - d) * row..content * row]);
-        let (left, right) = still_sides(&prev, &cur, wu, content, gap);
-        paint_sides(&cur, &mut out[at..], wu, content, left, right);
-        // A sidebar that only comes to rest after the first steps (it scrolls with the page
-        // until it sticks) was caught on its way by the step before, and would show a second
-        // time there. Now that it stands still, it is left plain in those rows too.
-        if left > sides.0 || right > sides.1 {
-            paint_sides(&cur, &mut out[last_at..at], wu, content, left.max(sides.0), right.max(sides.1));
-        }
-        // And one that stood still and now leaves (pushed up at the end of the page) is not
-        // shown again on its way out.
-        match &still.0 {
-            Some(pic) if left + 2 < steady.0 => clear_leaving_side(pic, &cur, &mut out[at..], wu, content, d, left, steady.0),
-            _ => {}
-        }
-        match &still.1 {
-            Some(pic) if right + 2 < steady.1 => clear_leaving_side(pic, &cur, &mut out[at..], wu, content, d, wu - steady.1, wu - right),
-            _ => {}
-        }
-        super::log(&format!("scroll: still sides {left} and {right} px (settled at {} and {})", steady.0, steady.1));
-        // (the width a side had in most steps: here and there a step finds a wider one by
-        // chance, where the page beside it was blank)
-        for (width, seen, usual) in [(left, &mut seen.0, &mut steady.0), (right, &mut seen.1, &mut steady.1)] {
-            if width > 0 {
-                *seen.entry(width / 4).or_insert(0u32) += 1;
-                let most = seen.iter().max_by_key(|(k, n)| (**n, **k)).map(|(k, _)| *k).unwrap_or(0);
-                if most == width / 4 {
-                    *usual = width;
-                }
-            }
-        }
-        // (the last picture in which each side stood still at its usual width)
-        if left > 0 && left + 2 >= steady.0 {
-            still.0 = Some(cur.clone());
-        }
-        if right > 0 && right + 2 >= steady.1 {
-            still.1 = Some(cur.clone());
-        }
-        sides = (left, right);
-        last_at = at;
-        prev = cur;
-        prev_bands = cur_bands;
+/// What `run` needs of a page besides `hand::Pager`: the lens on its area, a place for the
+/// first picture, and a moment to get ready (the pointer put over the real page).
+pub(super) trait Area {
+    fn lens(&mut self) -> &mut Lens;
+    /// The first picture, and the area's pixels to the point.
+    fn set_first(&mut self, first: Vec<u8>, scale: f64);
+    fn ready(&mut self) {}
+}
+
+impl Area for Wheel {
+    fn lens(&mut self) -> &mut Lens {
+        &mut self.lens
     }
-    if out.is_empty() {
-        out = prev[..(hu - bottom) * row].to_vec();
+    fn set_first(&mut self, first: Vec<u8>, scale: f64) {
+        (self.first, self.scale) = (Some(first), scale);
     }
-    out.extend_from_slice(&prev[(hu - bottom) * row..]);
-    let total_h = out.len() / row;
-    Some(Image { w: pw as u32, h: total_h as u32, px: out })
+    fn ready(&mut self) {
+        park(self.middle.0, self.middle.1);
+    }
 }
 
 /// For the tests: what `user_stops` says with the pointer where it is and the capture's middle
@@ -397,4 +451,151 @@ fn run(x: f64, y: f64, w: f64, h: f64) -> Option<Image> {
 pub fn test_stops(d: f64) -> Option<&'static str> {
     let (mx, my) = super::capture::mouse();
     user_stops(mx + d, my)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A page made up for the automatic capture on a Mac: `w` px wide, its rows no two alike,
+    /// under an area `h` px high, which the wheel moves as a Mac's does: by its points, at
+    /// `k` pixels to the point (`points`). `fail`: from which look on the screen gives no
+    /// picture.
+    struct Made {
+        w: usize,
+        h: usize,
+        rows: usize,
+        k: f64,
+        at: usize,
+        looks: usize,
+        fail: Option<usize>,
+        /// What `auto` logged, and the steps it could not join (kept when `keep`).
+        said: Vec<String>,
+        keep: bool,
+        unjoined: Vec<(Vec<u8>, Vec<u8>)>,
+        /// From this look on the page shows something else altogether.
+        other: Option<usize>,
+    }
+
+    fn made(w: usize, h: usize, rows: usize, k: f64) -> Made {
+        Made { w, h, rows, k, at: 0, looks: 0, fail: None, said: vec![], keep: false, unjoined: vec![], other: None }
+    }
+
+    fn row_px(w: usize, y: usize) -> Vec<u8> {
+        (0..w)
+            .flat_map(|x| {
+                let v = (y as u32).wrapping_mul(2_654_435_761).wrapping_add((x as u32 / 7).wrapping_mul(40_503)) >> 8;
+                [v as u8, (v >> 8) as u8, (v >> 16) as u8, 255]
+            })
+            .collect()
+    }
+
+    impl hand::Pager for Made {
+        fn wheel(&mut self, notches: i32) {
+            let to = self.at as f64 + points(notches) as f64 * self.k;
+            self.at = to.clamp(0.0, (self.rows - self.h) as f64) as usize;
+        }
+        fn wait(&mut self, _ms: u64) {}
+        fn grab(&mut self) -> Option<Vec<u8>> {
+            self.looks += 1;
+            if self.fail.is_some_and(|f| self.looks > f) {
+                return None;
+            }
+            let from = if self.other.is_some_and(|o| self.looks > o) { 100_000 } else { 0 };
+            Some((from + self.at..from + self.at + self.h).flat_map(|y| row_px(self.w, y)).collect())
+        }
+        fn stops(&mut self) -> Option<&'static str> {
+            None
+        }
+        fn log(&mut self, line: &str) {
+            self.said.push(line.into());
+        }
+        fn px_per_notch(&self) -> Option<f64> {
+            Some(points(1) as f64 * self.k)
+        }
+        fn keeps_unjoined(&self) -> bool {
+            self.keep
+        }
+        fn unjoined(&mut self, prev: &[u8], cur: &[u8], _w: usize, _h: usize) {
+            self.unjoined.push((prev.to_vec(), cur.to_vec()));
+        }
+    }
+
+    #[test]
+    fn the_first_step_expects_the_macs_own_notch_and_a_step_not_joined_is_kept() {
+        let (w, h, k) = (200, 240, 2.0);
+        let mut p = made(w, h, h * 4, k);
+        hand::auto(&mut p, w, h, k as f32, 60_000, MAX_STEPS).expect("a page");
+        let first = p.said.iter().find(|l| l.contains("expected")).expect("a step was logged");
+        assert!(first.contains("1 notch(es)") && first.contains(&format!("expected {} px", NOTCH_PT * 2)), "{first}");
+        assert!(p.unjoined.is_empty(), "nothing kept unless asked");
+        // (the page turns into another after the first look: the step cannot be joined, and
+        // its two pictures are handed over)
+        let mut p = Made { keep: true, other: Some(1), ..made(w, h, h * 4, k) };
+        let page = hand::auto(&mut p, w, h, k as f32, 60_000, MAX_STEPS).expect("the part so far");
+        assert!(page.part && page.rows == h);
+        assert_eq!(p.unjoined.len(), 1);
+        let (prev, cur) = &p.unjoined[0];
+        assert!(*prev == page.px && cur.len() == prev.len() && cur != prev, "the picture joined last, and the one that was not");
+    }
+
+    #[test]
+    fn a_notch_of_the_macs_wheel_joins_the_smallest_area_whole() {
+        // (the smallest area there may be, 60 by 120 points, and a larger one; at 100 % and on
+        // a Retina screen)
+        for (wp, hp) in [(60.0, 120.0), (400.0, 300.0)] {
+            for k in [1.0, 2.0] {
+                let (w, h) = ((wp * k) as usize, (hp * k) as usize);
+                let rows = h * 5 + 37;
+                let mut p = made(w, h, rows, k);
+                let page = hand::auto(&mut p, w, h, k as f32, 60_000, MAX_STEPS).expect("a first picture");
+                assert!(!page.part && !page.cut && !page.stopped, "{wp} x {hp} at {k}: to the end of the page");
+                assert_eq!(page.rows, rows, "{wp} x {hp} at {k}: as tall as the page");
+                let want: Vec<u8> = (0..rows).flat_map(|y| row_px(w, y)).collect();
+                assert!(page.px == want, "{wp} x {hp} at {k}: the page itself, no row twice, none missing");
+            }
+        }
+        assert_eq!(points(3), 3 * NOTCH_PT);
+        assert_eq!(points(-2), -2 * NOTCH_PT, "back up the page");
+    }
+
+    #[test]
+    fn a_look_that_fails_on_the_way_keeps_the_page_so_far() {
+        let (w, h, k) = (200, 240, 2.0);
+        let mut p = Made { fail: Some(9), ..made(w, h, h * 6, k) };
+        let page = hand::auto(&mut p, w, h, k as f32, 60_000, MAX_STEPS).expect("the page so far");
+        assert!(page.part && page.rows > h, "kept as a part: {} rows", page.rows);
+        let want: Vec<u8> = (0..page.rows).flat_map(|y| row_px(w, y)).collect();
+        assert!(page.px == want, "what was joined is the page's top");
+        // (no first picture at all: nothing)
+        let mut none = Made { fail: Some(0), ..made(w, h, h * 6, k) };
+        assert!(hand::auto(&mut none, w, h, k as f32, 60_000, MAX_STEPS).is_none());
+    }
+
+    /// The page goes to the clipboard and to a file: every way each of them can come out. It
+    /// is let go only once one of them took it; else its card keeps it, with Copy and Save,
+    /// and says what failed (review 08, as on Windows).
+    #[test]
+    fn a_page_neither_copied_nor_saved_stays_on_its_card_on_a_mac() {
+        use Filed::*;
+        for part in [false, true] {
+            for copied in [true, false] {
+                for filed in [Written, Cancelled, NoDialog, Failed, Unavailable] {
+                    let (card, note) = told(copied, filed, part);
+                    if !(copied || filed == Written) {
+                        let card = card.expect("the card keeps the page");
+                        assert!(crate::ui::thumb::failed(card), "{filed:?}: {card} says it failed");
+                        assert!(!card.contains("copied"));
+                    }
+                    if filed == Written {
+                        assert_eq!(card, Some(if part { "Part saved" } else { "Page saved" }));
+                    }
+                    assert!(copied || filed == Written || card.is_some() || note.is_some());
+                }
+            }
+            assert_eq!(told(true, Cancelled, part).0, Some(if part { "Part copied" } else { "Page copied" }));
+            assert_eq!(told(false, Cancelled, part), (Some("Could not copy"), None));
+            assert_eq!(told(false, Failed, part).0, Some("Could not save"));
+        }
+    }
 }

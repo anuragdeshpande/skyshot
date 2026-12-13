@@ -70,11 +70,17 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
+    /// The pictures of the three presets in Settings > Presets (ui/settings.rs): the same
+    /// pictures, each drawn with its preset's own look, kept apart from the welcome's (the
+    /// two windows can be open together).
+    static PRESETS: RefCell<State> = RefCell::new(State::default());
 }
+
+type Kept = &'static std::thread::LocalKey<RefCell<State>>;
 
 /// A made-up screen of w x h pixels: a wallpaper and one window of an app with a list at its
 /// side, a heading, a few lines and two pictures. Nothing of a real screen is ever in it.
-fn desktop(w: i32, h: i32) -> Vec<u8> {
+pub(crate) fn desktop(w: i32, h: i32) -> Vec<u8> {
     let mut px = vec![255u8; (w * h * 4) as usize];
     // (the wallpaper: from a deep blue at the top left to a violet at the bottom right)
     let (a, b) = ([0x1d, 0x3f, 0x8f], [0x8a, 0x5c, 0xc8]);
@@ -122,6 +128,26 @@ fn desktop(w: i32, h: i32) -> Vec<u8> {
     px
 }
 
+/// The made-up screen of w x h pixels, kept by its size (the presets' three pictures are of one
+/// size, or two a pixel apart: made anew for each it was a fifth of the time each took).
+fn page(w: i32, h: i32) -> Vec<u8> {
+    thread_local! {
+        static PAGES: RefCell<Vec<((i32, i32), std::rc::Rc<Vec<u8>>)>> = const { RefCell::new(Vec::new()) };
+    }
+    PAGES.with(|p| {
+        let mut p = p.borrow_mut();
+        if let Some((_, px)) = p.iter().find(|(k, _)| *k == (w, h)) {
+            return px.as_ref().clone();
+        }
+        let px = std::rc::Rc::new(desktop(w, h));
+        if p.len() >= 3 {
+            p.remove(0);
+        }
+        p.push(((w, h), px.clone()));
+        px.as_ref().clone()
+    })
+}
+
 /// The overlay of picture `which` (as `config.capture_menu`) for a tile of that size, and the
 /// made-up pointer's way: from where the area was let go to the command it lights.
 fn build(which: u8, key: Key, animate: bool) -> (Overlay, (i32, i32), (i32, i32)) {
@@ -141,7 +167,7 @@ fn build(which: u8, key: Key, animate: bool) -> (Overlay, (i32, i32), (i32, i32)
     let p = |v: f32| (v * scale).round() as i32;
     let sel = R { l: p(l), t: p(t), r: p(r), b: p(b) };
     let from = (sel.r, sel.b);
-    let shot = Shot { x: 0, y: 0, w: fw, h: fh, px: desktop(fw, fh) };
+    let shot = Shot { x: 0, y: 0, w: fw, h: fh, px: page(fw, fh) };
     let ov = Overlay::preview(shot, scale, sel, from, which, key.look, animate);
     // (with the favourite under the pointer, the ring's is lit where the pointer is already)
     let to = match which {
@@ -220,13 +246,79 @@ fn step(l: &mut Live, s: f32) -> (Option<Pixmap>, bool) {
 /// Draws picture `which` (0 the toolbar, 1 one ring, 2 two rings) into the rectangle (whole
 /// pixels) with rounded corners; `s` is the display scaling.
 pub fn show(pm: &mut PixmapMut, which: u8, x: i32, y: i32, w: i32, h: i32, r: f32, s: f32) {
+    // (the pictures show the menu at its own size, whatever size is chosen for it: they are
+    // small pictures of a fixed size, and the welcome does not offer the size)
+    show_in(&STATE, pm, which, radial::Look { size: 1.0, ..radial::look() }, x, y, w, h, r, s)
+}
+
+/// The picture of the preset whose menu is `which` (each preset has its own kind of menu),
+/// drawn with the preset's own `look`, its size too.
+pub fn show_preset(pm: &mut PixmapMut, which: u8, look: radial::Look, x: i32, y: i32, w: i32, h: i32, r: f32, s: f32) {
+    show_in(&PRESETS, pm, which, look, x, y, w, h, r, s)
+}
+
+/// Settings tells which preset's tile the pointer is on, each time it draws them: the one it
+/// came onto plays (its menu opens, the pointer goes to a command).
+pub fn point_preset(hover: Option<u8>) {
+    let before = PRESETS.with(|st| st.borrow_mut().seen.replace(Seen { hover, chosen: 0, time: 0.0, look: radial::Look::default() }));
+    if let Some(h) = hover.filter(|h| before.map(|b| b.hover != Some(*h)).unwrap_or(true)) {
+        if !reduced() {
+            PRESETS.with(|st| st.borrow_mut().want = Some(h.min(2)));
+        }
+    }
+}
+
+/// Makes the picture of preset `which` (see `show_preset`) for a tile w x h when it is not
+/// kept yet, so that the frame that first shows it need not: true when one was made. (Each
+/// took 5 to 10 ms, and the first frame of the Presets tab made all three.)
+pub fn warm_preset(which: u8, look: radial::Look, w: i32, h: i32, s: f32) -> bool {
+    if w < 8 || h < 8 || which > 2 {
+        return false;
+    }
+    let key = Key { w, h, theme: theme(), look };
+    PRESETS.with(|st| {
+        let Ok(mut st) = st.try_borrow_mut() else { return false };
+        let i = which as usize;
+        if st.stills[i].as_ref().map(|(k, _)| *k == key).unwrap_or(false) {
+            return false;
+        }
+        st.stills[i] = still(which, key, s).map(|p| (key, p));
+        true
+    })
+}
+
+/// True while a preset's picture moves or is about to.
+pub fn presets_moving() -> bool {
+    PRESETS.with(|st| st.try_borrow().map(|st| st.live.is_some() || st.want.is_some()).unwrap_or(false))
+}
+
+/// Settings shows another tab: a picture that plays stops there (it moves only while its
+/// tile is drawn, and would otherwise count as moving for ever, and the window give frames for
+/// it). The pictures made are kept; one pointed at again plays again.
+pub fn presets_rest() {
+    PRESETS.with(|st| {
+        if let Ok(mut st) = st.try_borrow_mut() {
+            (st.live, st.want, st.seen) = (None, None, None);
+        }
+    });
+}
+
+/// Settings is gone: nothing of the presets' pictures is kept.
+pub fn presets_leave() {
+    PRESETS.with(|st| {
+        if let Ok(mut st) = st.try_borrow_mut() {
+            *st = State::default();
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_in(kept: Kept, pm: &mut PixmapMut, which: u8, look: radial::Look, x: i32, y: i32, w: i32, h: i32, r: f32, s: f32) {
     if w < 8 || h < 8 || which > 2 {
         return;
     }
-    // (the pictures show the menu at its own size, whatever size is chosen for it: they are
-    // small pictures of a fixed size, and the welcome does not offer the size)
-    let key = Key { w, h, theme: theme(), look: radial::Look { size: 1.0, ..radial::look() } };
-    STATE.with(|st| {
+    let key = Key { w, h, theme: theme(), look };
+    kept.with(|st| {
         let mut st = st.borrow_mut();
         let i = which as usize;
         // (asked to move: it starts here, where its size is known; and one that moves starts
@@ -394,6 +486,7 @@ mod tests {
     /// asked for.
     #[test]
     fn a_moving_picture_comes_to_rest() {
+        let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let k = key(radial::Look::default());
         for which in 0..3 {
             // (nothing glides, and it began long ago: every part of its motion is over)

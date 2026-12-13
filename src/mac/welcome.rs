@@ -30,6 +30,8 @@ struct Win {
     last: Instant,
     /// How far the window has faded in, 0 to 1.
     shown: f32,
+    /// How far down (points) the window stands while it rises into place as it fades in.
+    risen: f64,
     /// The picture before the step changed, how far the new one has come over it, and the
     /// direction of travel (1 forward, -1 back).
     old: Option<Vec<u8>>,
@@ -180,6 +182,12 @@ impl Win {
         unsafe {
             let _: () = msg_send![&*self.surface.win, setAlphaValue: anim::ease_out(self.shown) as f64];
         }
+        // (it rises 10 points into place as it fades in, as on Windows)
+        let rise = (1.0 - anim::ease_out(self.shown) as f64) * 10.0;
+        if (rise - self.risen).abs() > 0.01 {
+            self.surface.shift(0.0, rise - self.risen);
+            self.risen = rise;
+        }
         self.surface.invalidate(None);
         if moving && !self.ticking {
             super::start_timer(super::Timer::WelcomeFrame, 0.015);
@@ -255,6 +263,7 @@ pub fn is_open() -> bool {
 /// `page`: after a restart for a permission, the permissions step). Open already, it comes to
 /// the front.
 pub fn open(page: usize) {
+    super::settings::sync_motion();
     if is_open() {
         WIN.with(|c| {
             if let Ok(g) = c.try_borrow() {
@@ -282,7 +291,7 @@ pub fn open(page: usize) {
         view.pop[i] = if view.access[i] == Access::Needs { 0.0 } else { 1.0 };
     }
     let shown = if anim::reduced() { 1.0 } else { 0.0 };
-    let mut w = Win { surface, bd: None, s: screen.scale as f32, view, last: Instant::now(), shown, old: None, cross: 1.0, dir: 1.0, ticking: false, trying: false, tried_open: false, try_at: Instant::now(), drag: None };
+    let mut w = Win { surface, bd: None, s: screen.scale as f32, view, last: Instant::now(), shown, risen: 0.0, old: None, cross: 1.0, dir: 1.0, ticking: false, trying: false, tried_open: false, try_at: Instant::now(), drag: None };
     w.take_backdrop();
     w.render();
     w.surface.show(true);
@@ -490,6 +499,16 @@ pub fn event(ev: Ev) {
                 w.surface.blit(dirty);
                 Act::None
             }
+            // (moved to a screen with another scaling: drawn anew at it, its glass too)
+            Ev::Rescale(k) => {
+                if w.surface.rescale(k) {
+                    w.s = k as f32;
+                    w.bd = w.surface.glass_behind(M as f64, W as f64, H as f64);
+                    w.old = None;
+                    w.render();
+                }
+                Act::None
+            }
             Ev::MouseDown(x, y) => {
                 // (the header moves the window; the × is left to its click)
                 let (dx, dy) = (x as f32 / w.s - M, y as f32 / w.s - M);
@@ -607,4 +626,15 @@ pub fn test_focus() -> Option<(Option<Item>, bool)> {
 /// For the tests: which step is showing, and whether the warning line is.
 pub fn test_state() -> Option<(usize, bool, [Access; 3])> {
     WIN.with(|c| c.borrow().as_ref().map(|w| (w.view.page, w.view.warn, w.view.access)))
+}
+
+/// For the live test: the window's buffer (px), its scale, and whether it has its glass.
+/// For the live test: the window's top (points from the top of the main screen) and how
+/// solid it is.
+pub fn test_place() -> Option<(f64, f64)> {
+    WIN.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|w| (super::fly::frame_of(&w.surface)[1], unsafe { objc2::msg_send![&*w.surface.win, alphaValue] }))))
+}
+
+pub fn test_size() -> Option<(i32, i32, f32, bool)> {
+    WIN.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|w| (w.surface.w, w.surface.h, w.s, w.bd.is_some()))))
 }

@@ -2,17 +2,25 @@
 //! the bottom right corner of the screen the mouse is on; it fades in, stays a few seconds
 //! (for as long as the pointer is over it) and fades out. Swiped to the right with the mouse,
 //! it slides off the screen and is gone. It never takes the keyboard and is never in a
-//! screenshot or a recording.
+//! screenshot or a recording: Windows keeps it out of captures, and where Windows refuses that,
+//! it steps aside (hidden) while the screen is taken, and its picture does not fly.
+//!
+//! When the place the picture was taken from is known (`fly_from`), the card does not just
+//! fade in: the picture flies from there into its place on the card, in a window of its own
+//! (`Fly`) that is only ever as large as the picture is at that moment, and the card grows in
+//! around it (ui/thumb.rs, "The way in").
 
 use crate::glass::{self, Layer};
 use crate::output::{self, Image};
 use crate::ui::note;
+use crate::ui::anim;
 use crate::ui::thumb::{self, Gesture, Item, Kind, View, EDGE, H, M, W};
 use crate::{capture, config, wide};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::mem::{size_of, zeroed};
 use std::ptr::null_mut;
-use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once};
 use std::time::Instant;
 use tiny_skia::Pixmap;
 use windows_sys::Win32::Foundation::*;
@@ -52,6 +60,98 @@ struct Thumb {
     settle: Option<(Instant, f32, bool)>,
     /// How far to the right of its place the window is now, in pixels.
     shown: i32,
+    /// The way in with a flight: when it began, and the flying picture until the card has
+    /// grown in around it.
+    enter: Option<Instant>,
+    fly: Option<Fly>,
+    /// How much of the card has grown in (0 to 1; 1 once it is there).
+    grown: f32,
+    /// Windows keeps it out of captures (`kept_out`); else it steps aside while the screen is
+    /// taken (`step_aside`).
+    excluded: bool,
+    /// Hidden for a moment: while the screen is taken, or while Mark up opens on its picture.
+    hidden: bool,
+}
+
+/// The picture on its way to the card: a window of its own, as large as the picture is at
+/// this moment with room for its shadow, moved and drawn anew each frame. It takes no clicks,
+/// never the keyboard, and is in no screenshot or recording.
+struct Fly {
+    hwnd: HWND,
+    layer: Layer,
+    sprite: thumb::Sprite,
+    path: thumb::Flight,
+    /// The room for the shadow, in pixels.
+    m: i32,
+    /// Asks for a frame each time the screen shows one.
+    _pacer: Pacer,
+}
+
+impl Drop for Fly {
+    fn drop(&mut self) {
+        unsafe {
+            DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+impl Fly {
+    /// Draws and places the picture as it is `e` milliseconds into the flight; once it has
+    /// landed it is `small`, pixel for pixel what the card shows under it.
+    fn frame(&mut self, e: f32, s: f32, small: &Pixmap) {
+        let r = self.path.at(e);
+        let landed = e >= thumb::FLY_MS as f32;
+        let (w, h) = if landed { (small.width() as i32, small.height() as i32) } else { ((r[2].round() as i32).clamp(1, self.layer.w - 2 * self.m), (r[3].round() as i32).clamp(1, self.layer.h - 2 * self.m)) };
+        let (x, y) = (r[0].round() as i32, r[1].round() as i32);
+        let (m, bw) = (self.m, self.layer.w);
+        let win = (w + 2 * m, h + 2 * m);
+        let shadow = thumb::fly_shadow(e);
+        if landed {
+            thumb::paint(self.layer.bytes(), bw, win, [m, m, w, h], small, if self.sprite.shaped { 0.0 } else { shadow }, s);
+        } else {
+            self.sprite.draw(self.layer.bytes(), bw, win, [m, m, w, h], shadow, s);
+        }
+        self.layer.present_part(self.hwnd, x - m, y - m, win.0, win.1, (thumb::fly_alpha(e) * 255.0) as u8);
+    }
+}
+
+const WM_FRAME: u32 = WM_APP + 3;
+
+/// Posts `WM_FRAME` to the card each time the screen has shown a frame, for as long as it
+/// lives (as the overlay's does: a timer is too coarse for a flight).
+struct Pacer {
+    stop: Arc<AtomicBool>,
+    pending: Arc<AtomicBool>,
+}
+
+impl Pacer {
+    fn start(hwnd: HWND) -> Pacer {
+        let (stop, pending) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (s, p, h) = (stop.clone(), pending.clone(), hwnd as isize);
+        std::thread::spawn(move || {
+            let born = Instant::now();
+            // (it ends with the flight; and by itself, should the card be gone without a word)
+            while !s.load(Ordering::Acquire) && born.elapsed().as_secs() < 5 {
+                let t = Instant::now();
+                let ok = unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() } >= 0;
+                if !ok || t.elapsed() < std::time::Duration::from_millis(2) {
+                    std::thread::sleep(std::time::Duration::from_micros(4166));
+                }
+                if !s.load(Ordering::Acquire) && !p.swap(true, Ordering::AcqRel) {
+                    unsafe {
+                        PostMessageW(h as HWND, WM_FRAME, 0, 0);
+                    }
+                }
+            }
+        });
+        Pacer { stop, pending }
+    }
+}
+
+impl Drop for Pacer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
 }
 
 struct Swipe {
@@ -68,12 +168,80 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 
 thread_local! {
     static THUMB: RefCell<Option<Thumb>> = const { RefCell::new(None) };
+    /// Where on the screen the picture of the next card was taken, and when that was said.
+    static FROM: Cell<Option<(Instant, [i32; 4])>> = const { Cell::new(None) };
+    /// The area of the recording that is running or was just made.
+    static FILM: Cell<Option<[i32; 4]>> = const { Cell::new(None) };
+    /// The frames of the way in so far (the flying picture and the card growing in): how
+    /// many, and how long they took to draw and show in all and at most, in milliseconds (for
+    /// the tests).
+    static FRAMES: Cell<(u32, f32, f32)> = const { Cell::new((0, 0.0, 0.0)) };
+    /// A test: the card is shown at this scale, without looking at the screen behind it.
+    static BLIND: Cell<Option<f32>> = const { Cell::new(None) };
+}
+
+/// Says where on the screen (x, y, w, h in pixels) the picture of the card that is shown next
+/// was taken: it flies in from there. Said just before the card is shown; a card shown
+/// without it, or later than a moment after, fades in where it stands.
+pub fn fly_from(x: i32, y: i32, w: i32, h: i32) {
+    FROM.with(|f| f.set(Some((Instant::now(), [x, y, w, h]))));
+}
+
+/// The area a recording that starts now is made of (left, top, right, bottom)...
+pub fn film_area(l: i32, t: i32, r: i32, b: i32) {
+    FILM.with(|f| f.set(Some([l, t, r - l, b - t])));
+}
+
+/// ...from which the card of that recording, shown next, flies in.
+pub fn fly_from_film() {
+    if let Some([x, y, w, h]) = FILM.with(|f| f.take()) {
+        fly_from(x, y, w, h);
+    }
 }
 
 impl Thumb {
     fn render(&mut self) {
         let (lw, lh) = (self.layer.w, self.layer.h);
         thumb::draw_of(self.layer.bytes(), lw, lh, self.s, &self.view, self.kind, self.bd.as_ref(), &self.small);
+        // (on its way in, only what has grown in around the picture so far)
+        if self.grown < 1.0 {
+            let (x, y) = thumb::slot(self.small.width(), self.small.height(), self.s);
+            let feather = 12.0 * self.s;
+            let r = thumb::reveal(self.grown, lw, lh, [x as f32, y as f32, self.small.width() as f32, self.small.height() as f32], feather);
+            thumb::mask(self.layer.bytes(), lw, lh, r, feather);
+        }
+    }
+
+    /// A frame of the way in; false once the card is there.
+    fn arrive(&mut self) -> bool {
+        let Some(t0) = self.enter else { return false };
+        let began = Instant::now();
+        let e = anim::since(t0).as_secs_f32() * 1000.0;
+        if e >= thumb::ENTER_MS as f32 {
+            // (there: the flying picture goes, the card under it shows the same pixels)
+            self.enter = None;
+            self.grown = 1.0;
+            self.render();
+            self.layer.present(self.hwnd, self.pos.0, self.pos.1, 255);
+            self.fly = None;
+            self.start = Instant::now() - std::time::Duration::from_millis(note::FADE_IN as u64);
+            return false;
+        }
+        if let Some(f) = self.fly.as_mut() {
+            f.frame(e, self.s, &self.small);
+        }
+        let k = thumb::grown(e);
+        if k > 0.0 {
+            self.grown = k;
+            self.render();
+            self.layer.present(self.hwnd, self.pos.0, self.pos.1, ((k * 2.0).min(1.0) * 255.0) as u8);
+        }
+        let ms = began.elapsed().as_secs_f32() * 1000.0;
+        FRAMES.with(|f| {
+            let (n, sum, max) = f.get();
+            f.set((n + 1, sum + ms, max.max(ms)));
+        });
+        true
     }
 
     fn item_at(&self, mx: i32, my: i32) -> Option<Item> {
@@ -88,6 +256,10 @@ impl Thumb {
     /// Shows the card where it is now and as see-through as it is now; false once it is over
     /// (faded out, or swiped off the screen).
     fn place(&mut self) -> bool {
+        if self.enter.is_some() {
+            self.arrive();
+            return true;
+        }
         // (under the pointer, or while it is swiped, it stays: its time starts again later)
         if (self.inside || self.swipe.is_some() || self.settle.is_some()) && self.start.elapsed().as_millis() > note::FADE_IN {
             self.start = Instant::now() - std::time::Duration::from_millis(note::FADE_IN as u64);
@@ -138,8 +310,11 @@ fn show_of(label: &str, img: Image, kind: Kind, file: Option<std::path::PathBuf>
     unsafe {
         let mut at: POINT = zeroed();
         GetCursorPos(&mut at);
-        let s = crate::scale_at(at.x, at.y);
-        let Some(small) = thumb::small_of(&img, s, clear) else { return };
+        let blind = BLIND.with(|b| b.get());
+        let s = blind.unwrap_or_else(|| crate::scale_at(at.x, at.y));
+        let from = FROM.with(|f| f.take()).filter(|(said, _)| said.elapsed().as_secs() < 3).map(|(_, r)| r.map(|v| v as f32));
+        let Some(full) = (if clear { crate::ui::pin::prepare_clear(&img) } else { crate::ui::pin::prepare(&img) }) else { return };
+        let Some(small) = thumb::small_from(&full, s) else { return };
         let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
         let (pw, ph, m) = ((W * s).round() as i32, (H * s).round() as i32, (M * s).round() as i32);
 
@@ -151,7 +326,7 @@ fn show_of(label: &str, img: Image, kind: Kind, file: Option<std::path::PathBuf>
         let (px, py) = (wa.right - edge - pw, wa.bottom - edge - ph);
         let (x, y) = (px - m, py - m);
 
-        let bd = capture::capture_rect(px, py, pw, ph, false).and_then(|shot| glass::backdrop(&shot.px, shot.w as usize, shot.h as usize, 0, 0, pw, ph));
+        let bd = blind.is_none().then(|| capture::capture_rect(px, py, pw, ph, false)).flatten().and_then(|shot| glass::backdrop(&shot.px, shot.w as usize, shot.h as usize, 0, 0, pw, ph));
 
         let hinst = GetModuleHandleW(null_mut());
         let class = wide("SkyshotThumb");
@@ -169,21 +344,134 @@ fn show_of(label: &str, img: Image, kind: Kind, file: Option<std::path::PathBuf>
             return;
         }
         // The thumbnail is never in a screenshot or a recording: the next capture, taken while
-        // it still shows, is of the screen without it. (The test switch lets a screen grab
-        // see it, to check its look.)
-        if std::env::var_os("SKYSHOT_SELFTEST_TOAST").is_none() {
-            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-        }
+        // it still shows, is of the screen without it. Where Windows refuses to keep it out,
+        // it steps aside while the screen is taken (`step_aside`), and its picture does not fly.
+        let excluded = kept_out(hwnd);
         let Some(layer) = Layer::new(ww, wh) else {
             DestroyWindow(hwnd);
             return;
         };
-        let mut t = Thumb { hwnd, layer, bd, s, pos: (x, y), area: wa, img, clear, small, view: View { label: label.to_string(), hover: None }, start: Instant::now(), tracking: false, inside: false, kind, file, press: None, swipe: None, settle: None, shown: 0 };
+        // The way in: the picture flies from where it was taken, when that is known and
+        // motion is not turned down; else the card fades in, as it always did.
+        super::fade::sample_motion();
+        let (sx, sy) = thumb::slot(small.width(), small.height(), s);
+        let to = [(x + sx) as f32, (y + sy) as f32, small.width() as f32, small.height() as f32];
+        let path = thumb::flight(from, (img.w, img.h), to, anim::reduced() || crate::test_env("SKYSHOT_FLIGHT_REDUCED").is_some());
+        let fly = path.filter(|_| excluded).and_then(|path| fly_window(hinst, hwnd, path, thumb::Sprite::new(full, small.width(), clear), s));
+        let flies = fly.is_some();
+        let mut t = Thumb { hwnd, layer, bd, s, pos: (x, y), area: wa, img, clear, small, view: View { label: label.to_string(), hover: None }, start: Instant::now(), tracking: false, inside: false, kind, file, press: None, swipe: None, settle: None, shown: 0, enter: None, fly, grown: if flies { 0.0 } else { 1.0 }, excluded, hidden: false };
         t.render();
         t.layer.present(hwnd, x, y, 0);
-        THUMB.with(|c| *c.borrow_mut() = Some(t));
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if let Some(f) = t.fly.as_mut() {
+            // (its first frame lies exactly on what it is a picture of; then it sets off)
+            f.frame(0.0, s, &t.small);
+            ShowWindow(f.hwnd, SW_SHOWNOACTIVATE);
+            FRAMES.with(|f| f.set((0, 0.0, 0.0)));
+            t.enter = Some(anim::now());
+        }
+        THUMB.with(|c| *c.borrow_mut() = Some(t));
         SetTimer(hwnd, 1, 16, None);
+    }
+}
+
+/// The window of the flying picture, over the card `card`, as large as it is at the start.
+unsafe fn fly_window(hinst: HINSTANCE, card: HWND, path: thumb::Flight, sprite: thumb::Sprite, s: f32) -> Option<Fly> {
+    let m = (thumb::FLY_M * s).ceil() as i32;
+    let layer = Layer::new(path.from[2].ceil() as i32 + 1 + 2 * m, path.from[3].ceil() as i32 + 1 + 2 * m)?;
+    let class = wide("SkyshotThumbFly");
+    static REG: Once = Once::new();
+    REG.call_once(|| {
+        let mut wc: WNDCLASSW = zeroed();
+        wc.lpfnWndProc = Some(DefWindowProcW);
+        wc.hInstance = hinst;
+        wc.lpszClassName = class.as_ptr();
+        RegisterClassW(&wc);
+    });
+    // (WS_EX_TRANSPARENT: clicks go through it to whatever it flies over)
+    let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, class.as_ptr(), std::ptr::null(), WS_POPUP, path.from[0] as i32 - m, path.from[1] as i32 - m, 1, 1, null_mut(), null_mut(), hinst, null_mut());
+    if hwnd.is_null() {
+        return None;
+    }
+    // (a picture that could fly into a capture does not fly: the card fades in)
+    if !kept_out(hwnd) {
+        DestroyWindow(hwnd);
+        return None;
+    }
+    Some(Fly { hwnd, layer, sprite, path, m, _pacer: Pacer::start(card) })
+}
+
+/// Asks Windows to keep a window out of every capture and recording; false when it refused (as
+/// it may: an old Windows, a remote session). The test switch `SKYSHOT_SELFTEST_TOAST` lets a
+/// screen grab see it, to check its look; `SKYSHOT_SELFTEST_NO_EXCLUDE` has Windows refuse.
+unsafe fn kept_out(hwnd: HWND) -> bool {
+    if std::env::var_os("SKYSHOT_SELFTEST_TOAST").is_some() {
+        return true;
+    }
+    if crate::test_env("SKYSHOT_SELFTEST_NO_EXCLUDE").is_some() {
+        return false;
+    }
+    SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0
+}
+
+/// Before the screen is taken: a card that Windows would not keep out of captures is hidden
+/// (and its picture, should it still fly, goes). True when it was: `step_back` shows it again
+/// once the screen is taken.
+pub fn step_aside() -> bool {
+    let hid = THUMB.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return false };
+        let Some(t) = g.as_mut().filter(|t| !t.excluded && !t.hidden) else { return false };
+        t.hide();
+        true
+    });
+    if hid {
+        // (off the screen before it is taken)
+        unsafe {
+            windows_sys::Win32::Graphics::Dwm::DwmFlush();
+            windows_sys::Win32::Graphics::Dwm::DwmFlush();
+        }
+    }
+    hid
+}
+
+/// The card hidden by `step_aside` shows again, as it was.
+pub fn step_back() {
+    THUMB.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            if let Some(t) = g.as_mut() {
+                t.unhide();
+            }
+        }
+    });
+}
+
+impl Thumb {
+    /// Hidden for a moment; a picture still flying in goes, the card is all there for when it
+    /// is back.
+    fn hide(&mut self) {
+        self.fly = None;
+        if self.enter.take().is_some() {
+            self.grown = 1.0;
+            self.start = Instant::now() - std::time::Duration::from_millis(note::FADE_IN as u64);
+            self.render();
+        }
+        self.hidden = true;
+        unsafe {
+            ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+
+    /// Back after `hide`, as see-through as it is now.
+    fn unhide(&mut self) {
+        if !self.hidden {
+            return;
+        }
+        self.hidden = false;
+        if self.place() {
+            unsafe {
+                ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
     }
 }
 
@@ -209,14 +497,24 @@ enum Act {
     Trim,
     Folder,
     Print,
+    MarkUp,
 }
 
 fn perform(act: Act) {
     match act {
         Act::Close => close(),
+        Act::MarkUp => {
+            // The overlay opens on the picture, as "Mark up" in the history does (history.rs),
+            // and the card goes; or it stays, as it was, with one note why.
+            if let Err(why) = mark_up(super::overlay::can_open(), super::overlay::try_open_picture) {
+                crate::notify("Skyshot", why.words());
+            }
+        }
         Act::Print => {
             // (the card goes; Skyshot's print window opens on the picture)
-            let Some(t) = THUMB.with(|t| t.try_borrow_mut().ok().and_then(|mut g| g.take())) else { return };
+            let Some(mut t) = THUMB.with(|t| t.try_borrow_mut().ok().and_then(|mut g| g.take())) else { return };
+            // (a picture still flying in goes with its card)
+            t.fly = None;
             unsafe {
                 KillTimer(t.hwnd, 1);
                 DestroyWindow(t.hwnd);
@@ -243,7 +541,9 @@ fn perform(act: Act) {
         Act::Pin => {
             // The picture at its own size, its bottom right corner where the thumbnail's was,
             // kept on the screen.
-            let Some(t) = THUMB.with(|t| t.try_borrow_mut().ok().and_then(|mut g| g.take())) else { return };
+            let Some(mut t) = THUMB.with(|t| t.try_borrow_mut().ok().and_then(|mut g| g.take())) else { return };
+            // (a picture still flying in goes with its card)
+            t.fly = None;
             unsafe {
                 KillTimer(t.hwnd, 1);
                 DestroyWindow(t.hwnd);
@@ -274,6 +574,51 @@ fn perform(act: Act) {
     }
 }
 
+/// Mark up from the card: `open` opens the overlay on its picture (`overlay::try_open_picture`)
+/// while the card is hidden, out of the screen that is taken; once it is open the card goes.
+/// When it does not open (or cannot now: `can`), the card is back as it was, with its picture,
+/// for another try, and what is to be said comes back (said once, by the caller).
+fn mark_up(can: bool, open: impl FnOnce(Image) -> Result<(), (super::overlay::Refused, Image)>) -> Result<(), super::overlay::Refused> {
+    use super::overlay::Refused;
+    if !can {
+        return Err(Refused::Busy);
+    }
+    let img = THUMB.with(|c| {
+        let mut g = c.try_borrow_mut().ok()?;
+        let t = g.as_mut()?;
+        t.hide();
+        Some(std::mem::replace(&mut t.img, Image { w: 0, h: 0, px: Vec::new() }))
+    });
+    let Some(img) = img else { return Err(Refused::Empty) };
+    // (off the screen before the screen is taken)
+    unsafe {
+        windows_sys::Win32::Graphics::Dwm::DwmFlush();
+        windows_sys::Win32::Graphics::Dwm::DwmFlush();
+    }
+    let began = Instant::now();
+    match open(img) {
+        Ok(()) => {
+            close();
+            Ok(())
+        }
+        Err((why, img)) => {
+            THUMB.with(|c| {
+                if let Ok(mut g) = c.try_borrow_mut() {
+                    if let Some(t) = g.as_mut() {
+                        if img.w > 0 && img.h > 0 {
+                            t.img = img;
+                        }
+                        // (the time it was away is not counted from what it had left)
+                        t.start += began.elapsed();
+                        t.unhide();
+                    }
+                }
+            });
+            Err(why)
+        }
+    }
+}
+
 /// Drags the card's picture out into another program, as a file: the recording or the PDF it
 /// tells of, or, for a screenshot, a PNG written for it into Skyshot's own temporary folder.
 /// Windows runs the drag (`SHDoDragDrop`) until the button is let go; the card stays.
@@ -281,10 +626,14 @@ fn drag_out(hwnd: HWND) {
     let Some((file, img, clear)) = THUMB.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|t| (t.file.clone(), t.img.clone(), t.clear)))) else { return };
     let path = match file {
         Some(f) if f.exists() => f,
-        _ => {
-            let Some(p) = drag_file(&img, clear) else { return };
-            p
-        }
+        _ => match drag_file(&img, clear) {
+            Some(p) => p,
+            None => {
+                // (the card stays, and can still be copied, saved or pinned)
+                said("Could not drag");
+                return;
+            }
+        },
     };
     unsafe {
         use windows::core::HSTRING;
@@ -401,19 +750,121 @@ pub fn selftest_swipe(out: &str) {
     let _ = std::fs::write(out, said.join("\n"));
 }
 
-/// A PNG of the picture in Skyshot's temporary folder, named as a screenshot is, for a drag;
-/// the ones of earlier drags older than a day are taken away first.
-fn drag_file(img: &Image, clear: bool) -> Option<std::path::PathBuf> {
-    let dir = std::env::temp_dir().join("Skyshot drag");
-    let _ = std::fs::create_dir_all(&dir);
-    if let Ok(list) = std::fs::read_dir(&dir) {
-        for e in list.flatten() {
-            let old = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).map(|d| d.as_secs() > 86_400).unwrap_or(false);
-            if old {
-                let _ = std::fs::remove_file(e.path());
-            }
+/// For the tests (`--selftest-flight out.txt`): a card of a made-up picture
+/// (`SKYSHOT_FLIGHT_SIZE=WxH`, else 1600x1000) flies in from a made-up area. Nothing of the
+/// screen is looked at (the card's glass has nothing behind it) and the clipboard is not
+/// touched; `SKYSHOT_FLIGHT_SCALE=2` draws it as at 200 %. Writes where the flying picture started and ended, what its window is, and how
+/// long its frames took to draw and show.
+pub fn selftest_flight(out: &str) {
+    let size = std::env::var("SKYSHOT_FLIGHT_SIZE").ok().and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))));
+    let (w, h) = size.filter(|(w, h)| *w > 0 && *h > 0 && *w <= 8192 && *h <= 8192).unwrap_or((1600, 1000));
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            px.extend_from_slice(&[(x * 255 / w) as u8, (y * 255 / h) as u8, ((x / 32 + y / 32) % 2 * 120 + 60) as u8, 255]);
         }
     }
+    let img = Image { w, h, px };
+    let mut said = Vec::new();
+    unsafe {
+        let pump = |ms: u64| {
+            let end = Instant::now() + std::time::Duration::from_millis(ms);
+            while Instant::now() < end {
+                let mut m: MSG = zeroed();
+                while PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let front = GetForegroundWindow();
+        let area = [60, 40, w as i32, h as i32];
+        let scale = std::env::var("SKYSHOT_FLIGHT_SCALE").ok().and_then(|v| v.parse::<f32>().ok()).filter(|v| (1.0..=4.0).contains(v));
+        let mut at: POINT = zeroed();
+        GetCursorPos(&mut at);
+        BLIND.with(|b| b.set(Some(scale.unwrap_or_else(|| crate::scale_at(at.x, at.y)))));
+        fly_from(area[0], area[1], area[2], area[3]);
+        let t = Instant::now();
+        show_of("Copied", img, Kind::Shot, None, false);
+        said.push(format!("picture {w} x {h}, from {area:?}; shown in {:.1} ms", t.elapsed().as_secs_f32() * 1000.0));
+        // where a window's picture lies on the screen (inside its room for the shadow)
+        let lies = |f: &Fly| {
+            let mut rc: RECT = zeroed();
+            GetWindowRect(f.hwnd, &mut rc);
+            [rc.left + f.m, rc.top + f.m, rc.right - rc.left - 2 * f.m, rc.bottom - rc.top - 2 * f.m]
+        };
+        let first = THUMB.with(|c| {
+            c.borrow().as_ref().map(|t| {
+                let Some(f) = t.fly.as_ref() else { return "no flight: the card fades in".to_string() };
+                let ex = GetWindowLongW(f.hwnd, GWL_EXSTYLE) as u32;
+                let mut aff = 0u32;
+                GetWindowDisplayAffinity(f.hwnd, &mut aff);
+                format!("first frame: the picture lies at {:?} (the path starts at {:?}); kept out of captures {}; takes no focus {}; lets clicks through {}", lies(f), f.path.from, aff == WDA_EXCLUDEFROMCAPTURE, ex & WS_EX_NOACTIVATE != 0, ex & WS_EX_TRANSPARENT != 0)
+            })
+        });
+        said.push(first.unwrap_or_else(|| "no card".into()));
+        // (just landed, before the card has grown in: the picture lies on its place on the card)
+        pump(thumb::FLY_MS as u64 + 30);
+        let landed = THUMB.with(|c| {
+            c.borrow().as_ref().and_then(|t| {
+                let (x, y) = thumb::slot(t.small.width(), t.small.height(), t.s);
+                let slot = [t.pos.0 + x, t.pos.1 + y, t.small.width() as i32, t.small.height() as i32];
+                t.fly.as_ref().map(|f| format!("landed: the picture lies at {:?}, its place on the card is {:?}: {}", lies(f), slot, lies(f) == slot))
+            })
+        });
+        said.push(landed.unwrap_or_else(|| "landed: (no flying picture)".into()));
+        pump(thumb::ENTER_MS as u64 - thumb::FLY_MS as u64 + 200);
+        let (n, sum, max) = FRAMES.with(|f| f.get());
+        let end = THUMB.with(|c| c.borrow().as_ref().map(|t| (t.fly.is_none(), t.enter.is_none(), t.grown)));
+        said.push(format!("after the way in: card open {}, (flying picture gone, arrived, grown) {end:?}", is_open()));
+        said.push(format!("frames of the way in: {n}, mean {:.2} ms, longest {:.2} ms", if n > 0 { sum / n as f32 } else { 0.0 }, max));
+        said.push(format!("the window in front is the same: {}", GetForegroundWindow() == front));
+        close();
+        BLIND.with(|b| b.set(None));
+    }
+    let _ = std::fs::write(out, said.join("\n"));
+}
+
+/// Where the PNGs for drags are written: in a portable copy, "Drag" in its "Skyshot data"
+/// (nothing of it is left on the computer it runs on); else "Skyshot drag" in the temporary
+/// folder.
+fn drag_dir() -> std::path::PathBuf {
+    match crate::config::portable() {
+        Some(d) => d.join("Drag"),
+        None => std::env::temp_dir().join("Skyshot drag"),
+    }
+}
+
+/// Whether a file of that name is one Skyshot wrote for a drag ("Screenshot", the moment in
+/// milliseconds, ".png"): only those are ever taken away.
+fn drag_owned(name: &str) -> bool {
+    name.strip_prefix("Screenshot ").and_then(|n| n.strip_suffix(".png")).is_some_and(|n| !n.is_empty() && n.len() <= 20 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Takes away the PNGs of earlier drags in `dir` older than `age` seconds (what took them has
+/// long read them), and nothing else that is there.
+fn drag_sweep(dir: &std::path::Path, age: u64) {
+    let Ok(list) = std::fs::read_dir(dir) else { return };
+    for e in list.flatten() {
+        let ours = e.file_name().to_str().is_some_and(drag_owned) && e.file_type().is_ok_and(|t| t.is_file());
+        let old = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs() > age);
+        if ours && old {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// A PNG of the picture for a drag, named as a screenshot is, in `drag_dir`; the ones of
+/// earlier drags older than a day are taken away first. None when it cannot be written (the
+/// card stays as it is).
+fn drag_file(img: &Image, clear: bool) -> Option<std::path::PathBuf> {
+    drag_file_in(&drag_dir(), img, clear)
+}
+
+fn drag_file_in(dir: &std::path::Path, img: &Image, clear: bool) -> Option<std::path::PathBuf> {
+    std::fs::create_dir_all(dir).ok()?;
+    drag_sweep(dir, 86_400);
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let path = dir.join(format!("Screenshot {stamp}.png"));
     let png = output::encode_cut(img, "png", clear)?;
@@ -436,6 +887,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     let (mx, my) = ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
     match msg {
         WM_MOUSEACTIVATE => return 3, // MA_NOACTIVATE
+        WM_FRAME => {
+            // The screen has shown a frame: the next one of the way in.
+            THUMB.with(|c| {
+                let Ok(mut g) = c.try_borrow_mut() else { return };
+                let Some(t) = g.as_mut().filter(|t| t.hwnd == hwnd) else { return };
+                if let Some(f) = t.fly.as_ref() {
+                    f._pacer.pending.store(false, Ordering::Release);
+                }
+                t.arrive();
+            });
+            return 0;
+        }
         WM_TIMER => {
             // How see-through the card is at this moment; over once that says None.
             let over = THUMB.with(|c| {
@@ -576,6 +1039,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     Item::Trim => Act::Trim,
                     Item::Folder => Act::Folder,
                     Item::Print => Act::Print,
+                    Item::MarkUp => Act::MarkUp,
                 })
             });
             ReleaseCapture();
@@ -602,7 +1066,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 /// Renders the card for a picture to a PNG without showing it (`skyshot --selftest-thumb
-/// picture.png out.png`); `SKYSHOT_THUMB_HOVER` (0 picture, 1 copy, 2 save, 3 close) puts the
+/// picture.png out.png`); `SKYSHOT_THUMB_HOVER` (0 picture, 1 copy, 2 save, 3 close, 7 mark up) puts the
 /// pointer on a part, `SKYSHOT_THUMB_LABEL` sets what it says.
 pub fn selftest(picture: &str, out: &str) {
     let Some(img) = std::fs::read(picture).ok().and_then(|d| output::decode_png(&d)) else { return };
@@ -618,6 +1082,7 @@ pub fn selftest(picture: &str, out: &str) {
         Some("4") => Some(Item::Trim),
         Some("5") => Some(Item::Folder),
         Some("6") => Some(Item::Print),
+        Some("7") => Some(Item::MarkUp),
         _ => None,
     };
     // (`SKYSHOT_THUMB_KIND`: pdf or film; a screenshot's card otherwise)
@@ -630,4 +1095,103 @@ pub fn selftest(picture: &str, out: &str) {
     thumb::draw_of(layer.bytes(), lw, lh, s, &View { label, hover }, kind, None, &small);
     let behind: Vec<u8> = [0x3a, 0x34, 0x2e, 0xff].repeat((lw * lh) as usize);
     crate::selftest_save(out, &behind, layer.bytes(), lw, lh);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::win::overlay::Refused;
+
+    fn pic() -> Image {
+        Image { w: 64, h: 40, px: (0..64 * 40).flat_map(|i| [(i % 251) as u8, 90, 200, 255]).collect() }
+    }
+
+    /// A card with no window on the screen (its window handle is none: nothing is shown).
+    fn card(excluded: bool) {
+        let t = Thumb { hwnd: null_mut(), layer: Layer::new(20, 20).unwrap(), bd: None, s: 1.0, pos: (0, 0), area: unsafe { zeroed() }, img: pic(), clear: false, small: Pixmap::new(8, 5).unwrap(), view: View { label: "Copied".into(), hover: None }, start: Instant::now(), tracking: false, inside: false, kind: Kind::Shot, file: None, press: None, swipe: None, settle: None, shown: 0, enter: None, fly: None, grown: 1.0, excluded, hidden: false };
+        THUMB.with(|c| *c.borrow_mut() = Some(t));
+    }
+
+    fn state() -> Option<(bool, Vec<u8>)> {
+        THUMB.with(|c| c.borrow().as_ref().map(|t| (t.hidden, t.img.px.clone())))
+    }
+
+    /// Mark up that does not open leaves the card as it was, with its picture, for another
+    /// try; one that opens takes the card away; and while something else is being captured it
+    /// is not even tried.
+    #[test]
+    fn a_failed_mark_up_keeps_the_card() {
+        let was = pic().px;
+        card(true);
+        let mut asked = false;
+        assert_eq!(mark_up(true, |img| {
+            asked = true;
+            assert!(state().is_some_and(|(hidden, _)| hidden), "the card is not out of the way");
+            Err((Refused::Screen, img))
+        }), Err(Refused::Screen));
+        assert!(asked);
+        assert_eq!(state(), Some((false, was.clone())), "the card or its picture is gone");
+        // (busy: nothing is tried, and the card does not even blink)
+        assert_eq!(mark_up(false, |_| panic!("tried while busy")), Err(Refused::Busy));
+        assert_eq!(state(), Some((false, was.clone())));
+        assert!(!Refused::Busy.words().is_empty() && Refused::Screen.words().contains("Try again"));
+        // (opened: the card goes, its picture with the overlay)
+        assert_eq!(mark_up(true, |img| {
+            assert!(img.px == was);
+            Ok(())
+        }), Ok(()));
+        assert!(state().is_none());
+        // (no card: nothing)
+        assert_eq!(mark_up(true, |_| panic!("no card")), Err(Refused::Empty));
+    }
+
+    /// A card that Windows would not keep out of captures steps aside while the screen is
+    /// taken, and comes back; one that is kept out stays where it is.
+    #[test]
+    fn a_card_not_kept_out_of_captures_steps_aside() {
+        card(true);
+        assert!(!step_aside());
+        assert_eq!(state().map(|s| s.0), Some(false));
+        card(false);
+        assert!(step_aside());
+        assert_eq!(state().map(|s| s.0), Some(true));
+        assert!(!step_aside(), "hidden twice");
+        step_back();
+        assert_eq!(state().map(|s| s.0), Some(false));
+        close();
+        assert!(!step_aside());
+    }
+
+    /// A drag's PNG of a portable copy is written in its "Skyshot data", never in the
+    /// computer's temporary folder; only Skyshot's own old drag files are ever taken away.
+    #[test]
+    fn a_portable_drag_stays_in_skyshot_data() {
+        let root = std::env::temp_dir().join(format!("skyshot-drag-test-{}", std::process::id()));
+        let data = root.join("Skyshot data");
+        std::fs::create_dir_all(&data).unwrap();
+        crate::config::PORTABLE_MADE_UP.with(|p| *p.borrow_mut() = Some(data.clone()));
+        assert_eq!(drag_dir(), data.join("Drag"));
+        let path = drag_file(&pic(), false).expect("a drag file");
+        assert!(path.starts_with(data.join("Drag")) && drag_owned(path.file_name().unwrap().to_str().unwrap()));
+        assert!(output::decode_png(&std::fs::read(&path).unwrap()).is_some_and(|i| (i.w, i.h) == (64, 40)));
+        crate::config::PORTABLE_MADE_UP.with(|p| *p.borrow_mut() = None);
+        // (the sweep: Skyshot's old drag files go; somebody else's, and new ones, stay)
+        let dir = root.join("sweep");
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86_400);
+        for name in ["Screenshot 1700000000000.png", "Screenshot of mine.png", "notes.txt", "Screenshot 1700000000001.png.bak"] {
+            let f = std::fs::File::create(dir.join(name)).unwrap();
+            f.set_modified(old).unwrap();
+        }
+        std::fs::write(dir.join("Screenshot 1800000000000.png"), b"new").unwrap();
+        drag_sweep(&dir, 86_400);
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["Screenshot 1700000000001.png.bak", "Screenshot 1800000000000.png", "Screenshot of mine.png", "notes.txt"]);
+        // (a folder it cannot write: no file, and no panic; the card stays as it is)
+        let blocked = root.join("blocked");
+        std::fs::write(&blocked, b"a file where the folder would be").unwrap();
+        assert!(drag_file_in(&blocked.join("Drag"), &pic(), false).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

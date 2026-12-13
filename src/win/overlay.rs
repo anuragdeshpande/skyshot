@@ -32,22 +32,276 @@ struct Host {
     pacer: Option<Pacer>,
     /// The first half of a character Windows sends in two (WM_CHAR, UTF-16), waiting for the second.
     half: u32,
+    /// The windows of a countdown while it runs (ui/count.rs).
+    count: Option<CountWin>,
+    /// The capture was cancelled and its window fades away (`Host::leave`): nothing is open
+    /// any more as far as anyone else can tell (`is_open`).
+    leaving: bool,
+    /// The window that had the keyboard before the overlay took it: it has it back as soon
+    /// as the overlay leaves.
+    before: HWND,
+}
+
+/// A countdown's windows: the one with its shape, which alone takes a click, and the four
+/// thin ones along the area's edges; and whether the overlay's own window is hidden meanwhile.
+struct CountWin {
+    main: super::count::Pane,
+    strips: [super::count::Pane; 4],
+    hidden: bool,
+}
+
+thread_local! {
+    /// A recording that a countdown started: the overlay comes back over its area once it is
+    /// saved (`Again`), handed from `count_frame` to `perform`, and on to the recording.
+    static AGAIN: Cell<Option<Again>> = const { Cell::new(None) };
+    /// The overlay that opens next comes back after such a recording (`open_again`).
+    static OPEN_AGAIN: Cell<Option<Again>> = const { Cell::new(None) };
+    /// The clock of a test render's countdown (`spec_step`), in microseconds.
+    static SPEC_US: Cell<u64> = const { Cell::new(0) };
+    /// The countdown's shape as it stood at zero, for the recording that starts from it.
+    static HANDOFF: Cell<Option<crate::ui::overlay::count::Handoff>> = const { Cell::new(None) };
+}
+
+/// Brings the overlay's window back to the front with the keyboard, also when another program
+/// was used meanwhile (the screen was live under a countdown).
+unsafe fn take_foreground(hwnd: HWND) {
+    let fg = GetForegroundWindow();
+    let me = windows_sys::Win32::System::Threading::GetCurrentThreadId();
+    let other = if fg.is_null() { 0 } else { GetWindowThreadProcessId(fg, null_mut()) };
+    let attach = other != 0 && other != me;
+    if attach {
+        windows_sys::Win32::System::Threading::AttachThreadInput(other, me, 1);
+    }
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
+    SetFocus(hwnd);
+    if attach {
+        windows_sys::Win32::System::Threading::AttachThreadInput(other, me, 0);
+    }
+}
+
+/// Whether the overlay's window is see-through as a whole (it fades while a countdown takes
+/// the frozen picture away) and lets the mouse through.
+unsafe fn veil_style(hwnd: HWND, layered: bool, through: bool) {
+    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    let mut to = ex & !(WS_EX_LAYERED | WS_EX_TRANSPARENT);
+    if layered {
+        to |= WS_EX_LAYERED;
+    }
+    if through {
+        to |= WS_EX_TRANSPARENT;
+    }
+    if to != ex {
+        SetWindowLongW(hwnd, GWL_EXSTYLE, to as i32);
+        if layered && ex & WS_EX_LAYERED == 0 {
+            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        }
+    }
+}
+
+/// A click on the countdown's window, at a point of the screen: it cancels, and the overlay
+/// is back over the old picture.
+pub fn count_clicked(x: i32, y: i32) {
+    OV.with(|o| {
+        if let Ok(mut g) = o.try_borrow_mut() {
+            if let Some(h) = g.as_mut() {
+                let (ox, oy) = (h.ov.shot.x, h.ov.shot.y);
+                if h.ov.count_click(x - ox, y - oy) {
+                    h.count_restore();
+                }
+            }
+        }
+    });
+}
+
+impl Host {
+    /// A countdown has begun: its windows are made, and the overlay's own window starts to
+    /// fade away and lets the mouse through.
+    fn count_open(&mut self) {
+        if self.ov.count.is_none() || self.count.is_some() {
+            return;
+        }
+        use super::count::Pane;
+        self.count = Some(CountWin { main: Pane::new(true), strips: [Pane::new(true), Pane::new(true), Pane::new(true), Pane::new(true)], hidden: false });
+        unsafe {
+            ReleaseCapture();
+            veil_style(self.hwnd, true, true);
+            InvalidateRect(self.hwnd, null_mut(), 0);
+        }
+        self.count_show();
+    }
+
+    /// The overlay's window is back, with the keyboard: over the new picture, or the old one
+    /// after a cancel.
+    fn count_restore(&mut self) {
+        unsafe {
+            veil_style(self.hwnd, true, false);
+            SetLayeredWindowAttributes(self.hwnd, 0, (self.ov.count_veil().clamp(0.0, 1.0) * 255.0) as u8, LWA_ALPHA);
+            ShowWindow(self.hwnd, SW_SHOWNA);
+            InvalidateRect(self.hwnd, null_mut(), 0);
+            take_foreground(self.hwnd);
+        }
+        if let Some(c) = self.count.as_mut() {
+            c.hidden = false;
+            c.main.pass(true);
+        }
+    }
+
+    /// The countdown is over: its windows go, and the overlay's is as it always is.
+    fn count_close(&mut self) {
+        if self.count.take().is_some() {
+            unsafe {
+                veil_style(self.hwnd, false, false);
+                ShowWindow(self.hwnd, SW_SHOWNA);
+                InvalidateRect(self.hwnd, null_mut(), 0);
+            }
+        }
+    }
+
+    /// Shows this frame of the countdown: how far the overlay's window has faded, the shape
+    /// (which takes a click only while the pointer is on it) and the area's edges.
+    fn count_show(&mut self) {
+        let Host { ov, count, hwnd, .. } = self;
+        let Some(c) = count.as_mut() else { return };
+        let (veil, live) = (ov.count_veil(), ov.count_live());
+        let (ox, oy) = (ov.shot.x, ov.shot.y);
+        unsafe {
+            SetLayeredWindowAttributes(*hwnd, 0, (veil.clamp(0.0, 1.0) * 255.0) as u8, LWA_ALPHA);
+            // (gone: hidden, so that the program under it has the keyboard again)
+            if live && veil <= 0.004 && !c.hidden {
+                c.hidden = true;
+                ShowWindow(*hwnd, SW_HIDE);
+            }
+            let mut pt: POINT = zeroed();
+            GetCursorPos(&mut pt);
+            ov.count_point(pt.x - ox, pt.y - oy);
+            let hot = ov.count_hot().map(|r| r.has(pt.x - ox, pt.y - oy)).unwrap_or(false);
+            c.main.pass(!hot);
+        }
+        match ov.count_pane() {
+            Some(r) => c.main.show(ox + r.l, oy + r.t, r.w(), r.h(), 255, |buf| ov.count_paint(buf)),
+            None => c.main.hide(),
+        }
+        match ov.count_strips() {
+            Some(strips) => {
+                for (i, r) in strips.into_iter().enumerate() {
+                    c.strips[i].show(ox + r.l, oy + r.t, r.w(), r.h(), 255, |buf| ov.count_paint_strip(i, buf));
+                }
+            }
+            None => c.strips.iter_mut().for_each(|s| s.hide()),
+        }
+    }
+
+    /// One frame of a countdown. What it returns is done once the overlay is no longer held:
+    /// at zero of a delayed recording, the recording. At zero of a delayed capture the menu
+    /// grows back over the new picture, and nothing more happens by itself.
+    fn count_frame(&mut self) -> Action {
+        use crate::ui::overlay::count::Step;
+        if self.count.is_none() {
+            return Action::None;
+        }
+        match self.ov.count_tick() {
+            Step::Run => self.count_show(),
+            Step::Idle | Step::Done => self.count_close(),
+            Step::Shoot => {
+                // Zero: nothing of Skyshot is on the screen, and the screen is taken again.
+                if let Some(c) = self.count.as_mut() {
+                    c.main.hide();
+                    c.strips.iter_mut().for_each(|s| s.hide());
+                }
+                unsafe {
+                    ShowWindow(self.hwnd, SW_HIDE);
+                    windows_sys::Win32::Graphics::Dwm::DwmFlush();
+                }
+                let shot = screen_again();
+                let wins = shot.as_ref().map(|s| wins_of(self.hwnd, s));
+                if !self.ov.count_shot_with(shot, wins) {
+                    // (no picture, or one of other screens: the old picture, the area and the
+                    // marks are kept, the menu grows back over them, and a note says so)
+                    self.count_restore();
+                    self.count_show();
+                    let (t, l) = crate::ui::overlay::count::RETAKE_FAILED;
+                    crate::sound::play(crate::sound::Sound::Error);
+                    crate::notify(t, l);
+                    return Action::None;
+                }
+                {
+                    let (ov, frame) = self.parts();
+                    ov.compose(frame, ov.bounds());
+                    ov.prev_ext = ov.extent();
+                }
+                // The menu grows back over the new picture (`Phase::Back`), as after a cancel,
+                // and the shutter says it was taken: nothing is saved or copied, the user
+                // goes on from there.
+                if !on_trial() {
+                    self.count_restore();
+                    self.count_show();
+                }
+                crate::sound::play(crate::sound::Sound::Shutter);
+            }
+            Step::Start(act) => {
+                HANDOFF.with(|h| h.set(self.ov.count_handoff()));
+                let ov = &self.ov;
+                let area = ov.sel.map(|s| (s.l + ov.shot.x, s.t + ov.shot.y, s.r + ov.shot.x, s.b + ov.shot.y));
+                AGAIN.with(|a| a.set(area.map(|area| Again { area, kind: ov.ring_kind, video: ov.video })));
+                self.count = None;
+                return act;
+            }
+        }
+        Action::None
+    }
+}
+
+impl Host {
+    /// The capture was cancelled: the window fades away while the overlay folds its menu back
+    /// (`Overlay::leave`). From now on it lets the mouse through to what is under it, hears
+    /// nothing, and the window that had the keyboard before has it back. False: nothing
+    /// moves, and it closes at once.
+    fn leave(&mut self) -> bool {
+        if crate::oneshot() || self.count.is_some() || !self.ov.leave() {
+            return false;
+        }
+        keep_of(&self.ov);
+        self.leaving = true;
+        unsafe {
+            ReleaseCapture();
+            veil_style(self.hwnd, true, true);
+            SetLayeredWindowAttributes(self.hwnd, 0, 255, LWA_ALPHA);
+            InvalidateRect(self.hwnd, null_mut(), 0);
+            if !self.before.is_null() && self.before != self.hwnd && IsWindow(self.before) != 0 && IsWindowVisible(self.before) != 0 {
+                SetForegroundWindow(self.before);
+            }
+        }
+        if !self.gliding {
+            self.gliding = true;
+            self.pacer = Some(Pacer::start(self.hwnd));
+        }
+        true
+    }
+
+    /// One frame of leaving: how much of the window shows now. `Action::Close` once it has left.
+    fn leave_frame(&mut self) -> Action {
+        unsafe {
+            SetLayeredWindowAttributes(self.hwnd, 0, (self.ov.leave_veil().clamp(0.0, 1.0) * 255.0) as u8, LWA_ALPHA);
+        }
+        if self.ov.left() { Action::Close } else { Action::None }
+    }
 }
 
 /// The message that asks for the next frame while something glides (`Pacer`).
-const WM_FRAME: u32 = WM_APP + 0x11D;
+pub(super) const WM_FRAME: u32 = WM_APP + 0x11D;
 
 /// Asks for a frame each time the screen is put together, as long as it lives: as many frames
 /// a second as the screen shows (60, 120, 144...). A timer ran at 15 ms at best, which is 64
 /// frames a second, too few for a fast screen. A frame is asked for only once the one before
 /// it was taken, so a slow frame never piles up more.
-struct Pacer {
+pub(super) struct Pacer {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(super) pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Pacer {
-    fn start(hwnd: HWND) -> Pacer {
+    pub(super) fn start(hwnd: HWND) -> Pacer {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
         let (stop, pending) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
@@ -174,7 +428,25 @@ thread_local! {
 }
 
 pub fn is_open() -> bool {
+    // (a cancelled capture that is still fading away is not open: whoever asks is about to
+    // start something, a new capture too, and it is off the screen before that begins)
+    end_leave();
     OV.with(|o| o.try_borrow().map(|g| g.is_some()).unwrap_or(true))
+}
+
+/// Ends the fading away of a cancelled capture at once (`Host::leave`): its window goes, and
+/// the screen has been put together without it before this returns, so that a picture taken
+/// next has nothing of it.
+fn end_leave() {
+    let hwnd = OV.with(|o| o.try_borrow().ok().and_then(|g| g.as_ref().filter(|h| h.leaving).map(|h| h.hwnd)));
+    if let Some(hwnd) = hwnd {
+        unsafe {
+            ShowWindow(hwnd, SW_HIDE);
+            DestroyWindow(hwnd);
+            windows_sys::Win32::Graphics::Dwm::DwmFlush();
+            windows_sys::Win32::Graphics::Dwm::DwmFlush();
+        }
+    }
 }
 
 /// One step of a test render's spec (`SKYSHOT_SELFTEST_MARKS`, and the film's script): the words
@@ -203,6 +475,64 @@ fn spec_step(ov: &mut Overlay, w: &[&str]) {
             2 => Some(crate::ui::overlay::radial::Kind::Two),
             _ => None,
         },
+        // (`grad`: graduated sizes, for the menu that opens next; `tick`: one frame, so that
+        // what opens after the pointer has rested is open; `count delay|video|gif secs ms
+        // style`: a countdown of that command, `ms` into it, in look 0 to 2; `shot ms` and
+        // `cancel ms`: that long after its picture was taken again, or after it was cancelled;
+        // `point x y`: the pointer during a countdown)
+        Some("grad") => ov.look.grad = true,
+        Some("tick") => ov.tick(),
+        Some("count") => {
+            use crate::ui::overlay::{count, Btn};
+            let src = match w.get(1).copied() {
+                Some("video") => Btn::Record,
+                Some("gif") => Btn::Gif,
+                _ => Btn::Delay,
+            };
+            crate::ui::anim::set_film_time(Some(0));
+            ov.animate = true;
+            if ov.count_start(src, n(2) as u8) {
+                if let Some(c) = ov.count.as_mut() {
+                    c.style = [count::Style::Bang, count::Style::Follow, count::Style::Edge][(n(4) as usize).min(2)];
+                }
+            }
+            SPEC_US.with(|t| t.set((n(3) * 1000.0) as u64));
+            crate::ui::anim::set_film_time(Some(SPEC_US.with(|t| t.get())));
+        }
+        Some(k @ ("shot" | "cancel")) => {
+            if k == "shot" {
+                let again = Shot { x: ov.shot.x, y: ov.shot.y, w: ov.shot.w, h: ov.shot.h, px: ov.shot.px.clone() };
+                ov.count_shot(Some(again));
+            } else {
+                ov.count_cancel();
+            }
+            SPEC_US.with(|t| t.set(t.get() + (n(1) * 1000.0) as u64));
+            crate::ui::anim::set_film_time(Some(SPEC_US.with(|t| t.get())));
+        }
+        Some("point") => ov.count_point(n(1) as i32, n(2) as i32),
+        // (`frames`: from here on things move, on a clock that stands still; `wait ms`: that
+        // much later, one frame; `exit ms`: the capture cancelled, `ms` into its leaving: the
+        // menu as far folded back, and the whole picture as far faded over the made-up
+        // screen, as it is then)
+        Some("frames") => {
+            ov.refresh();
+            SPEC_US.with(|t| t.set(0));
+            crate::ui::anim::set_film_time(Some(0));
+            ov.animate = true;
+        }
+        Some("wait") => {
+            SPEC_US.with(|t| t.set(t.get() + (n(1) * 1000.0) as u64));
+            crate::ui::anim::set_film_time(Some(SPEC_US.with(|t| t.get())));
+            ov.tick();
+        }
+        Some("exit") => {
+            ov.refresh();
+            crate::ui::anim::set_film_time(Some(0));
+            ov.animate = true;
+            ov.leave();
+            crate::ui::anim::set_film_time(Some((n(1) * 1000.0) as u64));
+            ov.tick();
+        }
         Some("move") => ov.mouse_move(n(1) as i32, n(2) as i32),
         Some("click") => {
             ov.mouse_move(n(1) as i32, n(2) as i32);
@@ -285,6 +615,19 @@ fn spec_step(ov: &mut Overlay, w: &[&str]) {
                 }
             }
         }
+        // (`backdrop k pad`: that ground with that margin on; `backdrop-open`: its choices
+        // open, as its key opens them; `win l t r b round`: a made-up window there, its
+        // corners that round, to be lit and picked)
+        Some("backdrop") => {
+            ov.backdrop = Some(crate::ui::overlay::backdrop::Choice { kind: (n(1) as u8).min(crate::ui::overlay::backdrop::KINDS - 1), pad: (n(2) as u8).min(2) });
+            ov.inval = Some(ov.bounds());
+        }
+        Some("backdrop-open") => ov.backdrop_open(),
+        Some("win") => {
+            let r = R { l: n(1) as i32, t: n(2) as i32, r: n(3) as i32, b: n(4) as i32 };
+            ov.wins.push(r);
+            ov.win_round.push((r, n(5)));
+        }
         Some("arrow") => ov.marks.push(Mark::Arrow(Arrow::new(n(1), n(2), n(3), n(4), col(5), n(6)))),
         // (the newer marks: a double arrow, a line, an arrow bent by its middle; a
         // pen and a marker through points; shapes; a callout; pixels; a spotlight;
@@ -343,7 +686,14 @@ fn spec_step(ov: &mut Overlay, w: &[&str]) {
 /// ...` (a freeform area drawn through those points) (colour: 0 to 4,
 /// one of the palette). The picture is then the selection with room for the toolbar.
 pub fn selftest(path: &str) {
-    open(false);
+    // (`SKYSHOT_SELFTEST_PICTURE=file.png`: opened on that picture, to mark it up again)
+    match crate::test_env("SKYSHOT_SELFTEST_PICTURE") {
+        Some(f) => {
+            let Some(img) = std::fs::read(f).ok().and_then(|d| output::decode_png(&d)) else { return };
+            open_picture(img);
+        }
+        None => open(false),
+    }
     let img = OV.with(|o| {
         let mut g = o.borrow_mut();
         let host = g.as_mut()?;
@@ -371,6 +721,12 @@ pub fn selftest(path: &str) {
             }
             // (the toolbar's row and the tile of the tool in use, as they are once open)
             ov.refresh();
+            // (`SKYSHOT_SELFTEST_COPY=file`: what Copy would give, written there)
+            // (with its see-through pixels where it has them, as Copy and Save give it)
+            let clear = ov.clear();
+            if let Some(d) = crate::test_env("SKYSHOT_SELFTEST_COPY").and_then(|f| Some((f, ov.picture(true).as_ref().and_then(|i| if clear { output::encode_png_clear(i) } else { output::encode_png(i) })?))) {
+                let _ = std::fs::write(d.0, d.1);
+            }
             // (`SKYSHOT_SELFTEST_TURN=0..1`: that moment of the toolbar turning from under the
             // selection to its right side; over 1, of gliding from under it to above it)
             if let Some(t) = std::env::var("SKYSHOT_SELFTEST_TURN").ok().and_then(|v| v.parse::<f32>().ok()) {
@@ -382,7 +738,48 @@ pub fn selftest(path: &str) {
                 }
             }
             ov.compose(frame, ov.bounds());
-            let full = Shot { x: 0, y: 0, w: ov.shot.w, h: ov.shot.h, px: frame.to_vec() };
+            let mut full = Shot { x: 0, y: 0, w: ov.shot.w, h: ov.shot.h, px: frame.to_vec() };
+            // (a countdown: the overlay's picture as far as it has faded over the made-up
+            // screen, which stands for the live one, and the countdown's own pictures over it)
+            // (a capture that leaves: as far as its window has faded over that screen)
+            if ov.leaving() {
+                let veil = (ov.leave_veil().clamp(0.0, 1.0) * 256.0) as u32;
+                for (d, s) in full.px.iter_mut().zip(&ov.shot.px) {
+                    *d = ((*d as u32 * veil + *s as u32 * (256 - veil)) >> 8) as u8;
+                }
+            }
+            let mut count_box: Option<R> = None;
+            if ov.count.is_some() {
+                let veil = (ov.count_veil().clamp(0.0, 1.0) * 256.0) as u32;
+                for (d, s) in full.px.iter_mut().zip(&ov.shot.px) {
+                    *d = ((*d as u32 * veil + *s as u32 * (256 - veil)) >> 8) as u8;
+                }
+                let mut lay = |r: R, paint: &dyn Fn(&mut [u8])| {
+                    if r.w() <= 0 || r.h() <= 0 {
+                        return;
+                    }
+                    let mut buf = vec![0u8; (r.w() * r.h() * 4) as usize];
+                    paint(&mut buf);
+                    for y in r.t.max(0)..r.b.min(full.h) {
+                        for x in r.l.max(0)..r.r.min(full.w) {
+                            let (i, j) = (((y * full.w + x) * 4) as usize, (((y - r.t) * r.w() + x - r.l) * 4) as usize);
+                            let k = 255 - buf[j + 3] as u32;
+                            for c in 0..3 {
+                                full.px[i + c] = (buf[j + c] as u32 + (full.px[i + c] as u32 * k + 127) / 255).min(255) as u8;
+                            }
+                        }
+                    }
+                };
+                if let Some(strips) = ov.count_strips() {
+                    for (i, r) in strips.into_iter().enumerate() {
+                        lay(r, &|buf| ov.count_paint_strip(i, buf));
+                    }
+                }
+                if let Some(r) = ov.count_pane() {
+                    lay(r, &|buf| ov.count_paint(buf));
+                    count_box = Some(r);
+                }
+            }
             // (room around the selection for the toolbar: more while it is shown turning)
             let room = if std::env::var_os("SKYSHOT_SELFTEST_TURN").is_some() { 130 } else { 0 };
             let (l, t) = ((s.l - 60 - room).max(0), (s.t - 70 - room).max(0));
@@ -401,7 +798,7 @@ pub fn selftest(path: &str) {
             for e in ov.layout().map(|b| b.rect).into_iter().chain(ov.row_layout().map(|r| r.rect)).chain(ov.palette_layout().map(|p| p.0)).chain(ov.menu_layout().map(|m| m.0)) {
                 (l, t, rr, bb) = (l.min((e.l - 20).max(0)), t.min((e.t - 20).max(0)), rr.max((e.r + 20).min(ov.shot.w)), bb.max((e.b + 70).min(ov.shot.h)));
             }
-            if let Some(e) = ov.ring_extent() {
+            if let Some(e) = ov.ring_extent().into_iter().chain(count_box).reduce(|a, b| R { l: a.l.min(b.l), t: a.t.min(b.t), r: a.r.max(b.r), b: a.b.max(b.b) }) {
                 (l, t, rr, bb) = (l.min(e.l.max(0)), t.min(e.t.max(0)), rr.max(e.r.min(ov.shot.w)), bb.max(e.b.min(ov.shot.h)));
             }
             // (`SKYSHOT_SELFTEST_ORIGIN=file`: where the picture's corner is on the screen, so a
@@ -621,31 +1018,113 @@ pub fn open_text() {
 }
 
 pub fn open(video: bool) {
-    open_with(video, false, None);
+    let _ = open_with(video, false, None, None);
+}
+
+/// Where a recording that a countdown started came from: its area on the screen, the menu and
+/// whether the overlay was opened for video.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Again {
+    pub area: (i32, i32, i32, i32),
+    pub kind: Option<crate::ui::overlay::radial::Kind>,
+    pub video: bool,
+}
+
+/// The overlay comes back after such a recording was saved: over a fresh picture of the
+/// screen, the same area selected, the same menu opening on it as it always opens. Nothing
+/// happens, and nothing is said, when the screen cannot be taken.
+pub fn open_again(a: Again) {
+    OPEN_AGAIN.with(|o| o.set(Some(a)));
+    let _ = open_with(a.video, false, None, None);
+    OPEN_AGAIN.with(|o| o.set(None));
+}
+
+/// Why the overlay did not open on a picture (`try_open_picture`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refused {
+    /// The picture has no pixels.
+    Empty,
+    /// The overlay is open already, or a recording or a page is being taken.
+    Busy,
+    /// The screen could not be captured.
+    Screen,
+    /// Its window could not be made.
+    Window,
+}
+
+impl Refused {
+    /// What is said when Mark up did not open (one note, from whoever asked: the overlay
+    /// itself says nothing for a picture).
+    pub fn words(self) -> &'static str {
+        match self {
+            Refused::Busy => "Finish the capture in progress first, then try again.",
+            _ => "That screenshot could not be opened. Try again.",
+        }
+    }
+}
+
+/// Opens the overlay on a picture captured earlier, to mark it up again (ui/laid.rs): it lies
+/// over the screen, in the middle of the free part of the monitor the pointer is on, selected,
+/// with the menu open on it. False when the overlay did not open (one is open already, or the
+/// screen could not be captured); nothing is said then (`try_open_picture` says why).
+pub fn open_picture(img: output::Image) -> bool {
+    try_open_picture(img).is_ok()
+}
+
+/// The same, and when it did not open: why, and the picture back, untouched, for whatever it
+/// came from to keep (a card, the history: they stay for another try). Says nothing itself:
+/// the one who asked says it, once (`Refused::words`). Ok once the overlay is open on it.
+pub fn try_open_picture(img: output::Image) -> Result<(), (Refused, output::Image)> {
+    if img.w == 0 || img.h == 0 {
+        return Err((Refused::Empty, img));
+    }
+    if !can_open() {
+        return Err((Refused::Busy, img));
+    }
+    open_with(false, false, None, Some(img)).map_err(|(why, img)| (why, img.unwrap_or(output::Image { w: 0, h: 0, px: Vec::new() })))
+}
+
+/// Whether the overlay can open now: not while it is open, nor while a recording or a page is
+/// being taken (asked before what opens it steps aside, so that a refusal changes nothing).
+pub fn can_open() -> bool {
+    !(is_open() || crate::rec::active() || crate::scroll::active())
 }
 
 /// Opens the overlay from the right-click menu of the desktop or a folder, once that menu is off
 /// the screen (menucap.rs). `press`: what the left button did meanwhile, in screen pixels; the
 /// overlay goes on with it, so that an area begun too early is still the area dragged.
 pub fn open_from_menu(press: Option<Carried>) {
-    open_with(false, true, press);
+    let _ = open_with(false, true, press, None);
 }
 
-fn open_with(video: bool, menu: bool, press: Option<Carried>) {
-    if is_open() || crate::rec::active() || crate::scroll::active() {
-        return;
+/// Opens the overlay; on a picture marked up again when `picture` is given. When it does not
+/// open: why, and the picture back.
+fn open_with(video: bool, menu: bool, press: Option<Carried>, picture: Option<output::Image>) -> Result<(), (Refused, Option<output::Image>)> {
+    if !can_open() {
+        return Err((Refused::Busy, picture));
     }
     let cfg = config::get();
     let t0 = std::time::Instant::now();
+    let again = OPEN_AGAIN.with(|o| o.take());
+    // (a capture card that could not be kept out of captures steps aside while the screen is
+    // taken: thumb.rs)
+    let aside = super::thumb::step_aside();
     // (from the menu, the pointer is not drawn into the picture: while waiting it was the
     // selection cross of the window that listened, not the pointer the user had)
-    let Some(shot) = capture::capture(cfg.capture_cursor && !video && !menu) else {
+    // (nor over a picture that is marked up again: the pointer was on the history's window)
+    let shot = if on_trial() { screen_again() } else { capture::capture(cfg.capture_cursor && !video && !menu && picture.is_none()) };
+    if aside {
+        super::thumb::step_back();
+    }
+    let Some(shot) = shot else {
         // (said, as the Mac says it: the shortcut used to do nothing at all. Not in a test,
-        // where a made-up screen that cannot be read only means no picture)
-        if crate::test_env("SKYSHOT_SELFTEST_SCREEN").is_none() {
+        // where a made-up screen that cannot be read only means no picture; nor for a picture
+        // marked up again, whose card or history says it)
+        if crate::test_env("SKYSHOT_SELFTEST_SCREEN").is_none() && picture.is_none() && again.is_none() {
+            crate::sound::play(crate::sound::Sound::Error);
             crate::notify("Skyshot", "The screen could not be captured.");
         }
-        return;
+        return Err((Refused::Screen, picture));
     };
     let t_capture = t0.elapsed();
     unsafe {
@@ -678,7 +1157,7 @@ fn open_with(video: bool, menu: bool, press: Option<Carried>) {
             null_mut(),
         );
         if hwnd.is_null() {
-            return;
+            return Err((Refused::Window, picture));
         }
 
         let screen = GetDC(null_mut());
@@ -695,7 +1174,7 @@ fn open_with(video: bool, menu: bool, press: Option<Carried>) {
         if dib.is_null() || bits.is_null() {
             DeleteDC(memdc);
             DestroyWindow(hwnd);
-            return;
+            return Err((Refused::Window, picture));
         }
         let old_bmp = SelectObject(memdc, dib);
         // Sized for the monitor the mouse is on (the tests render at the system's scaling).
@@ -704,7 +1183,7 @@ fn open_with(video: bool, menu: bool, press: Option<Carried>) {
         let scale = if crate::oneshot() { GetDpiForSystem() as f32 / 96.0 } else { crate::scale_at(at.x, at.y) };
 
         let mut sel = None;
-        if cfg.keep_selection {
+        if cfg.keep_selection && picture.is_none() && again.is_none() {
             if let Some([l, t, r, b]) = cfg.last_rect {
                 let rc = R { l: l - shot.x, t: t - shot.y, r: r - shot.x, b: b - shot.y };
                 if rc.l >= 0 && rc.t >= 0 && rc.r <= shot.w && rc.b <= shot.h && rc.w() > 2 && rc.h() > 2 {
@@ -714,10 +1193,31 @@ fn open_with(video: bool, menu: bool, press: Option<Carried>) {
         }
 
         let t_window = t0.elapsed();
-        let wins = windows_on_screen(hwnd, &shot);
+        let (wins, win_round) = wins_of(hwnd, &shot);
         let t_wins = t0.elapsed();
         let mons = monitors(&shot);
-        let mut ov = Overlay::new(shot, scale, video, sel, wins, mons, cfg.arrow_color, cfg.arrow_width.clamp(1.0, crate::ui::overlay::SIZE_MAX));
+        let width = cfg.arrow_width.clamp(1.0, crate::ui::overlay::SIZE_MAX);
+        let mut ov = match picture {
+            Some(img) => {
+                // (the part of that monitor the taskbar leaves free, in the shot's coordinates)
+                let mut mi: MONITORINFO = zeroed();
+                mi.cbSize = size_of::<MONITORINFO>() as u32;
+                GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mut mi);
+                let area = R { l: mi.rcWork.left - shot.x, t: mi.rcWork.top - shot.y, r: mi.rcWork.right - shot.x, b: mi.rcWork.bottom - shot.y };
+                Overlay::with_picture(shot, img, area, scale, wins, mons, cfg.arrow_color, width)
+            }
+            None => Overlay::new(shot, scale, video, sel, wins, mons, cfg.arrow_color, width),
+        };
+        ov.win_round = win_round;
+        // (back after a recording: the same area, and the same menu opening on it)
+        if let Some(a) = again {
+            let (l, t, r, b) = a.area;
+            let rc = R { l: l - ov.shot.x, t: t - ov.shot.y, r: r - ov.shot.x, b: b - ov.shot.y };
+            if rc.l >= 0 && rc.t >= 0 && rc.r <= ov.shot.w && rc.b <= ov.shot.h && rc.w() > 2 && rc.h() > 2 {
+                (ov.ring_kind, ov.sel) = (a.kind, Some(rc));
+                ov.open_ring((rc.l + rc.r) / 2, (rc.t + rc.b) / 2);
+            }
+        }
         if FROM_ICON.with(|f| f.replace(false)) {
             ov.opened_at = Some((at.x - ov.shot.x, at.y - ov.shot.y));
         }
@@ -732,7 +1232,7 @@ fn open_with(video: bool, menu: bool, press: Option<Carried>) {
             p.now = (p.now.0 - ov.shot.x, p.now.1 - ov.shot.y);
             (p.held, ov.carry(p))
         });
-        let mut host = Host { hwnd, memdc, dib, old_bmp, bits: bits as *mut u8, ov, gliding: false, pacer: None, half: 0 };
+        let mut host = Host { hwnd, memdc, dib, old_bmp, bits: bits as *mut u8, ov, gliding: false, pacer: None, half: 0, count: None, leaving: false, before: GetForegroundWindow() };
         super::fade::sample_motion();
         host.ov.animate = true;
         {
@@ -743,6 +1243,10 @@ fn open_with(video: bool, menu: bool, press: Option<Carried>) {
         host.ov.prev_ext = host.ov.extent();
         let size = (host.ov.shot.w, host.ov.shot.h);
         OV.with(|o| *o.borrow_mut() = Some(host));
+        // (a test's window is never on the screen)
+        if on_trial() {
+            return Ok(());
+        }
 
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
@@ -771,10 +1275,30 @@ fn open_with(video: bool, menu: bool, press: Option<Carried>) {
             }
         }
     }
+    Ok(())
 }
 
-/// The visible top-level windows, front to back, as rectangles in overlay coordinates.
-fn windows_on_screen(own: HWND, shot: &Shot) -> Vec<R> {
+/// How round Windows draws the corners of a window, in pixels of its screen: 8 units from
+/// Windows 11 on (build 22000), 4 where the window asks for small ones, none where it asks
+/// for none, fills its screen, or on Windows 10.
+pub fn corner_radius(build: u32, zoomed: bool, preference: u32, dpi: u32) -> f32 {
+    // (DWM_WINDOW_CORNER_PREFERENCE: 0 the system's choice, 1 not round, 2 round, 3 small)
+    if build < 22000 || zoomed || preference == 1 {
+        return 0.0;
+    }
+    (if preference == 3 { 4.0 } else { 8.0 }) * dpi.max(96) as f32 / 96.0
+}
+
+/// The windows on the screen, front to back (`Overlay::wins`), and how round each one's corners
+/// are (`Overlay::win_round`).
+fn wins_of(own: HWND, shot: &Shot) -> (Vec<R>, Vec<(R, f32)>) {
+    let all = windows_on_screen(own, shot);
+    (all.iter().map(|w| w.0).collect(), all)
+}
+
+/// The visible top-level windows, front to back, as rectangles in overlay coordinates, each
+/// with how round its corners are.
+fn windows_on_screen(own: HWND, shot: &Shot) -> Vec<(R, f32)> {
     // (over a made-up screen the real windows are not there: none, so that a pointer gliding
     // over it lights none of them, and nothing of the real desktop shows in a test picture)
     if crate::test_env("SKYSHOT_SELFTEST_SCREEN").is_some() {
@@ -783,7 +1307,8 @@ fn windows_on_screen(own: HWND, shot: &Shot) -> Vec<R> {
     use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
     struct Ctx {
         own: HWND,
-        out: Vec<RECT>,
+        build: u32,
+        out: Vec<(RECT, f32)>,
     }
     unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> BOOL {
         let ctx = &mut *(lp as *mut Ctx);
@@ -814,23 +1339,35 @@ fn windows_on_screen(own: HWND, shot: &Shot) -> Vec<R> {
             GetWindowRect(hwnd, &mut rc);
         }
         if rc.right - rc.left >= 40 && rc.bottom - rc.top >= 40 {
-            ctx.out.push(rc);
+            // (33: DWMWA_WINDOW_CORNER_PREFERENCE; a window that never set one, or a system
+            // that does not tell, leaves the system's choice)
+            let mut pref = 0u32;
+            if DwmGetWindowAttribute(hwnd, 33, &mut pref as *mut _ as *mut _, 4) != 0 {
+                pref = 0;
+            }
+            // (a window that covers its whole screen, as a film or a game does, is square too)
+            let mut mi: MONITORINFO = zeroed();
+            mi.cbSize = size_of::<MONITORINFO>() as u32;
+            let full = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi) != 0 && rc.left <= mi.rcMonitor.left && rc.top <= mi.rcMonitor.top && rc.right >= mi.rcMonitor.right && rc.bottom >= mi.rcMonitor.bottom;
+            let round = corner_radius(ctx.build, IsZoomed(hwnd) != 0 || full, pref, windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd));
+            ctx.out.push((rc, round));
         }
         1
     }
-    let mut ctx = Ctx { own, out: Vec::new() };
+    let mut ctx = Ctx { own, build: super::menucap::windows_build(), out: Vec::new() };
     unsafe {
         EnumWindows(Some(each), &mut ctx as *mut _ as LPARAM);
     }
     ctx.out
         .iter()
-        .map(|rc| R {
-            l: (rc.left - shot.x).clamp(0, shot.w),
-            t: (rc.top - shot.y).clamp(0, shot.h),
-            r: (rc.right - shot.x).clamp(0, shot.w),
-            b: (rc.bottom - shot.y).clamp(0, shot.h),
+        .map(|(rc, round)| {
+            let r = R { l: (rc.left - shot.x).clamp(0, shot.w), t: (rc.top - shot.y).clamp(0, shot.h), r: (rc.right - shot.x).clamp(0, shot.w), b: (rc.bottom - shot.y).clamp(0, shot.h) };
+            // (a window that reaches past the screen is cut there: its corners are not all in
+            // the picture, and it goes out square)
+            let whole = rc.left - shot.x >= 0 && rc.top - shot.y >= 0 && rc.right - shot.x <= shot.w && rc.bottom - shot.y <= shot.h;
+            (r, if whole { *round } else { 0.0 })
         })
-        .filter(|r| r.w() >= 40 && r.h() >= 40)
+        .filter(|(r, _)| r.w() >= 40 && r.h() >= 40)
         .collect()
 }
 
@@ -874,38 +1411,117 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
+/// Closes the overlay: what the next capture starts from is kept (`keep`), and the window goes.
 fn close(hwnd: HWND) {
-    let state = OV.with(|o| {
-        o.borrow().as_ref().map(|h| &h.ov).map(|ov| {
-            (
-                ov.color,
-                ov.width,
-                ov.sel.map(|s| [s.l + ov.shot.x, s.t + ov.shot.y, s.r + ov.shot.x, s.b + ov.shot.y]),
-            )
-        })
-    });
-    if let Some((color, width, rect)) = state {
-        config::update(|c| {
-            c.arrow_color = color;
-            c.arrow_width = width;
-            if rect.is_some() {
-                c.last_rect = rect;
-            }
-        });
-    }
+    keep();
     unsafe {
         DestroyWindow(hwnd);
     }
+}
+
+/// A capture was cancelled (`Action::Close`): its window fades away while the menu folds back
+/// (`Overlay::leave`, `Host::leave`), and goes when that is done; at once where nothing moves
+/// (less motion asked for, a one-shot run, a countdown).
+fn cancel(hwnd: HWND) {
+    // (how it stands: not leaving and cannot, just begun or still on its way, or gone)
+    let state = OV.with(|o| o.borrow_mut().as_mut().filter(|h| h.hwnd == hwnd).map(|h| if h.leaving { Some(h.ov.left()) } else { h.leave().then_some(false) }));
+    match state {
+        // (leaving: the frames go on until it has left)
+        Some(Some(false)) => {}
+        // (left: what was to be kept was kept when it began to leave)
+        Some(Some(true)) => unsafe {
+            DestroyWindow(hwnd);
+        },
+        _ => close(hwnd),
+    }
+}
+
+/// Keeps what the next capture starts from: the colour, the size and the area.
+fn keep() {
+    OV.with(|o| {
+        if let Some(h) = o.borrow().as_ref() {
+            keep_of(&h.ov);
+        }
+    });
+}
+
+fn keep_of(ov: &Overlay) {
+    let (color, width) = (ov.color, ov.width);
+    // (the place of a picture marked up again is not an area the user chose)
+    let rect = ov.sel.filter(|_| ov.laid.is_none()).map(|s| [s.l + ov.shot.x, s.t + ov.shot.y, s.r + ov.shot.x, s.b + ov.shot.y]);
+    config::update(|c| {
+        c.arrow_color = color;
+        c.arrow_width = width;
+        if rect.is_some() {
+            c.last_rect = rect;
+        }
+    });
 }
 
 fn perform(hwnd: HWND, act: Action) {
     match act {
         Action::None => return,
         Action::Close => {
-            close(hwnd);
+            cancel(hwnd);
             return;
         }
-        Action::Record | Action::Gif | Action::Scroll => {
+        Action::Count => {
+            OV.with(|o| {
+                if let Some(h) = o.borrow_mut().as_mut() {
+                    h.count_open();
+                }
+            });
+            return;
+        }
+        Action::Retake => {
+            // "Now" under Delay capture: the overlay's window is not on the screen for the
+            // moment the screen is taken again; the area and the marks stay as they are, the
+            // menu is back over the new picture and the shutter is heard, as at zero of a
+            // countdown. Nothing is saved or copied.
+            unsafe {
+                veil_style(hwnd, true, false);
+                SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+                windows_sys::Win32::Graphics::Dwm::DwmFlush();
+                windows_sys::Win32::Graphics::Dwm::DwmFlush();
+            }
+            // (and a capture card that could not be kept out of captures steps aside: thumb.rs)
+            let aside = super::thumb::step_aside();
+            let shot = screen_again();
+            // (the windows as they are on it: a picked window that is still exactly there keeps
+            // its shadow and round corners)
+            let wins = shot.as_ref().map(|s| wins_of(hwnd, s));
+            if aside {
+                super::thumb::step_back();
+            }
+            let taken = OV.with(|o| {
+                let mut g = o.borrow_mut();
+                let Some(h) = g.as_mut() else { return false };
+                if shot.map(|s| h.ov.retake_with(s, wins)).unwrap_or(false) {
+                    let (ov, frame) = h.parts();
+                    ov.compose(frame, ov.bounds());
+                    ov.prev_ext = ov.extent();
+                    true
+                } else {
+                    // (the old picture, the area and the marks stay; a note says so)
+                    let (t, l) = crate::ui::overlay::count::RETAKE_FAILED;
+                    crate::sound::play(crate::sound::Sound::Error);
+                    crate::notify(t, l);
+                    false
+                }
+            });
+            unsafe {
+                SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+                veil_style(hwnd, false, false);
+                InvalidateRect(hwnd, null_mut(), 0);
+            }
+            if taken {
+                crate::sound::play(crate::sound::Sound::Shutter);
+            }
+            return;
+        }
+        Action::Record | Action::Gif | Action::Scroll | Action::ScrollHand => {
+            let from = HANDOFF.with(|h| h.take());
+            let again = AGAIN.with(|a| a.take());
             let rect = OV.with(|o| {
                 o.borrow().as_ref().map(|h| &h.ov).and_then(|ov| {
                     ov.sel.map(|s| (s.l + ov.shot.x, s.t + ov.shot.y, s.r + ov.shot.x, s.b + ov.shot.y))
@@ -915,35 +1531,65 @@ fn perform(hwnd: HWND, act: Action) {
             close(hwnd);
             if act == Action::Scroll {
                 crate::scroll::start(l, t, r, b);
+            } else if act == Action::ScrollHand {
+                crate::scroll::start_hand(l, t, r, b);
             } else {
-                crate::rec::start(l, t, r, b, act == Action::Gif);
+                crate::rec::start_from(l, t, r, b, act == Action::Gif, from);
+                // (begun by a countdown: once saved, the overlay comes back over the area)
+                if let Some(a) = again {
+                    crate::rec::come_back(a);
+                }
             }
             return;
         }
         _ => {}
     }
-    // The selection as a picture, with its marks or without them, and where it is on the screen.
-    // A freeform area comes laid on white: reading its text, pinning and printing it have no
-    // use for see-through pixels (copying and saving it keep them: `clear_cut`).
-    let cut = |marks: bool| {
+    // The selection as a picture without its marks, for its text to be read: a freeform area
+    // (and a see-through backdrop, a window with its shadow, a see-through picture marked up
+    // again: `clear`) comes laid on white, as reading has no use for see-through pixels.
+    let bare = || {
         OV.with(|o| {
             o.borrow().as_ref().map(|h| &h.ov).and_then(|ov| {
-                let s = ov.sel?;
-                let img = ov.picture(marks)?;
-                let img = if ov.shaped() { output::on_white(&img) } else { img };
-                // (a freeform edge makes the picture larger on every side: it stands that much
-                // further out)
-                let pad = ((img.w as i32 - (s.r.min(ov.shot.w) - s.l.max(0))) / 2).max(0);
-                Some((img, s.l.max(0) + ov.shot.x - pad, s.t.max(0) + ov.shot.y - pad))
+                let img = ov.picture(false)?;
+                Some(if ov.clear() { output::on_white(&img) } else { img })
             })
         })
     };
-    // A freeform area with its see-through pixels, for copying and saving; None for a rectangle.
-    let clear_cut = || OV.with(|o| o.borrow().as_ref().map(|h| &h.ov).filter(|ov| ov.shaped()).and_then(|ov| ov.picture(true)));
+    // What goes out, made once (`picture_out`): the picture with its marks, wearing its
+    // backdrop or a window's shadow, its see-through pixels kept (`clear`: copied and saved
+    // as a PNG with alpha, pinned so, laid on white only for what has no use for them); where
+    // it lies on the screen; and where it shows there, for its card to fly in from.
+    let made = || {
+        OV.with(|o| {
+            o.borrow().as_ref().map(|h| &h.ov).and_then(|ov| {
+                let s = ov.sel?;
+                let img = ov.picture_out()?;
+                // (a freeform edge makes the picture larger on every side: it stands that much
+                // further out)
+                // (only that: a picture marked up again may be larger than it is shown)
+                // (a backdrop's margin and the room for a window's shadow do the same)
+                let pad = if ov.backdrop.is_none() && ov.shaped() { ((img.w as i32 - (s.r.min(ov.shot.w) - s.l.max(0))) / 2).max(0) } else { ov.outset() };
+                let (x, y) = (s.l.max(0) + ov.shot.x - pad, s.t.max(0) + ov.shot.y - pad);
+                // (a picture shown smaller flies from where it was seen, at the size it was
+                // seen; what goes out keeps its full size)
+                let from = ov.shown_out().map(|r| (r.l + ov.shot.x, r.t + ov.shot.y, r.w(), r.h())).unwrap_or((x, y, img.w as i32, img.h as i32));
+                Some(Made { clear: ov.clear(), img, x, y, from })
+            })
+        })
+    };
+    // Nothing made: there is no picture, or its backdrop is too large to be made. Then the
+    // picture stays open as it is, and the second is said.
+    let not_made = || {
+        if OV.with(|o| o.borrow().as_ref().is_some_and(|h| h.ov.backdrop.is_some() && h.ov.sel.is_some())) {
+            let (t, l) = crate::ui::overlay::backdrop::TOO_LARGE;
+            crate::sound::play(crate::sound::Sound::Error);
+            crate::notify(t, l);
+        }
+    };
     // The area of a capture that was completed (copied, saved, pinned): what "Repeat last
     // area" takes again. An area that was only selected and then closed is not one.
     let completed = || {
-        let rect = OV.with(|o| o.borrow().as_ref().and_then(|h| h.ov.sel.map(|s| [s.l + h.ov.shot.x, s.t + h.ov.shot.y, s.r + h.ov.shot.x, s.b + h.ov.shot.y])));
+        let rect = OV.with(|o| o.borrow().as_ref().and_then(|h| h.ov.sel.filter(|_| h.ov.laid.is_none()).map(|s| [s.l + h.ov.shot.x, s.t + h.ov.shot.y, s.r + h.ov.shot.x, s.b + h.ov.shot.y])));
         if let Some(rect) = rect {
             config::update(|c| c.last_shot = Some(rect));
         }
@@ -953,7 +1599,7 @@ fn perform(hwnd: HWND, act: Action) {
         Action::Ocr => {
             // The text is read from the screen as it was, without the marks drawn over it; the
             // words found are shown on the picture, to be picked with the mouse.
-            let Some((img, _, _)) = cut(false) else { return };
+            let Some(img) = bare() else { return };
             unsafe {
                 SetCursor(LoadCursorW(null_mut(), IDC_WAIT));
             }
@@ -965,13 +1611,16 @@ fn perform(hwnd: HWND, act: Action) {
                             InvalidateRect(hwnd, null_mut(), 0);
                         }
                     } else {
+                        crate::sound::play(crate::sound::Sound::Error);
                         crate::notify("No text found", "Nothing in the selection could be read as text.");
                     }
                 }
                 crate::ocr::Read::Nothing => {
+                    crate::sound::play(crate::sound::Sound::Error);
                     crate::notify("No text found", "Nothing in the selection could be read as text.");
                 }
                 crate::ocr::Read::Unavailable => {
+                    crate::sound::play(crate::sound::Sound::Error);
                     crate::notify("Text cannot be read here", "Windows has no text recognition installed for your languages (Settings, Time & language, Language).");
                 }
             }
@@ -980,7 +1629,7 @@ fn perform(hwnd: HWND, act: Action) {
         Action::Private => {
             // The text is read from the screen as it was (as for copying text); the private
             // details found get a blur each, and the overlay stays open to be checked.
-            let Some((img, _, _)) = cut(false) else { return };
+            let Some(img) = bare() else { return };
             unsafe {
                 SetCursor(LoadCursorW(null_mut(), IDC_WAIT));
             }
@@ -998,6 +1647,7 @@ fn perform(hwnd: HWND, act: Action) {
                 }
                 crate::ocr::Read::Nothing => crate::notify("Nothing private found", "No text could be read in the selection."),
                 crate::ocr::Read::Unavailable => {
+                    crate::sound::play(crate::sound::Sound::Error);
                     crate::notify("Text cannot be read here", "Windows has no text recognition installed for your languages (Settings, Time & language, Language).");
                 }
             }
@@ -1012,10 +1662,12 @@ fn perform(hwnd: HWND, act: Action) {
                 return;
             }
             if !crate::clip::copy_again(&hex) {
+                crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The colour could not be copied. Try again.");
                 return;
             }
             close(hwnd);
+            crate::sound::play(crate::sound::Sound::TextCopied);
             crate::notify("Copied the colour", &hex);
             return;
         }
@@ -1029,10 +1681,12 @@ fn perform(hwnd: HWND, act: Action) {
             }
             // (the picture stays open until the text is on the clipboard)
             if !crate::clip::copy_again(&t) {
+                crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The text could not be copied. The screenshot is still open: try again.");
                 return;
             }
             close(hwnd);
+            crate::sound::play(crate::sound::Sound::TextCopied);
             // (the note shows how the text begins)
             let first: String = t.lines().next().unwrap_or("").chars().take(46).collect();
             let more = t.chars().count() > first.chars().count();
@@ -1040,60 +1694,70 @@ fn perform(hwnd: HWND, act: Action) {
             return;
         }
         Action::Pin => {
-            let Some((img, x, y)) = cut(true) else { return };
-            // (a freeform area is pinned with its outside see-through)
-            let clear = clear_cut();
-            let img = clear.clone().unwrap_or(img);
+            let Some(Made { img, clear, x, y, .. }) = made() else { return not_made() };
             if crate::pin::count() >= crate::ui::pin::MAX {
+                crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "Pin limit reached. Close a pinned picture and try again.");
                 return;
             }
             // (pinned first, then the overlay goes: a picture that could not be pinned is
-            // still open)
-            if !crate::pin::open_with(img, x, y, clear.is_some()) {
+            // still open) (a freeform area is pinned with its outside see-through)
+            if !crate::pin::open_with(img, x, y, clear) {
+                crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The picture could not be pinned. It is still open.");
                 return;
             }
             completed();
             close(hwnd);
+            crate::sound::play(crate::sound::Sound::Shutter);
             return;
         }
         Action::Print => {
             // The selection as it would be copied, with its marks; the overlay goes and
-            // Skyshot's print window opens on it (print.rs).
-            let Some((img, _, _)) = cut(true) else { return };
+            // Skyshot's print window opens on it (print.rs). (laid on white: paper has no
+            // see-through pixels)
+            let Some(Made { img, clear, .. }) = made() else { return not_made() };
+            let img = if clear { output::on_white(&img) } else { img };
             completed();
             close(hwnd);
             config::count(config::Counted::Shot);
+            crate::sound::play(crate::sound::Sound::Shutter);
             if !super::print::open(img) {
+                crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The print window could not be opened.");
             }
             return;
         }
         _ => {}
     }
-    let clear = clear_cut();
-    let Some((img, _, _)) = cut(true) else { return };
+    let Some(made) = made() else { return not_made() };
+    let Made { img, clear, from, .. } = made;
     match act {
         Action::Copy => {
             // (the picture stays open until it is on the clipboard: a copy that fails loses
             // nothing, and can be tried again)
-            // (kept for the thumbnail that says it was copied)
-            let shown = notify.then(|| clear.clone().unwrap_or_else(|| img.clone()));
-            let copied = match &clear {
-                Some(c) => copy_clear(c),
-                None => copy_out(img),
+            // (the same picture is the thumbnail's that says it was copied: a see-through one
+            // is copied from where it is, and then goes to the card)
+            let (copied, card) = if clear {
+                let ok = copy_clear(&img);
+                (ok, notify.then_some(img))
+            } else {
+                let card = notify.then(|| img.clone());
+                (copy_out(img), card)
             };
             if !copied {
+                crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The screenshot could not be copied. It is still open: try again.");
             } else {
                 completed();
                 close(hwnd);
                 config::count(config::Counted::Shot);
-                match (shown, clear.is_some()) {
-                    (Some(img), true) => super::thumb::show_clear("Copied", img),
-                    (Some(img), false) => crate::shot_done("Copied", img),
-                    _ => {}
+                crate::sound::play(crate::sound::Sound::Shutter);
+                super::thumb::fly_from(from.0, from.1, from.2, from.3);
+                match card {
+                    Some(img) if clear => super::thumb::show_clear("Copied", img),
+                    Some(img) => crate::shot_done("Copied", img),
+                    None => {}
                 }
             }
         }
@@ -1105,34 +1769,79 @@ fn perform(hwnd: HWND, act: Action) {
             // Written beside its place and put there whole (a write that fails halfway leaves
             // no half file); and the picture stays open until it is saved, so that a save that
             // fails loses nothing.
-            let ok = match &clear {
-                Some(c) => output::encode_cut(c, ext, true),
-                None => output::encode_as(&img, ext),
-            }
-            .map(|d| config::write_safely(&path, &d))
-            .unwrap_or(false);
-            if !ok {
-                // (the empty file that held the name, if this save made it)
-                if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
-                    let _ = std::fs::remove_file(&path);
-                }
+            if !write_out(&img, clear, ext, &path) {
+                crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The screenshot could not be saved. It is still open: try again, or copy it.");
                 return;
             }
             completed();
             close(hwnd);
             config::count(config::Counted::Shot);
-            if notify && ext == "png" && clear.is_some() {
-                super::thumb::show_clear("Saved", clear.unwrap_or(img));
+            crate::sound::play(crate::sound::Sound::Shutter);
+            super::thumb::fly_from(from.0, from.1, from.2, from.3);
+            if notify && ext == "png" && clear {
+                super::thumb::show_clear("Saved", img);
             } else if notify && ext == "png" {
                 crate::shot_done("Saved", img);
             } else if notify {
-                // (a PDF: the same card in the corner, its buttons for the file)
-                super::thumb::show_pdf(img, &path);
+                // (a PDF: the same card in the corner, its buttons for the file; laid on white,
+                // as the PDF has it)
+                super::thumb::show_pdf(if clear { output::on_white(&img) } else { img }, &path);
             }
         }
         _ => {}
     }
+}
+
+/// Writes the picture to its file, whole or not at all; false when it could not be written
+/// (the empty file that held the name, if this save made it, is taken away again).
+fn write_out(img: &output::Image, clear: bool, ext: &str, path: &std::path::Path) -> bool {
+    let ok = if clear { output::encode_cut(img, ext, true) } else { output::encode_as(img, ext) }.map(|d| config::write_safely(path, &d)).unwrap_or(false);
+    if !ok && std::fs::metadata(path).map(|m| m.len() == 0).unwrap_or(false) {
+        let _ = std::fs::remove_file(path);
+    }
+    ok
+}
+
+/// The screen as it is now, for an area that is taken again.
+fn screen_again() -> Option<Shot> {
+    #[cfg(test)]
+    if on_trial() {
+        return TRIAL.with(|t| t.borrow().as_ref().and_then(|t| t.screen.as_ref().map(|s| Shot { x: s.x, y: s.y, w: s.w, h: s.h, px: s.px.clone() })));
+    }
+    capture::capture(config::get().capture_cursor)
+}
+
+/// Whether a test stands in for the screen (`Trial`).
+fn on_trial() -> bool {
+    #[cfg(test)]
+    return TRIAL.with(|t| t.borrow().is_some());
+    #[cfg(not(test))]
+    false
+}
+
+/// A test in place of the screen an area is taken again from (by a countdown, by "now", or
+/// by an overlay that comes back after a recording): its window is never put on the screen.
+#[cfg(test)]
+#[derive(Default)]
+struct Trial {
+    screen: Option<Shot>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TRIAL: RefCell<Option<Trial>> = const { RefCell::new(None) };
+}
+
+/// What goes out of the overlay, made once (`perform`): the picture, whether it keeps
+/// see-through pixels, where it lies on the screen, and where its card flies in from (x, y,
+/// w, h).
+struct Made {
+    img: output::Image,
+    clear: bool,
+    x: i32,
+    y: i32,
+    from: (i32, i32, i32, i32),
 }
 
 /// Puts a picture on the clipboard; and, when that worked, into the clipboard history and out
@@ -1190,6 +1899,10 @@ fn cursor_id(c: Cursor) -> *const u16 {
 
 impl Host {
     fn handle(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<LRESULT>, Action) {
+        // (leaving: it only paints its frames; the mouse goes through it, and no key is its own)
+        if self.leaving && !matches!(msg, WM_ERASEBKGND | WM_PAINT | WM_FRAME) {
+            return (None, Action::None);
+        }
         unsafe {
             let res = match msg {
                 WM_ERASEBKGND => (Some(1), Action::None),
@@ -1361,7 +2074,7 @@ impl Host {
                         p.pending.store(false, std::sync::atomic::Ordering::Release);
                     }
                     self.ov.tick();
-                    (Some(0), Action::None)
+                    (Some(0), if self.leaving { self.leave_frame() } else { self.count_frame() })
                 }
                 _ => (None, Action::None),
             };
@@ -1378,5 +2091,232 @@ impl Host {
             self.invalidate();
             res
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::corner_radius;
+
+    /// Mark up while the overlay is busy: refused before the screen is taken, the picture
+    /// given back as it was, and nothing said (the card or the history says it, once).
+    #[test]
+    fn a_picture_that_cannot_open_comes_back() {
+        use super::*;
+        let img = output::Image { w: 30, h: 20, px: [9u8, 80, 160, 255].repeat(600) };
+        let back = OV.with(|o| {
+            let _held = o.borrow_mut();
+            assert!(!can_open());
+            try_open_picture(img.clone())
+        });
+        let Err((why, back)) = back else { panic!("it opened") };
+        assert!(why == Refused::Busy && back.px == img.px && (back.w, back.h) == (30, 20));
+        let Err((why, back)) = try_open_picture(output::Image { w: 0, h: 0, px: Vec::new() }) else { panic!() };
+        assert!(why == Refused::Empty && back.w == 0);
+    }
+
+    /// An overlay over a made-up screen (grey `v`), with an area chosen and a mark drawn, in a
+    /// window that is never shown; and a made-up screen (grey `now`) for it to take again
+    /// (`Trial`).
+    fn on_a_made_up_screen(v: u8, now: Option<u8>) -> super::HWND {
+        use super::*;
+        let (w, h) = (640, 400);
+        let grey = |v: u8| Shot { x: 0, y: 0, w, h, px: [v, v, v, 255].repeat((w * h) as usize) };
+        unsafe {
+            let hinst = GetModuleHandleW(null_mut());
+            let class = wide("SkyshotOverlayTrial");
+            static REG: Once = Once::new();
+            REG.call_once(|| {
+                let mut wc: WNDCLASSW = zeroed();
+                wc.lpfnWndProc = Some(wndproc);
+                wc.hInstance = hinst;
+                wc.lpszClassName = class.as_ptr();
+                RegisterClassW(&wc);
+            });
+            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class.as_ptr(), std::ptr::null(), WS_POPUP, -32000, -32000, w, h, null_mut(), null_mut(), hinst, null_mut());
+            assert!(!hwnd.is_null());
+            let screen = GetDC(null_mut());
+            let memdc = CreateCompatibleDC(screen);
+            ReleaseDC(null_mut(), screen);
+            let mut bi: BITMAPINFO = zeroed();
+            bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            (bi.bmiHeader.biWidth, bi.bmiHeader.biHeight, bi.bmiHeader.biPlanes, bi.bmiHeader.biBitCount) = (w, -h, 1, 32);
+            let mut bits: *mut c_void = null_mut();
+            let dib = CreateDIBSection(memdc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            assert!(!dib.is_null() && !bits.is_null());
+            let old_bmp = SelectObject(memdc, dib);
+            let mut ov = Overlay::new(grey(v), 1.0, false, None, Vec::new(), vec![R { l: 0, t: 0, r: w, b: h }], COLORS[0], 5.0);
+            ov.animate = true;
+            ov.lbutton_down(100, 60);
+            ov.mouse_move(300, 200);
+            ov.mouse_move(500, 300);
+            ov.lbutton_up(500, 300);
+            assert_eq!(ov.sel, Some(R { l: 100, t: 60, r: 500, b: 300 }));
+            ov.marks.push(Mark::Rect { l: 150.0, t: 100.0, r: 300.0, b: 200.0, color: COLORS[0], width: 6.0 });
+            OV.with(|o| *o.borrow_mut() = Some(Host { hwnd, memdc, dib, old_bmp, bits: bits as *mut u8, ov, gliding: false, pacer: None, half: 0, count: None, leaving: false, before: std::ptr::null_mut() }));
+            TRIAL.with(|t| *t.borrow_mut() = Some(Trial { screen: now.map(grey) }));
+            hwnd
+        }
+    }
+
+    /// Zero of a countdown of `src` on the overlay that is open (its windows are made, and
+    /// never shown): what it hands on.
+    fn to_zero(src: crate::ui::overlay::Btn, style: Option<crate::ui::overlay::count::Style>) -> super::Action {
+        use super::*;
+        OV.with(|o| {
+            let mut g = o.borrow_mut();
+            let h = g.as_mut().unwrap();
+            assert!(h.ov.count_start(src, 3));
+            if let Some(style) = style {
+                h.ov.count.as_mut().unwrap().style = style;
+            }
+            use crate::win::count::Pane;
+            h.count = Some(CountWin { main: Pane::new(true), strips: [Pane::new(true), Pane::new(true), Pane::new(true), Pane::new(true)], hidden: true });
+            h.ov.count_age(3001.0);
+            h.count_frame()
+        })
+    }
+
+    /// Closed, as Esc or × would.
+    fn shut(hwnd: super::HWND) {
+        use super::*;
+        close(hwnd);
+        assert!(OV.with(|o| o.borrow().is_none()));
+    }
+
+    /// Delay capture takes the area again, and the rest is the user's. At zero of its
+    /// countdown (every look), and at once by its "now", the area is taken again with its
+    /// marks, the shutter is heard once, and the menu is back over the new picture (growing
+    /// back after a countdown). Nothing is saved, copied, counted or kept as a finished
+    /// capture. When the screen cannot be taken again all is as it was: the old picture, the
+    /// menu back, no shutter.
+    #[test]
+    fn a_delayed_capture_takes_the_area_again_and_nothing_more() {
+        use super::*;
+        use crate::sound::{asked, Sound};
+        use crate::ui::overlay::count::{Phase, Style};
+        use crate::ui::overlay::Btn;
+        let _held = config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("skyshot-delayed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (shots_dir, ask) = (config::get().shots_dir.clone(), config::get().ask_save);
+        config::update(|c| (c.shots_dir, c.ask_save) = (dir.to_string_lossy().to_string(), false));
+        let (shots, last) = (config::get().stats.shots, config::get().last_shot);
+        let clip = unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+        for (how, style) in [("zero", Style::Bang), ("zero", Style::Follow), ("zero", Style::Edge), ("now", Style::Bang)] {
+            let what = format!("{how}, {style:?}");
+            let hwnd = on_a_made_up_screen(90, Some(200));
+            asked();
+            if how == "zero" {
+                assert_eq!(to_zero(Btn::Delay, Some(style)), Action::None, "{what}: zero hands nothing on");
+            } else {
+                perform(hwnd, Action::Retake);
+            }
+            let back = OV.with(|o| o.borrow().as_ref().map(|h| (h.ov.shot.px[0], h.ov.marks.len(), h.ov.sel, h.ov.count.as_ref().map(|c| c.phase))));
+            let phase = if how == "zero" { Some(Phase::Back) } else { None };
+            assert_eq!(back, Some((200, 1, Some(R { l: 100, t: 60, r: 500, b: 300 }), phase)), "{what}: not open on the new picture");
+            assert_eq!(asked().iter().filter(|s| !matches!(s, Sound::Tick | Sound::LastTick)).copied().collect::<Vec<_>>(), vec![Sound::Shutter], "{what}: one shutter");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "{what}: saved");
+            shut(hwnd);
+        }
+        assert_eq!((config::get().stats.shots, config::get().last_shot), (shots, last), "counted or kept");
+        assert_eq!(unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() }, clip, "copied");
+        // The screen cannot be taken again at zero: the menu comes back over the old picture
+        // (the system's note says so; not shown here), and no shutter.
+        let hwnd = on_a_made_up_screen(90, None);
+        asked();
+        let failed = OV.with(|o| {
+            let mut g = o.borrow_mut();
+            let h = g.as_mut().unwrap();
+            assert!(h.ov.count_start(Btn::Delay, 3));
+            h.ov.count_age(3001.0);
+            // (as `count_frame` asks at zero, without its windows)
+            let shot = screen_again();
+            !h.ov.count_shot_with(shot, None) && h.ov.count.as_ref().map(|c| c.phase) == Some(Phase::Cancel) && h.ov.shot.px[0] == 90
+        });
+        assert!(failed && !asked().contains(&Sound::Shutter));
+        shut(hwnd);
+        TRIAL.with(|t| *t.borrow_mut() = None);
+        config::update(|c| (c.shots_dir, c.ask_save) = (shots_dir, ask));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A recording a countdown started (Record and GIF) is saved as always when it stops,
+    /// once, and then the overlay is back: over a fresh picture of the screen, the same area
+    /// selected, the same menu. One begun with a plain click ends as always; and when the
+    /// screen cannot be taken, nothing comes back and nothing is said.
+    #[test]
+    fn a_delayed_recording_brings_the_overlay_back_once_saved() {
+        use super::*;
+        use crate::sound::{asked, Sound};
+        use crate::ui::overlay::{radial::Kind, Btn};
+        use crate::win::rec::{wrap_up, SAVED};
+        let _held = config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (ask, menu) = (config::get().ask_save, config::get().capture_menu);
+        // (the menu chosen in Settings is the toolbar: the ring it had comes back all the same)
+        config::update(|c| (c.ask_save, c.capture_menu) = (false, 0));
+        let dir = std::env::temp_dir().join(format!("skyshot-rec-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let film = |name: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, b"GIF89a").unwrap();
+            p
+        };
+        let area = R { l: 100, t: 60, r: 500, b: 300 };
+        for (src, act, kind) in [(Btn::Gif, Action::Gif, Some(Kind::Two)), (Btn::Record, Action::Record, Some(Kind::One)), (Btn::Gif, Action::Gif, None)] {
+            let what = format!("{src:?} {kind:?}");
+            let hwnd = on_a_made_up_screen(90, Some(200));
+            OV.with(|o| {
+                let mut g = o.borrow_mut();
+                let ov = &mut g.as_mut().unwrap().ov;
+                (ov.ring_kind, ov.ring) = (kind, None);
+                ov.open_ring(300, 180);
+            });
+            assert_eq!(to_zero(src, None), act, "{what}");
+            let again = AGAIN.with(|a| a.take()).expect("where it came from");
+            assert_eq!(again, Again { area: (100, 60, 500, 300), kind, video: false }, "{what}");
+            // (the overlay goes, as `perform` closes it for the recording)
+            shut(hwnd);
+            // Stop: saved once, its sound, and the overlay back.
+            let path = film("a.gif");
+            SAVED.with(|s| s.borrow_mut().clear());
+            asked();
+            wrap_up(true, path.clone(), Some(again));
+            assert_eq!((SAVED.with(|s| s.borrow().clone()), asked()), (vec![path], vec![Sound::RecordStop]), "{what}");
+            let back = OV.with(|o| o.borrow().as_ref().map(|h| (h.ov.shot.px[0], h.ov.sel, h.ov.ring_kind, h.ov.ring.is_some(), h.ov.count.is_none(), h.ov.marks.len(), unsafe { IsWindowVisible(h.hwnd) })));
+            assert_eq!(back, Some((200, Some(area), kind, kind.is_some(), true, 0, 0)), "{what}: not back");
+            let hwnd = OV.with(|o| o.borrow().as_ref().unwrap().hwnd);
+            shut(hwnd);
+        }
+        // Begun with a plain click: saved, and nothing comes back.
+        let path = film("b.gif");
+        SAVED.with(|s| s.borrow_mut().clear());
+        asked();
+        wrap_up(true, path.clone(), None);
+        assert_eq!((SAVED.with(|s| s.borrow().clone()), asked()), (vec![path], vec![Sound::RecordStop]));
+        assert!(OV.with(|o| o.borrow().is_none()));
+        // The screen cannot be taken: saved, and nothing more.
+        TRIAL.with(|t| *t.borrow_mut() = Some(Trial { screen: None }));
+        asked();
+        wrap_up(true, film("c.gif"), Some(Again { area: (100, 60, 500, 300), kind: None, video: false }));
+        assert_eq!((asked(), OV.with(|o| o.borrow().is_none())), (vec![Sound::RecordStop], true));
+        TRIAL.with(|t| *t.borrow_mut() = None);
+        config::update(|c| (c.ask_save, c.capture_menu) = (ask, menu));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_windows_corners_are_as_round_as_windows_draws_them() {
+        // (Windows 11: 8 units, more pixels on a denser screen; 4 where the window asks for small)
+        assert_eq!(corner_radius(22631, false, 0, 96), 8.0);
+        assert_eq!(corner_radius(22000, false, 2, 144), 12.0);
+        assert_eq!(corner_radius(26100, false, 0, 192), 16.0);
+        assert_eq!(corner_radius(22631, false, 3, 96), 4.0);
+        // (square: Windows 10, a window that fills its screen, one that asks for no rounding)
+        assert_eq!(corner_radius(19045, false, 0, 96), 0.0);
+        assert_eq!(corner_radius(22631, true, 0, 96), 0.0);
+        assert_eq!(corner_radius(22631, false, 1, 96), 0.0);
     }
 }

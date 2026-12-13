@@ -13,6 +13,7 @@ mod glass;
 mod history;
 mod icon;
 mod output;
+mod sound;
 mod sync;
 mod text;
 mod trim;

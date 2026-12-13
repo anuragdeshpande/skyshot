@@ -23,17 +23,29 @@ pub enum Kind {
     Devices,
     History,
     Settings,
+    /// The live preview beside the Settings window (setside.rs): a child of it that never
+    /// takes the keyboard.
+    SettingsLive,
     Welcome,
     /// A pinned screenshot (its number: there can be several).
     Pinned(u32),
     /// The thumbnail of a capture, in a corner of the screen.
     Thumb,
+    /// The capture's picture flying in to its thumbnail (thumb.rs `Fly`).
+    Flight,
     /// The window that trims a recording.
     Trim,
     /// A short list to pick from (the computers to pin a picture on).
     Pick,
     /// Skyshot's print window.
     Print,
+    /// The control of a whole page scrolled by hand.
+    Hand,
+    /// The test's own page under Whole page (wholetest.rs).
+    TestPage,
+    /// A countdown's windows while the screen is live (count.rs): 0 its shape, 1 to 4 the thin
+    /// ones along the area's edges.
+    Count(u8),
 }
 
 /// What happened in a window. Positions are in pixels of its buffer, from the top-left.
@@ -58,6 +70,9 @@ pub enum Ev {
     ResignKey,
     /// Shift (or another modifier) was pressed or let go; whether Shift is now held.
     Flags(bool),
+    /// The window now has this many pixels to the point (another screen, or its scaling
+    /// changed): `Surface::rescale` makes its buffer anew, and the owner draws it again.
+    Rescale(f64),
 }
 
 /// Whether an "other" button's event is the middle button's (AppKit's button 2). The side
@@ -120,6 +135,22 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, dirty: NSRect) {
             self.send(Ev::Draw(dirty));
+        }
+
+        // The window went to a screen with another number of pixels to the point (or that
+        // screen's scaling changed under it): its owner draws it anew at that scale.
+        #[unsafe(method(viewDidChangeBackingProperties))]
+        fn backing_changed(&self) {
+            let k: f64 = unsafe {
+                let win: Option<Retained<AnyObject>> = msg_send![self, window];
+                match win {
+                    Some(w) => msg_send![&*w, backingScaleFactor],
+                    None => return,
+                }
+            };
+            if k > 0.0 && (k - self.ivars().scale.get()).abs() > 0.01 {
+                self.send(Ev::Rescale(k));
+            }
         }
 
         #[unsafe(method(mouseDown:))]
@@ -378,6 +409,40 @@ impl Surface {
         true
     }
 
+    /// Lets a window that never takes the keyboard (a `NONACTIVATING` panel) take it now, or no
+    /// longer (`on`): the pinned history's search field. A panel of that kind takes it without
+    /// bringing Skyshot forward, so the app in front stays the one in front.
+    pub fn take_keys(&self, on: bool) {
+        self.win.ivars().key.set(on);
+        if on {
+            unsafe {
+                let _: () = msg_send![&*self.win, makeKeyWindow];
+                let _: bool = msg_send![&*self.win, makeFirstResponder: &*self.view];
+            }
+        }
+    }
+
+    /// The keyboard taken by `take_keys` goes back to the app in front: the window stops taking
+    /// it, and is taken off the screen and put back at once, which is what makes macOS give the
+    /// keys to the app's own window again (nothing is drawn in between).
+    pub fn give_keys_back(&self) {
+        self.win.ivars().key.set(false);
+        unsafe {
+            let key: bool = msg_send![&*self.win, isKeyWindow];
+            if key {
+                let _: () = msg_send![&*self.win, orderOut: std::ptr::null::<AnyObject>()];
+                let _: () = msg_send![&*self.win, orderFrontRegardless];
+            }
+        }
+    }
+
+    /// Whether the window may take the keyboard from now on. It does not take it here, nor give
+    /// it up: the overlay forbids it while the screen is live under a countdown or while it
+    /// leaves, so that no click or `show` makes it key meanwhile.
+    pub fn allow_keys(&self, on: bool) {
+        self.win.ivars().key.set(on);
+    }
+
     /// Puts the window on screen; with `key` it also takes the keyboard.
     pub fn show(&self, key: bool) {
         unsafe {
@@ -424,6 +489,44 @@ impl Surface {
     pub fn set_scale(&mut self, k: f64) {
         self.scale = k;
         self.view.ivars().scale.set(k);
+    }
+
+    /// The blurred screen behind this window's glass (its frame less a margin of `m` points
+    /// all round, `w` x `h` points), at the window's scale; the window itself is left out.
+    pub fn glass_behind(&self, m: f64, w: f64, h: f64) -> Option<tiny_skia::Pixmap> {
+        if !super::capture::allowed() {
+            return None;
+        }
+        let frame: NSRect = unsafe { msg_send![&*self.win, frame] };
+        let main_h = super::capture::screens().first().map(|s| s.h).unwrap_or(0.0);
+        let (x, y) = (frame.origin.x + m, main_h - (frame.origin.y + frame.size.height) + m);
+        let (pw, ph) = ((w * self.scale) as i32, (h * self.scale) as i32);
+        let (bw, bh, px) = super::capture::capture_points_behind(x, y, w, h, self.number() as u32)?;
+        crate::glass::backdrop(&px, bw as usize, bh as usize, 0, 0, pw, ph)
+    }
+
+    /// A new number of pixels to the point, with a buffer of the window's size at it (what it
+    /// shows is drawn again by the caller). True when the scale did change.
+    pub fn rescale(&mut self, k: f64) -> bool {
+        if (k - self.scale).abs() <= 0.01 {
+            return false;
+        }
+        self.set_scale(k);
+        let frame: NSRect = unsafe { msg_send![&*self.win, frame] };
+        let (pw, ph) = ((frame.size.width * k).round() as i32, (frame.size.height * k).round() as i32);
+        self.buf = vec![0u8; (pw.max(1) * ph.max(1) * 4) as usize];
+        self.w = pw.max(1);
+        self.h = ph.max(1);
+        true
+    }
+
+    /// Moves the window by (dx, dy) points (dy down), wherever it is: a window that rises as it
+    /// fades in, even one the user has dragged meanwhile.
+    pub fn shift(&self, dx: f64, dy: f64) {
+        unsafe {
+            let f: NSRect = msg_send![&*self.win, frame];
+            let _: () = msg_send![&*self.win, setFrameOrigin: NSPoint::new(f.origin.x + dx, f.origin.y - dy)];
+        }
     }
 
     /// Puts the window at (x, y), `w` x `h` points (from the top-left of the main screen), with

@@ -110,6 +110,70 @@ pub fn panel(pm: &mut PixmapMut, bd: Option<&Pixmap>, x: f32, y: f32, w: f32, h:
     stroke_rrect(pm, x, y, w, h, r, 1.0, layer(), la(30));
 }
 
+/// The glass of a panel alone (what `panel` fills between its shadow and its hairline), in a
+/// picture of pw by ph pixels of its own: the costly part of a large panel, which a window
+/// that is drawn again and again keeps (`panel_kept`).
+pub fn panel_glass(pw: i32, ph: i32, bd: Option<&Pixmap>, x: f32, y: f32, w: f32, h: f32, r: f32, sc: f32, tint: u8) -> Vec<u8> {
+    let mut px = vec![0u8; (pw.max(1) * ph.max(1) * 4) as usize];
+    if let (Some(mut pm), Some(path)) = (PixmapMut::from_bytes(&mut px, pw.max(1) as u32, ph.max(1) as u32), rrect(x, y, w, h, r)) {
+        fill(&mut pm, bd, &path, x, y, w, h, sc, tint);
+    }
+    px
+}
+
+/// `panel` for a panel `h` high, with its glass taken from `kept`: the glass of a panel at the
+/// same place, as wide, with the same corners and at least as high, from `panel_glass` for a
+/// picture as wide as this one. A window whose height glides, or that is drawn again for
+/// every frame of something moving in it, fills its glass once and not every time (the glass
+/// of the Settings window at 200 % was half of each of its frames). The glass of a point does
+/// not depend on how high the panel is, as long as both are large surfaces (`fill_lit` calms
+/// those alike), so only the lower corners are cut anew here.
+pub fn panel_kept(pm: &mut PixmapMut, kept: &[u8], x: f32, y: f32, w: f32, h: f32, r: f32, sc: f32) {
+    shadow(pm, x, y, w, h, r, sc);
+    stroke_rrect(pm, x - 1.0, y - 1.0, w + 2.0, h + 2.0, r + 1.0, 1.0, 0x000000, 70);
+    let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+    let (x0, x1) = ((x.floor() as i32).clamp(0, pw), ((x + w).ceil() as i32).clamp(0, pw));
+    let (y0, y1) = ((y.floor() as i32).clamp(0, ph), ((y + h).ceil() as i32).clamp(0, ph));
+    let rows = (kept.len() / (pw.max(1) as usize * 4)) as i32;
+    let data = pm.data_mut();
+    // (how far into a row the edge's soft pixels reach: laid over what is there; between
+    // them the glass is solid and simply copied)
+    let soft = 3.min((x1 - x0) / 2);
+    for yy in y0..y1.min(rows) {
+        let row = (yy * pw) as usize * 4;
+        // (the lower corners: how much of each pixel of this row the panel covers)
+        let dy = (yy as f32 + 0.5) - (y + h - r);
+        let cut = if dy > 0.0 { (r - (r * r - dy * dy).max(0.0).sqrt()).ceil() as i32 + 2 } else { 0 }.min((x1 - x0) / 2);
+        // (the upper corners: the kept glass is already cut there, see-through outside its
+        // round; it is laid over the shadow as the edges are, not copied onto it, or the
+        // shadow outside the round is wiped and what lies behind the window shows through,
+        // which only a light page makes plain)
+        let up = (y + r) - (yy as f32 + 0.5);
+        let cut_up = if up > 0.0 { (r - (r * r - up * up).max(0.0).sqrt()).ceil() as i32 + 2 } else { 0 }.min((x1 - x0) / 2);
+        let edge = soft.max(cut).max(cut_up);
+        let (a, b) = (row + (x0 + edge) as usize * 4, row + (x1 - edge) as usize * 4);
+        if b > a {
+            data[a..b].copy_from_slice(&kept[a..b]);
+        }
+        for xx in (x0..x0 + edge).chain(x1 - edge..x1) {
+            let i = row + xx as usize * 4;
+            let cover = if dy > 0.0 {
+                let dx = ((x + r) - (xx as f32 + 0.5)).max((xx as f32 + 0.5) - (x + w - r)).max(0.0);
+                (r + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let k = (cover * 256.0) as u32;
+            let sa = (kept[i + 3] as u32 * k) >> 8;
+            for c in 0..4 {
+                data[i + c] = (((kept[i + c] as u32 * k) >> 8) + (data[i + c] as u32 * (255 - sa) + 127) / 255).min(255) as u8;
+            }
+        }
+    }
+    // One hairline of one physical pixel, which also follows the rounded corners.
+    stroke_rrect(pm, x, y, w, h, r, 1.0, layer(), la(30));
+}
+
 /// The panel's shadow: fourteen soft layers, each drawn round the panel only (the glass covers
 /// all of the inside; a hole 2 pixels in from its edge keeps that soft edge on its shadow).
 ///
@@ -121,7 +185,7 @@ pub fn panel(pm: &mut PixmapMut, bd: Option<&Pixmap>, x: f32, y: f32, w: f32, h:
 /// height glides, asks for a new size every frame and still draws no new shadow.
 fn shadow(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, sc: f32) {
     thread_local! {
-        static KEPT: std::cell::RefCell<Vec<([i32; 6], usize, Vec<u8>)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static KEPT: std::cell::RefCell<Vec<([i32; 8], usize, Vec<u8>)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let reach = 28.0 * sc;
     let (ox, oy) = ((x - reach).floor(), (y - reach).floor());
@@ -137,7 +201,10 @@ fn shadow(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, sc: f32) {
     let size = |w: f32, h: f32| ((w + 2.0 * reach + 2.0).ceil().max(1.0) as usize, (h + 2.0 * reach + 8.0 * sc + 2.0).ceil().max(1.0) as usize);
     let ((sw, sh), (cw, ch)) = (size(w, h), size(kw, kh));
     let q = |v: f32| (v * 64.0).round() as i32;
-    let key = [q(kw), q(kh), q(r), q(sc), q(fx), q(fy)];
+    // (the kept picture's own size is in the key too: two widths a hair apart round to one
+    // key and still fill a different number of pixels, and the rows of the one would be read
+    // with the other's width, past the end of the picture)
+    let key = [q(kw), q(kh), q(r), q(sc), q(fx), q(fy), cw as i32, ch as i32];
     KEPT.with(|k| {
         let mut k = k.borrow_mut();
         if let Some(i) = k.iter().position(|(kk, _, _)| *kk == key) {
@@ -223,51 +290,40 @@ pub fn fill(pm: &mut PixmapMut, bd: Option<&Pixmap>, path: &Path, x: f32, y: f32
 /// the larger menu sizes on a 4K screen that was most of a frame of the ring's opening and of
 /// the toolbar.) The result is what the three fills gave, to within a rounding.
 pub fn fill_lit(pm: &mut PixmapMut, bd: Option<&Pixmap>, path: &Path, x: f32, y: f32, w: f32, h: f32, sc: f32, tint: u8, sheen: Option<(f32, f32, u8)>) {
-    let Some(bd) = bd else {
-        pm.fill_path(path, &paint(solid_rgb(), 255), FillRule::Winding, Transform::identity(), None);
-        if let Some((top, height, a)) = sheen {
-            let stops = vec![GradientStop::new(0.0, col(0xffffff, a)), GradientStop::new(0.4, col(0xffffff, 0))];
-            let mid = path.bounds().x() + path.bounds().width() / 2.0;
-            if let Some(sh) = LinearGradient::new(Point::from_xy(mid, top), Point::from_xy(mid, top + height), stops, SpreadMode::Pad, Transform::identity()) {
-                let mut pt = Paint::default();
-                pt.anti_alias = true;
-                pt.shader = sh;
-                pm.fill_path(path, &pt, FillRule::Winding, Transform::identity(), None);
-            }
-        }
-        return;
-    };
+    fill_lit_with(pm, bd.map(|b| (b, stats(b))), path, x, y, w, h, sc, tint, sheen)
+}
+
+/// What the glass takes from a backdrop before it draws on it: the average of its colours, and
+/// how bright it is.
+#[derive(Clone, Copy)]
+pub struct Stats {
+    avg: [u32; 4],
+    lum: u32,
+}
+
+/// The `Stats` of a backdrop: worked out once where one backdrop serves several shapes (the
+/// round menu's bands, arcs and hub), and not again for each of them.
+pub fn stats(bd: &Pixmap) -> Stats {
     let d = bd.data();
     let n = (d.len() / 4).max(1) as u32;
-    // A large surface is calmed: its colours are pulled towards their average, so that
-    // a bright window or a strong colour behind it shows as a hint and not as a cloud.
-    // A small panel keeps what is behind it. (Measured in units, not pixels: the same
-    // on every screen.)
-    let keep = (1.0 - (w.min(h) / sc - 192.0) / 288.0).clamp(0.22, 1.0);
     let (mut m, mut lum) = ([0u64; 3], 0u32);
     for q in d.as_chunks::<4>().0 {
         m = [m[0] + q[0] as u64, m[1] + q[1] as u64, m[2] + q[2] as u64];
         lum += (q[0] as u32 + q[1] as u32 * 2 + q[2] as u32) / 4;
     }
-    let avg = [(m[0] / n as u64) as u32, (m[1] / n as u64) as u32, (m[2] / n as u64) as u32, 255];
-    let calm = if keep < 1.0 { ((1.0 - keep) * 255.0) as u32 } else { 0 };
-    // Over a bright page the tint gets denser, so the text keeps its contrast.
-    let lum = lum / n;
-    // (the light theme does the opposite: denser over a dark page)
-    let lum = if theme() == 1 { 255 - lum } else { lum };
-    let tint = if theme() == 2 {
-        // OLED is black glass: only a trace of what is behind shows, on any page.
-        238 + 10 * lum / 255
-    } else {
-        (tint as u32 + (215u32.saturating_sub(tint as u32)) * lum / 255).min(240)
+    Stats { avg: [(m[0] / n as u64) as u32, (m[1] / n as u64) as u32, (m[2] / n as u64) as u32, 255], lum: lum / n }
+}
+
+/// `fill_lit` with the backdrop's `Stats` already worked out.
+pub fn fill_lit_with(pm: &mut PixmapMut, bd: Option<(&Pixmap, Stats)>, path: &Path, x: f32, y: f32, w: f32, h: f32, sc: f32, tint: u8, sheen: Option<(f32, f32, u8)>) {
+    let Some((bd, st)) = bd else {
+        fill_plain(pm, path, sheen);
+        return;
     };
-    let g = glass_rgb();
-    let glass = [g & 0xff, (g >> 8) & 0xff, (g >> 16) & 0xff, 255];
+    let lit = Lit::new(bd, st, x, y, w, h, sc, tint, sheen);
     // The part of the picture the shape can touch, and how much of each pixel there it covers.
     let (pw, ph) = (pm.width() as i32, pm.height() as i32);
-    let b = path.bounds();
-    let (l, t) = ((b.left().floor() as i32 - 1).max(0), (b.top().floor() as i32 - 1).max(0));
-    let (r, bt) = ((b.right().ceil() as i32 + 1).min(pw), (b.bottom().ceil() as i32 + 1).min(ph));
+    let [l, t, r, bt] = reach(std::slice::from_ref(path), pw, ph);
     if r <= l || bt <= t {
         return;
     }
@@ -275,67 +331,143 @@ pub fn fill_lit(pm: &mut PixmapMut, bd: Option<&Pixmap>, path: &Path, x: f32, y:
     let Some(mut mask) = Mask::new(mw as u32, mh as u32) else { return };
     mask.fill_path(path, FillRule::Winding, true, Transform::from_translate(-l as f32, -t as f32));
     let cover = mask.data();
-    let (bw, bh) = (bd.width() as i32, bd.height() as i32);
-    // (x * y / 255, rounded)
-    let mul = |a: u32, b: u32| {
-        let v = a * b + 128;
-        (v + (v >> 8)) >> 8
-    };
-    let toward = |px: &mut [u8], to: &[u32; 4], k: u32| {
-        for c in 0..4 {
-            let v = px[c] as u32;
-            px[c] = (mul(v, 255 - k) + mul(to[c], k)).min(255) as u8;
+    rows_par(pm.data_mut(), pw, [l, t, r, bt], |i, line| lit.row(line, &cover[i * mw..(i + 1) * mw], t + i as i32, l));
+}
+
+/// The glass where there is no backdrop to show through it: the plain colour, and the sheen.
+fn fill_plain(pm: &mut PixmapMut, path: &Path, sheen: Option<(f32, f32, u8)>) {
+    pm.fill_path(path, &paint(solid_rgb(), 255), FillRule::Winding, Transform::identity(), None);
+    if let Some((top, height, a)) = sheen {
+        let stops = vec![GradientStop::new(0.0, col(0xffffff, a)), GradientStop::new(0.4, col(0xffffff, 0))];
+        let mid = path.bounds().x() + path.bounds().width() / 2.0;
+        if let Some(sh) = LinearGradient::new(Point::from_xy(mid, top), Point::from_xy(mid, top + height), stops, SpreadMode::Pad, Transform::identity()) {
+            let mut pt = Paint::default();
+            pt.anti_alias = true;
+            pt.shader = sh;
+            pm.fill_path(path, &pt, FillRule::Winding, Transform::identity(), None);
         }
-    };
-    // A plain colour laid over a pixel, `alpha` of 255 strong, where the shape covers `c` of
-    // 255 of the pixel: the arithmetic of the fill this stands for, to the last bit.
-    let pre = |rgb: &[u32; 4], alpha: u32| [0, 1, 2].map(|k| (rgb[k] * alpha + 127) / 255);
-    let (avg_pre, glass_pre) = (pre(&avg, calm), pre(&glass, tint));
-    let over = |px: &mut [u8], pre: &[u32; 3], alpha: u32, c: u32| {
-        let part = |v: u32| if c == 255 { v } else { (v * c + 255) >> 8 };
-        let a = part(alpha);
-        for k in 0..4 {
-            let s = if k < 3 { part(pre[k]) } else { a };
-            px[k] = (s + ((px[k] as u32 * (255 - a) + 255) >> 8)).min(255) as u8;
-        }
-    };
-    rows_par(pm.data_mut(), pw, [l, t, r, bt], |i, line| {
-        let yy = t + i as i32;
+    }
+}
+
+/// The part of a picture `pw` by `ph` that the shapes can touch (left, top, right, bottom).
+fn reach(paths: &[Path], pw: i32, ph: i32) -> [i32; 4] {
+    let (mut l, mut t, mut r, mut b) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    for p in paths {
+        let q = p.bounds();
+        (l, t, r, b) = (l.min(q.left().floor() as i32 - 1), t.min(q.top().floor() as i32 - 1), r.max(q.right().ceil() as i32 + 1), b.max(q.bottom().ceil() as i32 + 1));
+    }
+    [l.max(0), t.max(0), r.min(pw), b.min(ph)]
+}
+
+/// (x * y / 255, rounded)
+fn mul(a: u32, b: u32) -> u32 {
+    let v = a * b + 128;
+    (v + (v >> 8)) >> 8
+}
+
+/// The glass of `fill_lit` for one backdrop, ready to be laid down row by row (`row`).
+struct Lit<'a> {
+    d: &'a [u8],
+    bw: i32,
+    bh: i32,
+    x: f32,
+    y: f32,
+    calm: u32,
+    tint: u32,
+    avg_pre: [u32; 3],
+    glass_pre: [u32; 3],
+    sheen: Option<(f32, f32, u8)>,
+}
+
+impl<'a> Lit<'a> {
+    fn new(bd: &'a Pixmap, st: Stats, x: f32, y: f32, w: f32, h: f32, sc: f32, tint: u8, sheen: Option<(f32, f32, u8)>) -> Lit<'a> {
+        // A large surface is calmed: its colours are pulled towards their average, so that
+        // a bright window or a strong colour behind it shows as a hint and not as a cloud.
+        // A small panel keeps what is behind it. (Measured in units, not pixels: the same
+        // on every screen.)
+        let keep = (1.0 - (w.min(h) / sc - 192.0) / 288.0).clamp(0.22, 1.0);
+        let avg = st.avg;
+        let calm = if keep < 1.0 { ((1.0 - keep) * 255.0) as u32 } else { 0 };
+        // Over a bright page the tint gets denser, so the text keeps its contrast.
+        let lum = st.lum;
+        // (the light theme does the opposite: denser over a dark page)
+        let lum = if theme() == 1 { 255 - lum } else { lum };
+        let tint = if theme() == 2 {
+            // OLED is black glass: only a trace of what is behind shows, on any page.
+            238 + 10 * lum / 255
+        } else {
+            (tint as u32 + (215u32.saturating_sub(tint as u32)) * lum / 255).min(240)
+        };
+        let g = glass_rgb();
+        let glass = [g & 0xff, (g >> 8) & 0xff, (g >> 16) & 0xff, 255];
+        // A plain colour laid over a pixel, `alpha` of 255 strong: the arithmetic of the fill
+        // this stands for, to the last bit.
+        let pre = |rgb: &[u32; 4], alpha: u32| [0, 1, 2].map(|k| (rgb[k] * alpha + 127) / 255);
+        Lit { d: bd.data(), bw: bd.width() as i32, bh: bd.height() as i32, x, y, calm, tint, avg_pre: pre(&avg, calm), glass_pre: pre(&glass, tint), sheen }
+    }
+
+    /// One row of it: `line` are the pixels from the column `l` on in the row `yy` of the
+    /// picture, `cov` how much of each the shape covers.
+    fn row(&self, line: &mut [u8], cov: &[u8], yy: i32, l: i32) {
+        let (d, bw, bh) = (self.d, self.bw, self.bh);
+        let (calm, tint) = (self.calm, self.tint);
+        let toward = |px: &mut [u8], to: &[u32; 4], k: u32| {
+            for c in 0..4 {
+                let v = px[c] as u32;
+                px[c] = (mul(v, 255 - k) + mul(to[c], k)).min(255) as u8;
+            }
+        };
+        // (where the shape covers `c` of 255 of the pixel)
+        let over = |px: &mut [u8], pre: &[u32; 3], alpha: u32, c: u32| {
+            let part = |v: u32| if c == 255 { v } else { (v * c + 255) >> 8 };
+            let a = part(alpha);
+            for k in 0..4 {
+                let s = if k < 3 { part(pre[k]) } else { a };
+                px[k] = (s + ((px[k] as u32 * (255 - a) + 255) >> 8)).min(255) as u8;
+            }
+        };
         // (the backdrop is a quarter the size: each pixel lies between four of its points)
-        let v = (yy as f32 + 0.5 - y) / DOWN as f32 - 0.5;
+        let v = (yy as f32 + 0.5 - self.y) / DOWN as f32 - 0.5;
         let (v0, fy) = (v.floor() as i32, ((v - v.floor()) * 256.0) as u32);
         let (ra, rb) = ((v0.clamp(0, bh - 1) * bw) as usize * 4, ((v0 + 1).clamp(0, bh - 1) * bw) as usize * 4);
-        let lit = sheen.map(|(top, height, a)| (a as f32 * (1.0 - ((yy as f32 + 0.5 - top) / height.max(0.001)).max(0.0) / 0.4)).max(0.0).round() as u32).unwrap_or(0);
-        let cov = &cover[i * mw..(i + 1) * mw];
-        for (j, (px, &c)) in line.chunks_exact_mut(4).zip(cov).enumerate() {
-            if c == 0 {
+        let lit = self.sheen.map(|(top, height, a)| (a as f32 * (1.0 - ((yy as f32 + 0.5 - top) / height.max(0.001)).max(0.0) / 0.4)).max(0.0).round() as u32).unwrap_or(0);
+        // (eight pixels the shape does not touch are passed over at once: a band of the ring
+        // is a thin curve, and most of its box is none of it)
+        for (n, (px8, c8)) in line.chunks_mut(32).zip(cov.chunks(8)).enumerate() {
+            if c8.iter().all(|c| *c == 0) {
                 continue;
             }
-            let u = ((l + j as i32) as f32 + 0.5 - x) / DOWN as f32 - 0.5;
-            let (u0, fx) = (u.floor() as i32, ((u - u.floor()) * 256.0) as u32);
-            let (ca, cb) = (u0.clamp(0, bw - 1) as usize * 4, (u0 + 1).clamp(0, bw - 1) as usize * 4);
-            let mut back = [0u32; 4];
-            for k in 0..3 {
-                let top = d[ra + ca + k] as u32 * (256 - fx) + d[ra + cb + k] as u32 * fx;
-                let low = d[rb + ca + k] as u32 * (256 - fx) + d[rb + cb + k] as u32 * fx;
-                back[k] = (top * (256 - fy) + low * fy + 32768) >> 16;
-            }
-            back[3] = 255;
-            let c = c as u32;
-            if c == 255 {
-                px.copy_from_slice(&[back[0] as u8, back[1] as u8, back[2] as u8, 255]);
-            } else {
-                toward(px, &back, c);
-            }
-            if calm > 0 {
-                over(px, &avg_pre, calm, c);
-            }
-            over(px, &glass_pre, tint, c);
-            if lit > 0 {
-                toward(px, &[255; 4], mul(lit, c));
+            for (q, (px, &c)) in px8.chunks_exact_mut(4).zip(c8).enumerate() {
+                let j = n * 8 + q;
+                if c == 0 {
+                    continue;
+                }
+                let u = ((l + j as i32) as f32 + 0.5 - self.x) / DOWN as f32 - 0.5;
+                let (u0, fx) = (u.floor() as i32, ((u - u.floor()) * 256.0) as u32);
+                let (ca, cb) = (u0.clamp(0, bw - 1) as usize * 4, (u0 + 1).clamp(0, bw - 1) as usize * 4);
+                let mut back = [0u32; 4];
+                for k in 0..3 {
+                    let top = d[ra + ca + k] as u32 * (256 - fx) + d[ra + cb + k] as u32 * fx;
+                    let low = d[rb + ca + k] as u32 * (256 - fx) + d[rb + cb + k] as u32 * fx;
+                    back[k] = (top * (256 - fy) + low * fy + 32768) >> 16;
+                }
+                back[3] = 255;
+                let c = c as u32;
+                if c == 255 {
+                    px.copy_from_slice(&[back[0] as u8, back[1] as u8, back[2] as u8, 255]);
+                } else {
+                    toward(px, &back, c);
+                }
+                if calm > 0 {
+                    over(px, &self.avg_pre, calm, c);
+                }
+                over(px, &self.glass_pre, tint, c);
+                if lit > 0 {
+                    toward(px, &[255; 4], mul(lit, c));
+                }
             }
         }
-    });
+    }
 }
 
 /// Soft layers of shadow, one over the other: each shape in `layers` darkens what it covers by
@@ -344,12 +476,7 @@ pub fn fill_lit(pm: &mut PixmapMut, bd: Option<&Pixmap>, path: &Path, x: f32, y:
 /// the ring, one after the other, were most of a frame while the arc opened).
 pub fn shade(pm: &mut PixmapMut, layers: &[Path], alpha: u8) {
     let (pw, ph) = (pm.width() as i32, pm.height() as i32);
-    let (mut l, mut t, mut r, mut b) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
-    for p in layers {
-        let q = p.bounds();
-        (l, t, r, b) = (l.min(q.left().floor() as i32 - 1), t.min(q.top().floor() as i32 - 1), r.max(q.right().ceil() as i32 + 1), b.max(q.bottom().ceil() as i32 + 1));
-    }
-    let (l, t, r, b) = (l.max(0), t.max(0), r.min(pw), b.min(ph));
+    let [l, t, r, b] = reach(layers, pw, ph);
     if layers.is_empty() || alpha == 0 || r <= l || b <= t {
         return;
     }
@@ -367,19 +494,170 @@ pub fn shade(pm: &mut PixmapMut, layers: &[Path], alpha: u8) {
     let covers: Vec<Mask> = covers.into_iter().filter_map(|m| m.into_inner().ok().flatten()).collect();
     let alpha = alpha as u32;
     rows_par(pm.data_mut(), pw, [l, t, r, b], |i, line| {
-        for m in &covers {
-            let cov = &m.data()[i * mw..(i + 1) * mw];
-            for (px, &c) in line.chunks_exact_mut(4).zip(cov) {
+        let rows: Vec<&[u8]> = covers.iter().map(|m| &m.data()[i * mw..(i + 1) * mw]).collect();
+        shade_row(line, &rows, alpha);
+    });
+}
+
+/// One row of `shade`: `rows` say how much of each pixel of `line` each layer covers.
+fn shade_row(line: &mut [u8], rows: &[&[u8]], alpha: u32) {
+    let mw = line.len() / 4;
+    // (eight pixels no layer touches are passed over at once: a shadow is a thin rim, and
+    // most of its box is none of it; each pixel takes the layers in their order)
+    for (j, px8) in line.chunks_mut(32).enumerate() {
+        let (c0, c1) = (j * 8, (j * 8 + 8).min(mw));
+        if rows.iter().all(|cov| cov[c0..c1].iter().all(|c| *c == 0)) {
+            continue;
+        }
+        for (q, px) in px8.chunks_exact_mut(4).enumerate() {
+            for cov in rows {
+                let c = cov[c0 + q];
                 if c == 0 {
                     continue;
                 }
-                // (the arithmetic of the fills this stands for, to the last bit: a whole pixel
-                // takes the layer as it is, a part of one its share)
+                // (the arithmetic of the fills this stands for, to the last bit: a whole
+                // pixel takes the layer as it is, a part of one its share)
                 let a = if c == 255 { alpha } else { (alpha * c as u32 + 255) >> 8 };
                 for (c, add) in px.iter_mut().zip([0, 0, 0, a as u8]) {
                     *c = (((*c as u32 * (255 - a) + 255) >> 8) as u8).saturating_add(add);
                 }
             }
+        }
+    }
+}
+
+/// A shape of glass and the layers of its shadow, each worked out as how much of every pixel
+/// it covers (`covers`), ready to be laid down (`shade_lit`).
+pub struct Cover {
+    /// Where the shadow lies and where the glass (left, top, right, bottom).
+    sh: [i32; 4],
+    gl: [i32; 4],
+    shadow: Vec<Mask>,
+    glass: Option<Mask>,
+}
+
+/// Pictures to work shapes out in (`covers`), kept from one frame to the next: an arc that
+/// folds asks for fourteen of them every frame, each some hundred thousand pixels, and new
+/// memory for all of them at once, on as many threads, took longer than working the shapes
+/// out. A kept one is at least as large as what is asked for (the shape then lies in its top
+/// left corner). `forget_covers` lets them go.
+static SPARE: std::sync::Mutex<Vec<Mask>> = std::sync::Mutex::new(Vec::new());
+
+/// A cleared picture of at least `w` by `h`: a spare one, or a new one with some room to grow.
+/// `exact`: of just that size, a new one. (A shape that reaches past the picture is cut off at
+/// its edge, and where it is cut decides a trace of how its edges come out: only in a picture
+/// of the very size is it then the shape that `shade` and `fill_lit` work out.)
+fn spare(w: u32, h: u32, exact: bool) -> Option<Mask> {
+    if exact {
+        return Mask::new(w, h);
+    }
+    let kept = SPARE.lock().ok().and_then(|mut s| s.iter().position(|m| m.width() >= w && m.height() >= h && (m.width() as u64 * m.height() as u64) <= 3 * (w as u64 + 128) * (h as u64 + 128)).map(|i| s.swap_remove(i)));
+    match kept {
+        Some(mut m) => {
+            let n = m.width() as usize * h as usize;
+            m.data_mut()[..n].fill(0);
+            Some(m)
+        }
+        None => Mask::new(w.div_ceil(128) * 128, h.div_ceil(128) * 128),
+    }
+}
+
+impl Drop for Cover {
+    fn drop(&mut self) {
+        if let Ok(mut s) = SPARE.lock() {
+            s.extend(self.shadow.drain(..).chain(self.glass.take()));
+            // (two arcs' worth, and the oldest go first)
+            let over = s.len().saturating_sub(28);
+            s.drain(..over);
+        }
+    }
+}
+
+/// Lets the pictures kept for `covers` go (the capture is over: some megabytes).
+pub fn forget_covers() {
+    if let Ok(mut s) = SPARE.lock() {
+        s.clear();
+    }
+}
+
+/// The `Cover` of each of `shapes` (the layers of a shadow, as for `shade`, and the glass over
+/// it), for a picture `pw` by `ph`: every layer and every glass of all of them is worked out
+/// at the same time, each on a thread of its own. (One after the other, an arc's glass after
+/// its shadow and the second arc after the first, they were a third of the time two arcs of
+/// the ring took to fold.) Each is the shape whole, exactly as `shade` and `fill_lit` work it out.
+pub fn covers(pw: i32, ph: i32, shapes: &[(&[Path], &Path)]) -> Vec<Cover> {
+    let has = |r: [i32; 4]| r[2] > r[0] && r[3] > r[1];
+    let boxes: Vec<([i32; 4], [i32; 4])> = shapes.iter().map(|(layers, path)| (reach(layers, pw, ph), reach(std::slice::from_ref(*path), pw, ph))).collect();
+    // (what there is to work out: of which shape, and which layer of its shadow, or its glass)
+    let mut jobs: Vec<(usize, Option<usize>)> = Vec::new();
+    for (i, (layers, _)) in shapes.iter().enumerate() {
+        if has(boxes[i].0) {
+            jobs.extend((0..layers.len()).map(|k| (i, Some(k))));
+        }
+        if has(boxes[i].1) {
+            jobs.push((i, None));
+        }
+    }
+    let made: Vec<std::sync::Mutex<Option<Mask>>> = jobs.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    helpers::run(jobs.len(), &|j| {
+        let (i, k) = jobs[j];
+        let (r, path, rule) = match k {
+            Some(k) => (boxes[i].0, &shapes[i].0[k], FillRule::EvenOdd),
+            None => (boxes[i].1, shapes[i].1, FillRule::Winding),
+        };
+        // (cut off at the picture's edge: see `spare`)
+        let all: &[Path] = if k.is_some() { shapes[i].0 } else { std::slice::from_ref(path) };
+        let cut = all.iter().any(|p| {
+            let q = p.bounds();
+            q.left().floor() < 1.0 || q.top().floor() < 1.0 || q.right().ceil() as i32 + 1 > pw || q.bottom().ceil() as i32 + 1 > ph
+        });
+        let mut m = spare((r[2] - r[0]) as u32, (r[3] - r[1]) as u32, cut);
+        if let Some(m) = m.as_mut() {
+            m.fill_path(path, rule, true, Transform::from_translate(-r[0] as f32, -r[1] as f32));
+        }
+        if let Ok(mut slot) = made[j].lock() {
+            *slot = m;
+        }
+    });
+    let mut out: Vec<Cover> = boxes.iter().map(|(sh, gl)| Cover { sh: *sh, gl: *gl, shadow: Vec::new(), glass: None }).collect();
+    for ((i, k), m) in jobs.into_iter().zip(made) {
+        let Some(m) = m.into_inner().ok().flatten() else { continue };
+        match k {
+            Some(_) => out[i].shadow.push(m),
+            None => out[i].glass = Some(m),
+        }
+    }
+    out
+}
+
+/// `shade` (each layer darkening by `alpha` of 255) and then `fill_lit_with` over it, from a
+/// `Cover` worked out before, in one pass over the picture: each pixel takes the layers of
+/// the shadow and then the glass, as it does when the two are laid down one after the other,
+/// to the last bit.
+pub fn shade_lit(pm: &mut PixmapMut, cover: &Cover, alpha: u8, bd: (&Pixmap, Stats), x: f32, y: f32, w: f32, h: f32, sc: f32, tint: u8, sheen: Option<(f32, f32, u8)>) {
+    let lit = Lit::new(bd.0, bd.1, x, y, w, h, sc, tint, sheen);
+    let pw = pm.width() as i32;
+    let (sh, gl) = (cover.sh, cover.gl);
+    let shadow: &[Mask] = if alpha == 0 { &[] } else { &cover.shadow };
+    let (t, b, l, r) = match (!shadow.is_empty(), cover.glass.is_some()) {
+        (true, true) => (sh[1].min(gl[1]), sh[3].max(gl[3]), sh[0].min(gl[0]), sh[2].max(gl[2])),
+        (true, false) => (sh[1], sh[3], sh[0], sh[2]),
+        (false, true) => (gl[1], gl[3], gl[0], gl[2]),
+        (false, false) => return,
+    };
+    let (sw, gw) = ((sh[2] - sh[0]).max(0) as usize, (gl[2] - gl[0]).max(0) as usize);
+    let alpha = alpha as u32;
+    rows_par(pm.data_mut(), pw, [l, t, r, b], |i, line| {
+        let yy = t + i as i32;
+        if !shadow.is_empty() && yy >= sh[1] && yy < sh[3] {
+            let k = (yy - sh[1]) as usize;
+            // (a picture may be wider than the shape: its rows are as long as it is wide)
+            let rows: Vec<&[u8]> = shadow.iter().map(|m| &m.data()[k * m.width() as usize..][..sw]).collect();
+            shade_row(&mut line[(sh[0] - l) as usize * 4..(sh[2] - l) as usize * 4], &rows, alpha);
+        }
+        if let (Some(m), true) = (cover.glass.as_ref(), yy >= gl[1] && yy < gl[3]) {
+            let k = (yy - gl[1]) as usize;
+            lit.row(&mut line[(gl[0] - l) as usize * 4..(gl[2] - l) as usize * 4], &m.data()[k * m.width() as usize..][..gw], yy, gl[0]);
         }
     });
 }

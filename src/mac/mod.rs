@@ -1,11 +1,17 @@
 //! Skyshot on a Mac: the menu bar icon, the global hotkeys, and what they start.
 
+pub mod backdrop;
+pub mod byhand;
 pub mod capture;
 pub mod clip;
+pub mod count;
+pub mod counttest;
 pub mod devices;
 pub mod ffi;
 pub mod files;
 pub mod history;
+pub mod markup;
+pub mod fly;
 pub mod flyout;
 pub mod overlay;
 pub mod rec;
@@ -18,9 +24,12 @@ pub mod pin;
 pub mod print;
 pub mod secret;
 pub mod settings;
+pub mod setside;
 pub mod welcome;
+pub mod wholetest;
 pub mod selftest;
 pub mod setup;
+pub mod sound;
 pub mod surface;
 pub mod text;
 pub mod toast;
@@ -73,6 +82,13 @@ pub fn test_mode() -> bool {
 }
 
 /// A test switch's value, in test mode only.
+/// For a test only (`SKYSHOT_FILMED=1`, or `SKYSHOT_FLIGHT_FILMED=1`): Skyshot's moving
+/// windows (the card's flying picture, the recording's control and frame) are left in screen
+/// captures, so that a film of the screen shows what the eye sees of their motion.
+pub fn filmed() -> bool {
+    test_env("SKYSHOT_FILMED").is_some() || test_env("SKYSHOT_FLIGHT_FILMED").is_some()
+}
+
 pub fn test_env(name: &str) -> Option<String> {
     if test_mode() {
         std::env::var(name).ok()
@@ -111,7 +127,16 @@ pub enum Timer {
     Trim,
     /// The print window's frames while something glides.
     Print,
+    /// For the tests: counts the frames it is given (see `test_frame_rate`).
+    Probe,
+    /// The control of a whole page scrolled by hand (byhand.rs).
+    Hand,
+    /// The recording control's frames on its way in from a countdown and on its way out.
+    RecFrame,
 }
+
+/// The frames counted by `Timer::Probe`.
+static PROBED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 define_class!(
     // The one object the system calls back: the menu bar icon, timers, things put off.
@@ -149,6 +174,16 @@ define_class!(
         #[unsafe(method(recTick:))]
         fn rec_tick(&self, _t: Option<&AnyObject>) {
             rec::tick();
+        }
+
+        #[unsafe(method(recFrame:))]
+        fn rec_frame(&self, _t: Option<&AnyObject>) {
+            rec::frame();
+        }
+
+        #[unsafe(method(handFrame:))]
+        fn hand_frame(&self, _t: Option<&AnyObject>) {
+            byhand::frame();
         }
 
         #[unsafe(method(setupTick:))]
@@ -197,6 +232,11 @@ define_class!(
         #[unsafe(method(overlayFrame:))]
         fn overlay_frame(&self, _t: Option<&AnyObject>) {
             overlay::frame();
+        }
+
+        #[unsafe(method(probeTick:))]
+        fn probe_tick(&self, _t: Option<&AnyObject>) {
+            PROBED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
 
         #[unsafe(method(welcomeTick:))]
@@ -473,12 +513,17 @@ pub fn dispatch(kind: Kind, ev: Ev) {
         Kind::Devices => devices::event(ev),
         Kind::History => history::event(ev),
         Kind::Settings => settings::event(ev),
+        Kind::SettingsLive => settings::side_event(ev),
         Kind::Welcome => welcome::event(ev),
         Kind::Pinned(id) => pin::event(id, ev),
         Kind::Thumb => thumb::event(ev),
+        Kind::Flight => thumb::fly_event(ev),
         Kind::Trim => trim::event(ev),
         Kind::Pick => pick::event(ev),
         Kind::Print => print::event(ev),
+        Kind::Hand => byhand::event(ev),
+        Kind::TestPage => wholetest::event(ev),
+        Kind::Count(i) => overlay::count_event(i, ev),
     }
 }
 
@@ -516,7 +561,19 @@ pub fn start_timer(which: Timer, secs: f64) {
         Timer::Thumb => sel!(thumbTick:),
         Timer::Trim => sel!(trimTick:),
         Timer::Print => sel!(printTick:),
+        Timer::Probe => sel!(probeTick:),
+        Timer::Hand => sel!(handFrame:),
+        Timer::RecFrame => sel!(recFrame:),
     };
+    // Frames (a timer of a frame's length or less) come with the screen's own refresh, as
+    // often as it shows a new picture: 120 times a second on a ProMotion screen, 60 on most
+    // others. The rest, and a frame timer where that cannot be had, is an ordinary timer.
+    if secs <= FRAME_SECS {
+        if let Some(link) = unsafe { frame_link(&t, sel) } {
+            TIMERS.with(|m| m.borrow_mut().insert(which, link));
+            return;
+        }
+    }
     unsafe {
         let timer: Retained<AnyObject> = msg_send![class!(NSTimer), timerWithTimeInterval: secs, target: &*t, selector: sel, userInfo: std::ptr::null::<AnyObject>(), repeats: true];
         // (in the common modes, so it also fires while a menu or a drag is being tracked)
@@ -524,6 +581,68 @@ pub fn start_timer(which: Timer, secs: f64) {
         let _: () = msg_send![&*rl, addTimer: &*timer, forMode: objc2_foundation::NSRunLoopCommonModes];
         TIMERS.with(|m| m.borrow_mut().insert(which, timer));
     }
+}
+
+/// The longest timer that is taken for frames (see `start_timer`).
+const FRAME_SECS: f64 = 1.0 / 59.0;
+
+/// The range of frame rates a display link may run at (`CAFrameRateRange`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FrameRateRange {
+    minimum: f32,
+    maximum: f32,
+    preferred: f32,
+}
+
+unsafe impl objc2::Encode for FrameRateRange {
+    const ENCODING: objc2::Encoding = objc2::Encoding::Struct("CAFrameRateRange", &[f32::ENCODING, f32::ENCODING, f32::ENCODING]);
+}
+
+/// The screen the pointer is on (the one a frame timer is started for: what moves is under
+/// the pointer), or the main screen.
+unsafe fn screen_under_pointer() -> Option<Retained<AnyObject>> {
+    let p: objc2_foundation::NSPoint = msg_send![class!(NSEvent), mouseLocation];
+    let screens: Retained<objc2_foundation::NSArray<AnyObject>> = msg_send![class!(NSScreen), screens];
+    for i in 0..screens.count() {
+        let sc = screens.objectAtIndex(i);
+        let f: NSRect = msg_send![&*sc, frame];
+        if p.x >= f.origin.x && p.x < f.origin.x + f.size.width && p.y >= f.origin.y && p.y < f.origin.y + f.size.height {
+            return Some(sc);
+        }
+    }
+    msg_send![class!(NSScreen), mainScreen]
+}
+
+/// A display link calling `sel` on `t` at each refresh of the screen under the pointer, at
+/// the screen's full rate, in the run loop's common modes (it also runs while a menu or a drag
+/// is being tracked). None where the system has none.
+unsafe fn frame_link(t: &Target, sel: objc2::runtime::Sel) -> Option<Retained<AnyObject>> {
+    let screen = screen_under_pointer()?;
+    if !msg_send![&*screen, respondsToSelector: sel!(displayLinkWithTarget:selector:)] {
+        return None;
+    }
+    let link: Option<Retained<AnyObject>> = msg_send![&*screen, displayLinkWithTarget: t, selector: sel];
+    let link = link?;
+    let most: isize = msg_send![&*screen, maximumFramesPerSecond];
+    let most = (most.max(60)) as f32;
+    let _: () = msg_send![&*link, setPreferredFrameRateRange: FrameRateRange { minimum: 60.0_f32.min(most), maximum: most, preferred: most }];
+    let rl: Retained<AnyObject> = msg_send![class!(NSRunLoop), mainRunLoop];
+    let _: () = msg_send![&*link, addToRunLoop: &*rl, forMode: objc2_foundation::NSRunLoopCommonModes];
+    Some(link)
+}
+
+/// For the tests: how many frames a frame timer gives in `secs` seconds (counted while the
+/// main loop runs; read it once that time has passed), and the screen's most per second.
+pub fn test_frame_rate(secs: f64) {
+    PROBED.store(0, std::sync::atomic::Ordering::Relaxed);
+    start_timer(Timer::Probe, 0.015);
+    let most: isize = unsafe { screen_under_pointer().map(|s| msg_send![&*s, maximumFramesPerSecond]).unwrap_or(0) };
+    later(secs, move || {
+        stop_timer(Timer::Probe);
+        let n = PROBED.load(std::sync::atomic::Ordering::Relaxed);
+        log(&format!("frame rate test: {n} frames in {secs} s ({:.0} per second); the screen shows up to {most} per second", n as f64 / secs));
+    });
 }
 
 /// For the tests: whether that timer runs.
@@ -563,6 +682,8 @@ pub fn ensure_allowed() -> bool {
 
 /// The whole screen the mouse is on, straight to a file.
 pub fn full_save() {
+    // (a cancelled capture still fading away goes first: it is not to be in the picture)
+    overlay::end_leave();
     if !ensure_allowed() {
         return;
     }
@@ -581,8 +702,11 @@ pub fn full_save() {
     // Always said, whatever the notification setting: nothing else shows that it happened.
     if ok {
         config::count(config::Counted::Shot);
+        crate::sound::play(crate::sound::Sound::Shutter);
+        fly::fly_from([screen.x, screen.y, screen.w, screen.h]);
         thumb::show(img, screen.scale, "Saved");
     } else {
+        crate::sound::play(crate::sound::Sound::Error);
         notify("Skyshot", "The screenshot could not be saved.");
     }
 }
@@ -1011,6 +1135,8 @@ pub fn start_in_place() {
     // (a history that is not kept starts its run here, not at its first use: only in the copy
     // that runs, so a copy whose installer is still open never takes the list over from it)
     crate::history::start();
+    // (the sounds made now, while nothing waits: the first is heard on time)
+    crate::sound::warm();
     // Skyshot's own folder (settings, the clipboard history and its pictures, the group's key)
     // is for this user only: nothing inside it can be read by another, whatever a file's own
     // permissions say.
@@ -1028,6 +1154,7 @@ pub fn start_in_place() {
     }
     add_status_item();
     let keys_ok = register_hotkeys();
+    settings::sync_motion();
     log(&format!("started; hotkeys registered: {keys_ok}; screen access: {}", capture::allowed()));
     if !keys_ok {
         later(0.5, || notify("A shortcut is taken", "Open Settings → Shortcuts to choose a new shortcut."));
@@ -1084,6 +1211,14 @@ fn tests(args: &[String]) {
             // (`SKYSHOT_HISTORY_AFTER=seconds`: later, e.g. once a test group is joined)
             let after = test_env("SKYSHOT_HISTORY_AFTER").and_then(|v| v.parse().ok()).unwrap_or(1.5);
             later(after, move || history::test_drive(dir));
+        }
+        // `SKYSHOT_HISTORY_SEARCH_TEST=1`: the history's search, typed into (markup.rs).
+        if test_env("SKYSHOT_HISTORY_SEARCH_TEST").is_some() {
+            later(1.0, markup::test_search);
+        }
+        // `SKYSHOT_MARKUP_TEST=history|card|pin`: Mark up from there (markup.rs).
+        if let Some(from) = test_env("SKYSHOT_MARKUP_TEST") {
+            later(1.0, move || markup::test_mark_up(from));
         }
         if let Ok(what) = test_env("SKYSHOT_DEVICES_TEST").ok_or(()) {
             let dir = test_env("SKYSHOT_DEVICES_SHOTS").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
@@ -1167,7 +1302,11 @@ fn tests(args: &[String]) {
                 overlay::open(false);
                 log(&format!("ring test: opened (open, moving, frames) {:?}", overlay::test_ring(false)));
             });
-            later(2.0, || log(&format!("ring test: still mouse (open, moving, frames) {:?}", overlay::test_ring(false))));
+            later(2.0, || {
+                log(&format!("ring test: still mouse (open, moving, frames) {:?}", overlay::test_ring(false)));
+                let (n, ms, most) = overlay::test_draws();
+                log(&format!("ring test: opening drawn {n} times over {ms:.0} ms ({:.0} per second), the longest drawing {most:.1} ms", if ms > 0.0 { (n.saturating_sub(1)) as f32 * 1000.0 / ms } else { 0.0 }));
+            });
             later(2.5, || log(&format!("ring test: Esc (open, moving, frames) {:?}; overlay open {}", overlay::test_ring(true), overlay::is_open())));
             later(3.5, || log(&format!("ring test: Esc again (open, moving, frames) {:?}; overlay open {}", overlay::test_ring(true), overlay::is_open())));
             later(4.5, || {
@@ -1175,9 +1314,99 @@ fn tests(args: &[String]) {
                 quit();
             });
         }
+        // `SKYSHOT_FPS_TEST=seconds`: frames counted for that long, then Skyshot quits; the log
+        // says how many came each second and how many the screen can show.
+        if let Some(secs) = test_env("SKYSHOT_FPS_TEST").and_then(|v| v.parse::<f64>().ok()) {
+            later(0.5, move || test_frame_rate(secs));
+            later(secs + 1.0, quit);
+        }
+        // `SKYSHOT_WHOLE_PAGE_TEST=1` (or `inside`): Whole page, Auto and By hand, over a page
+        // of the test's own window; nothing is sent to any other app (see wholetest.rs).
+        if test_env("SKYSHOT_WHOLE_PAGE_TEST").is_some() {
+            later(1.0, wholetest::run);
+        }
         // `SKYSHOT_RCLICK_TEST=1` (with no kept area): the overlay opens and is right-clicked
         // before an area is chosen (it closes, as Esc); then it opens again and the eyedropper
         // is taken out (its pointer is made and asked for); the log says each.
+        // `SKYSHOT_SOUND_TEST=1`: every sound played silently through NSSound, as the sound
+        // thread plays it; the log says for each whether it was taken and playing, and its length.
+        if test_env("SKYSHOT_SOUND_TEST").is_some() {
+            later(0.5, || {
+                for s in crate::sound::ALL {
+                    let r = sound::test_play(crate::sound::wav(s));
+                    log(&format!("sound test: {s:?} (taken, playing, length s) {r:?}"));
+                }
+                quit();
+            });
+        }
+        // `SKYSHOT_RISE_TEST=1`: Settings, then the welcome, opened; every 20 ms of their first
+        // 300 the log says where each window's top is and how solid it is (they fade in and
+        // rise 10 points into place in 160 ms, as on Windows).
+        if test_env("SKYSHOT_RISE_TEST").is_some() {
+            fn watch(name: &'static str, place: fn() -> Option<(f64, f64)>, t0: std::time::Instant, n: u32) {
+                if n > 15 {
+                    return;
+                }
+                if let Some((y, a)) = place() {
+                    log(&format!("rise test: {name} at {} ms: top {y:.1}, alpha {a:.2}", t0.elapsed().as_millis()));
+                }
+                later(0.02, move || watch(name, place, t0, n + 1));
+            }
+            later(0.5, || {
+                settings::open(Some(0));
+                watch("settings", settings::test_place, std::time::Instant::now(), 0);
+            });
+            later(1.5, || {
+                settings::close();
+                welcome::open(0);
+                watch("welcome", welcome::test_place, std::time::Instant::now(), 0);
+            });
+            later(2.5, quit);
+        }
+        // `SKYSHOT_RESCALE_TEST=1`: Settings, the history and the welcome told that their screen
+        // now has another scale (as when one is dragged to another screen), then the one before;
+        // the log says each one's buffer, scale and glass after each.
+        if test_env("SKYSHOT_RESCALE_TEST").is_some() {
+            later(0.5, || {
+                settings::open(Some(0));
+                history::open();
+                welcome::open(0);
+            });
+            later(1.5, || {
+                let all = || format!("settings {:?}, history {:?}, welcome {:?}", settings::test_size(), history::test_size(), welcome::test_size());
+                log(&format!("rescale test: as opened: {}", all()));
+                let k = capture::screens().first().map(|s| s.scale).unwrap_or(2.0);
+                let other = if k > 1.5 { 1.0 } else { 2.0 };
+                for (n, at) in [(other, "other"), (k, "back")] {
+                    settings::event(surface::Ev::Rescale(n));
+                    history::event(surface::Ev::Rescale(n));
+                    welcome::event(surface::Ev::Rescale(n));
+                    log(&format!("rescale test: at {n} ({at}): {}", all()));
+                }
+            });
+            later(2.5, || {
+                settings::close();
+
+                welcome::close();
+                quit();
+            });
+        }
+        // `SKYSHOT_CARD_FLIGHT_TEST=1` (with `SKYSHOT_PASTEBOARD`): an area copied from the
+        // overlay, and its card's picture flying in from it; the log says where the flying
+        // window starts and ends and whether it is kept out of captures (see fly.rs).
+        if test_env("SKYSHOT_CARD_FLIGHT_TEST").is_some() {
+            fly::live_test();
+        }
+        // `SKYSHOT_COUNT_TEST=delay|record|cancel`: Delay capture (or Record) counted down
+        // over an area of the overlay, and what came of it; `SKYSHOT_LEAVE_TEST=1`: a cancelled
+        // capture leaving, and a new one asked for while it leaves. Both log each check and
+        // quit (counttest.rs).
+        if let Some(how) = test_env("SKYSHOT_COUNT_TEST") {
+            counttest::count(how);
+        }
+        if test_env("SKYSHOT_LEAVE_TEST").is_some() {
+            counttest::leave();
+        }
         if test_env("SKYSHOT_RCLICK_TEST").is_some() {
             later(1.0, || {
                 overlay::open(false);
@@ -1189,11 +1418,43 @@ fn tests(args: &[String]) {
             });
             later(3.0, || overlay::open(false));
             later(3.8, || log(&format!("rclick test: eyedropper (made, asked for) {:?}", overlay::test_dropper())));
+            later(4.5, || {
+                overlay::test_close();
+                let before = clip::test_png().map(|p| p.len());
+                log(&format!("rclick test: on the test pasteboard before {before:?}"));
+                // (a window of the test's own to light up: Settings)
+                settings::open(Some(1));
+                settings::test_ordinary();
+            });
+            later(5.0, || {
+                overlay::open(false);
+                log(&format!("rclick test: windows lit up under the overlay {}", overlay::test_wins()));
+            });
             later(5.5, || {
+                let at = overlay::test_rclick_where(true);
+                log(&format!("rclick test: right-click on a lit window at {at:?}"));
+            });
+            later(7.0, || {
+                let png = clip::test_png();
+                let size = png.as_deref().and_then(|p| (p.len() > 24).then(|| (u32::from_be_bytes(p[16..20].try_into().unwrap()), u32::from_be_bytes(p[20..24].try_into().unwrap()))));
+                log(&format!("rclick test: open after it {}; copied picture {size:?}", overlay::is_open()));
+                overlay::open(false);
+            });
+            later(8.0, || {
+                let at = overlay::test_rclick_where(false);
+                log(&format!("rclick test: right-click under no window at {at:?}; open after it {}", overlay::is_open()));
+                settings::close();
+            });
+            later(9.0, || {
                 overlay::test_close();
                 log(&format!("rclick test: closed {}", !overlay::is_open()));
                 quit();
             });
+        }
+        // `SKYSHOT_BACKDROP_TEST=area|window`: a backdrop chosen and copied, the pasteboard
+        // checked, then quits (see backdrop.rs).
+        if let Some(how) = test_env("SKYSHOT_BACKDROP_TEST") {
+            backdrop::live_test(&how);
         }
         // `SKYSHOT_SETTINGS_KEYS_TEST=1`: Settings on Capture, then by keyboard: Tab, Space
         // (the guide lines over and back), Tab, Shift+Tab, Shift+Tab (round to the last),
@@ -1219,6 +1480,14 @@ fn tests(args: &[String]) {
                 log(&format!("settings keys: nothing changed by it {}", config::get().guides == c.guides && config::get().capture_menu == c.capture_menu));
             });
             later(2.5, quit);
+        }
+        // `SKYSHOT_SIDE_DRAG_TEST=1`: Settings dragged with its preview out (setside.rs).
+        if test_env("SKYSHOT_SIDE_DRAG_TEST").is_some() {
+            later(0.5, setside::drag_test);
+        }
+        // `SKYSHOT_SETTINGS_LIVE_TEST=1`: the live preview beside Settings (setside.rs `test`).
+        if test_env("SKYSHOT_SETTINGS_LIVE_TEST").is_some() {
+            later(1.0, setside::test);
         }
         if let Some(dir) = test_env("SKYSHOT_LIVE_TEST") {
             live_test(std::path::PathBuf::from(dir));

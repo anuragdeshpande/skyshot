@@ -79,14 +79,18 @@ fn take(l: i32, t: i32, r: i32, b: i32) {
     let cfg = config::get();
     let img = capture::capture(cfg.capture_cursor).and_then(|shot| output::crop(&shot, l - shot.x, t - shot.y, r - shot.x, b - shot.y, &[]));
     let Some(img) = img else {
+        crate::sound::play(crate::sound::Sound::Error);
         crate::notify("Skyshot", "That area is not on a screen now. Capture an area again.");
         return;
     };
     if !overlay::copy_out(img.clone()) {
+        crate::sound::play(crate::sound::Sound::Error);
         crate::notify("Skyshot", "The screenshot could not be copied. Try again.");
         return;
     }
     config::count(config::Counted::Shot);
+    crate::sound::play(crate::sound::Sound::Shutter);
+    thumb::fly_from(l, t, r - l, b - t);
     crate::shot_done("Copied", img);
 }
 

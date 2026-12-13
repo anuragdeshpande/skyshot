@@ -269,6 +269,24 @@ impl Win {
         self.layer.present(self.hwnd, self.x, self.y + dy, a);
     }
 
+    /// The window's size in pixels at a scale.
+    fn size_at(&self, s: f32) -> (i32, i32) {
+        (((W + 2.0 * M) * s).round() as i32, ((height(!self.news.is_empty()) + 2.0 * M) * s).round() as i32)
+    }
+
+    /// The window came onto a screen of another scale (WM_DPICHANGED): laid out (what is new
+    /// too), drawn and put there at that scale, as large to the eye as before, its glass taken
+    /// again where it now stands.
+    fn rescale(&mut self, s: f32, layer: Layer, x: i32, y: i32) {
+        let h = height(!self.news.is_empty());
+        let (pw, ph, m) = ((W * s) as i32, (h * s) as i32, (M * s).round() as i32);
+        (self.s, self.layer, self.x, self.y) = (s, layer, x, y);
+        self.news = lay_out(&self.release.news, s);
+        self.scroll = self.scroll.min(scroll_max(&self.news));
+        self.bd = super::layer::glass_behind(self.hwnd, x + m, y + m, pw, ph).or(self.bd.take());
+        self.render();
+    }
+
     /// Scrolls what is new by `lines` (up when below zero), within its lines.
     fn scroll_by(&mut self, lines: i32) -> Option<Act> {
         let to = (self.scroll as i32 + lines).clamp(0, scroll_max(&self.news) as i32) as usize;
@@ -426,6 +444,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 (w.x, w.y) = (mx, my);
                 Some(Act::None)
             }
+            // Onto a screen of another scale: drawn anew at it, where Windows puts it.
+            super::layer::WM_DPICHANGED | super::layer::WM_DPI_LATER => {
+                if let Some((s, layer, x, y)) = super::layer::rescaled(hwnd, wp, lp, w.s, |s| w.size_at(s)) {
+                    w.rescale(s, layer, x, y);
+                }
+                Some(Act::None)
+            }
             WM_TIMER => {
                 w.view.phase = (w.started.elapsed().as_millis() % 1600) as f32 / 1600.0;
                 w.render();
@@ -442,6 +467,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         None => {
+            // (it came while the window was busy: taken when it is free)
+            if msg == super::layer::WM_DPICHANGED || msg == super::layer::WM_DPI_LATER {
+                super::layer::dpi_later(hwnd, msg, wp);
+                return 0;
+            }
             if msg == WM_NCHITTEST {
                 let top = WIN.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|w| (w.y, w.s)))).map(|(y, s)| ((my - y) as f32 / s - M) < HEAD);
                 return if top == Some(true) { HTCAPTION as LRESULT } else { HTCLIENT as LRESULT };
@@ -564,7 +594,12 @@ fn fetch_and_run(release: &Release) -> bool {
         }
         None => {}
     }
-    let ok = Command::new(&file).arg("--update").spawn().is_ok();
+    // (a portable copy is replaced where it is: the installer is told which file that is)
+    let ok = match (crate::config::portable(), std::env::current_exe()) {
+        (Some(_), Ok(exe)) => Command::new(&file).arg("--update-portable").arg(exe).spawn().is_ok(),
+        (Some(_), Err(_)) => false,
+        (None, _) => Command::new(&file).arg("--update").spawn().is_ok(),
+    };
     drop(held);
     ok
 }

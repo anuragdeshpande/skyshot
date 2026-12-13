@@ -101,6 +101,8 @@ pub fn run(flag: &str, path: &str) -> bool {
         "--selftest-update" => update(path, s),
         "--selftest-devices" => devices(path, s),
         "--selftest-history" => history(path, s),
+        "--selftest-card" => card(path, s),
+        "--selftest-pin" => pinned(path, s),
         "--selftest-settings" => settings(path, s),
         "--selftest-welcome" => welcome(path, s),
         "--selftest-guides-time" => guides_time(path),
@@ -148,6 +150,22 @@ fn overlay(path: &str, sc: f32) {
     let (w, h) = ((pw * sc / 2.0) as i32 * 2, (ph * sc / 2.0) as i32 * 2);
     let shot = Shot { x: 0, y: 0, w, h, px: desktop(w, h, sc) };
     let screen = R { l: 0, t: 0, r: w, b: h };
+    // (`SKYSHOT_SELFTEST_LAID="w h"`: a made-up picture of that many pixels opened to be marked
+    // up again, as the overlay's `try_open_picture` lays it: in the middle of the screen without
+    // a menu bar of 25 points and a Dock of 70; the menu open on it, drawn at its end)
+    if let Some((lw, lh)) = std::env::var("SKYSHOT_SELFTEST_LAID").ok().and_then(|v| {
+        let n: Vec<u32> = v.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+        (n.len() == 2).then(|| (n[0], n[1]))
+    }) {
+        let px = (0..lw * lh).flat_map(|i| if (i % lw / 40 + i / lw / 40) % 2 == 0 { [235, 235, 235, 255] } else { [60, 150, 210, 255] }).collect();
+        let area = R { l: 0, t: (25.0 * sc) as i32, r: w, b: h - (70.0 * sc) as i32 };
+        let mut ov = Overlay::with_picture(shot, crate::output::Image { w: lw, h: lh, px }, area, sc, Vec::new(), vec![screen], 0xff3b30, 5.0);
+        ov.animate = false;
+        let mut frame = vec![0u8; (w * h * 4) as usize];
+        ov.compose(&mut frame, ov.bounds());
+        save(path, w, h, frame);
+        return;
+    }
     let mut ov = Overlay::new(shot, sc, false, None, Vec::new(), vec![screen], 0xff3b30, 5.0);
     let s = R { l: w / 5, t: h / 5, r: w * 4 / 5, b: h * 7 / 10 };
     ov.sel = Some(s);
@@ -236,15 +254,15 @@ fn overlay(path: &str, sc: f32) {
                     }
                 }
                 // (`rtool k d` / `ract i d`: the ring's tool `k` or command `i` clicked, `d` units
-                // out from its middle; `rhover k d`: only the mouse there)
-                Some("rtool") | Some("ract") | Some("rhover") => {
+                // out from its middle; `rhover k d` / `rahover i d`: only the mouse there)
+                Some("rtool") | Some("ract") | Some("rhover") | Some("rahover") => {
                     let at = ov.ring.as_ref().map(|r| {
-                        let ang = if w[0] == "ract" { r.act_angle(n(1) as usize) } else { r.tool_angle(n(1) as usize) }.to_radians();
+                        let ang = if w[0] == "ract" || w[0] == "rahover" { r.act_angle(n(1) as usize) } else { r.tool_angle(n(1) as usize) }.to_radians();
                         ((r.cx as f32 + ang.cos() * n(2) * ov.scale).round() as i32, (r.cy as f32 + ang.sin() * n(2) * ov.scale).round() as i32)
                     });
                     if let Some((px, py)) = at {
                         ov.mouse_move(px, py);
-                        if w[0] != "rhover" {
+                        if w[0] != "rhover" && w[0] != "rahover" {
                             ov.lbutton_down(px, py);
                             let _ = ov.lbutton_up(px, py);
                         }
@@ -314,6 +332,28 @@ fn overlay(path: &str, sc: f32) {
                     ov.open_menu(cx, cy);
                     ov.mouse_move(cx + u(40.0), cy + ov.px(55.0));
                 }
+                // (`backdrop k pad`: that ground with that margin on; `backdrop-open`: its
+                // choices open; `cmd b`: Cmd and that letter, as the keyboard gives them;
+                // `shadow`: "Shadow on clicked windows" on; `win l t r b round`: a made-up
+                // window there (points from the middle), its corners that round (points), to
+                // be lit and picked by a click)
+                Some("backdrop") => {
+                    use crate::ui::overlay::backdrop::{Choice, KINDS};
+                    ov.backdrop = Some(Choice { kind: (n(1) as u8).min(KINDS - 1), pad: (n(2) as u8).min(2) });
+                }
+                Some("backdrop-open") => ov.backdrop_open(),
+                Some("cmd") => {
+                    let c = w.get(1).and_then(|v| v.bytes().next()).unwrap_or(b'B').to_ascii_uppercase();
+                    let _ = ov.key_down(Key::Letter(c), true, false);
+                }
+                Some("shadow") => crate::config::update(|c| c.window_shadow = true),
+                // (`unselect`: no area chosen, as the overlay opens without one)
+                Some("unselect") => ov.sel = None,
+                Some("win") => {
+                    let r = R { l: cx + u(n(1)), t: cy + u(n(2)), r: cx + u(n(3)), b: cy + u(n(4)) };
+                    ov.wins.push(r);
+                    ov.win_round.push((r, n(5) * sc));
+                }
                 Some("key") => {
                     let k = match w.get(1).copied() {
                         Some("esc") => Key::Esc,
@@ -340,6 +380,12 @@ fn overlay(path: &str, sc: f32) {
             let r = ov.ring.as_ref();
             let _ = std::fs::write(f, format!("ring {} opts {} tool {:?} peek {:?} more {} palette {} marks {} extent {:?}\n", r.is_some(), r.map(|r| r.opts.is_some()).unwrap_or(false), ov.tool, ov.row_peek, ov.layout().map(|b| b.items.iter().any(|(x, _)| *x == crate::ui::overlay::Btn::More)).unwrap_or(false), ov.palette, ov.marks.len(), ov.ring_extent().map(|e| (e.l, e.t, e.r, e.b))));
         }
+    }
+    // (`SKYSHOT_SELFTEST_COPY=file`: what Copy would give, written there: `picture_out`, with
+    // its see-through pixels where it has them)
+    if let Some(f) = super::test_env("SKYSHOT_SELFTEST_COPY") {
+        let png = ov.picture_out().and_then(|i| if ov.clear() { crate::output::encode_png_clear(&i) } else { crate::output::encode_png(&i) });
+        let _ = std::fs::write(f, png.unwrap_or_default());
     }
     let mut frame = vec![0u8; (w * h * 4) as usize];
     ov.compose(&mut frame, ov.bounds());
@@ -547,8 +593,10 @@ fn devices(path: &str, s: f32) {
     save(path, ww, wh, base);
 }
 
-/// The Settings window over the made-up desktop (`SKYSHOT_SETTINGS_TAB`: the tab, from 0, as `TABS`).
+/// The Settings window over the made-up desktop (`SKYSHOT_SETTINGS_TAB`: the tab, from 0, as
+/// `TABS`), and the live preview beside it (`SKYSHOT_SETTINGS_LIVE`, below).
 fn settings(path: &str, s: f32) {
+    use crate::ui::setlive;
     use crate::ui::settings::{draw, switches, View, H, M, TABS, W};
     let tab: usize = std::env::var("SKYSHOT_SETTINGS_TAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     // (`SKYSHOT_SETTINGS_HOVER`: the pointer on `tab N`, `close`, `guides`, `devices` or `link N`)
@@ -568,16 +616,91 @@ fn settings(path: &str, s: f32) {
     for _ in 0..std::env::var("SKYSHOT_SETTINGS_FOCUS").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize) {
         view.focus = crate::ui::settings::focus_step(&view, s, false);
     }
+    // (`SKYSHOT_SETTINGS_LIVE="option ms"`: the live preview beside the window too, as on
+    // Windows: the picture is then wider by it, with that option of the Appearance tab pointed
+    // at (menu, look, size, count, see, far, fav, order, grad, names, keys; none: nothing)
+    // `ms` into its play)
+    let live = std::env::var("SKYSHOT_SETTINGS_LIVE").ok().and_then(|v| {
+        use crate::ui::settings::Opt;
+        let (o, ms) = v.split_once(' ')?;
+        let o = match o {
+            "menu" => Some(Opt::Menu),
+            "look" => Some(Opt::Look),
+            "size" => Some(Opt::Size),
+            "count" => Some(Opt::Count),
+            "see" => Some(Opt::See),
+            "far" => Some(Opt::Far),
+            "fav" => Some(Opt::Fav),
+            "order" => Some(Opt::Order),
+            "grad" => Some(Opt::Grad),
+            "names" => Some(Opt::Names),
+            "keys" => Some(Opt::Keys),
+            _ => None,
+        };
+        Some((o, ms.parse::<u64>().ok()?))
+    });
+    if let Some((o, _)) = live {
+        view.hover = o.and_then(|o| crate::ui::settings::items(&view, 1.0).into_iter().map(|(i, _)| i).find(|i| crate::ui::settings::opt_of(*i) == Some(o)));
+    }
     let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
     let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
-    let mut base = desktop(ww, wh, s);
+    let (sw, sh) = setlive::window(setlive::WIDE, H, s);
+    let cw = if live.is_some() { ww - m + sw } else { ww };
+    let mut base = desktop(cw, wh, s);
     let t0 = std::time::Instant::now();
-    let bd = glass::backdrop(&base, ww as usize, wh as usize, m, m, pw, ph);
+    let bd = glass::backdrop(&base, cw as usize, wh as usize, m, m, pw, ph);
     eprintln!("backdrop {pw} x {ph} px in {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
     let mut layer = vec![0u8; (ww * wh * 4) as usize];
     draw(&mut layer, ww, wh, s, &view, bd.as_ref());
-    over(&mut base, &layer);
-    save(path, ww, wh, base);
+    let Some((o, ms)) = live else {
+        over(&mut base, &layer);
+        save(path, ww, wh, base);
+        return;
+    };
+    // The preview: its own clock, stepped a frame at a time up to the moment asked for.
+    let hh = crate::ui::settings::shown_height(&view, s);
+    let px0 = ww - m + (setlive::GAP * s).round() as i32;
+    let sbd = glass::backdrop(&base, cw as usize, wh as usize, px0, m, (setlive::WIDE * s) as i32, ph);
+    let mut side = vec![0u8; (sw * sh * 4) as usize];
+    crate::ui::anim::set_film_time(Some(0));
+    setlive::draw(&mut side, sw, sh, s, true, setlive::WIDE, hh, sbd.as_ref());
+    // (the menu has opened and rests before the option is pointed at)
+    crate::ui::anim::set_film_time(Some(3_000_000));
+    setlive::draw(&mut side, sw, sh, s, true, setlive::WIDE, hh, sbd.as_ref());
+    setlive::point(o, s);
+    let mut t = 0;
+    // (how long each frame of the play took to draw: said on stderr)
+    let (mut n, mut sum, mut most) = (0u32, 0.0f64, 0.0f64);
+    loop {
+        crate::ui::anim::set_film_time(Some(3_000_000 + t * 1000));
+        let t0 = std::time::Instant::now();
+        setlive::draw(&mut side, sw, sh, s, true, setlive::WIDE, hh, sbd.as_ref());
+        let took = t0.elapsed().as_secs_f64() * 1000.0;
+        (n, sum, most) = (n + 1, sum + took, most.max(took));
+        if t >= ms {
+            break;
+        }
+        t = (t + 8).min(ms);
+    }
+    crate::ui::anim::set_film_time(None);
+    eprintln!("live preview: {n} frames drawn, {:.2} ms each on average, {most:.2} ms at most", sum / n.max(1) as f64);
+    // (both windows on one sheet, the preview where it stands beside the other)
+    let mut both = vec![0u8; (cw * wh * 4) as usize];
+    for y in 0..wh {
+        let (a, b) = ((y * cw * 4) as usize, (y * ww * 4) as usize);
+        both[a..a + (ww * 4) as usize].copy_from_slice(&layer[b..b + (ww * 4) as usize]);
+    }
+    for y in 0..wh.min(sh) {
+        for x in 0..sw {
+            let (i, j) = (((y * cw + ww - m + x) * 4) as usize, ((y * sw + x) * 4) as usize);
+            let k = 255 - side[j + 3] as u32;
+            for c in 0..4 {
+                both[i + c] = (side[j + c] as u32 + (both[i + c] as u32 * k + 127) / 255).min(255) as u8;
+            }
+        }
+    }
+    over(&mut base, &both);
+    save(path, cw, wh, base);
 }
 
 /// One step of the welcome over the made-up desktop: `SKYSHOT_WELCOME_PAGE` the step,
@@ -710,7 +833,10 @@ fn keychain(path: &str) {
 }
 
 /// The clipboard history window with made-up entries (SKYSHOT_HISTORY_EMPTY: none), over the
-/// made-up desktop.
+/// made-up desktop. `SKYSHOT_HISTORY_MARKUP=row|pen`: two of the rows are pictures, and the
+/// pointer is on the first of them, or on its "Mark up". `SKYSHOT_HISTORY_SEARCH=words`: the
+/// window searched for those words, its field with the keyboard (the pictures have made-up
+/// words on them).
 fn history(path: &str, s: f32) {
     use crate::history::Entry;
     use crate::ui::history::{draw, Item, View, H, M, W};
@@ -732,9 +858,36 @@ fn history(path: &str, s: f32) {
     } else {
         texts.iter().map(|(t, f, ago)| Entry { text: t.to_string(), at: now - ago, from: f.to_string(), ..Default::default() }).collect()
     };
+    let mut entries = entries;
+    let markup = std::env::var("SKYSHOT_HISTORY_MARKUP").ok();
+    let search = std::env::var("SKYSHOT_HISTORY_SEARCH").ok();
+    if markup.is_some() || search.is_some() {
+        for (i, size) in [(1usize, (2880, 1800)), (3, (640, 400))] {
+            if let Some(e) = entries.get_mut(i) {
+                (e.text, e.image, e.size) = (String::new(), format!("made-up-{i}"), size);
+            }
+        }
+    }
+    if let Some(q) = &search {
+        for (e, words) in entries.iter_mut().filter(|e| e.is_image()).zip(["Račun 2026-118 · Šišanje i brijanje · ukupno 24,00 EUR", "Thursday plan: meeting notes, budget, release"]) {
+            e.words = Some(words.into());
+        }
+        crate::ui::history::set_query(q);
+        crate::ui::history::set_focus(true);
+        entries = crate::ui::history::Found::of(entries).shown();
+    }
+    // (the pills count these made-up rows, not what this computer's history holds)
+    crate::ui::history::count_shown();
     // (`SKYSHOT_HISTORY_PINNED`: the window pinned, with the sign of a paste on its second row)
     let pinned = std::env::var_os("SKYSHOT_HISTORY_PINNED").is_some();
-    let view = View { entries, scroll: 0, selected: 0, hover: if pinned { None } else { Some(Item::Row(1)) }, this: "This Mac", pinned, flash: pinned.then_some((1, 0.2, crate::ui::history::Did::Pasted)) };
+    let hover = match markup.as_deref() {
+        _ if search.is_some() => None,
+        Some("pen") => Some(Item::RowEdit(1)),
+        Some(_) => Some(Item::Row(1)),
+        None if pinned => None,
+        None => Some(Item::Row(1)),
+    };
+    let view = View { entries, scroll: 0, selected: if markup.is_some() && search.is_none() { 1 } else { 0 }, hover, this: "This Mac", pinned, flash: pinned.then_some((1, 0.2, crate::ui::history::Did::Pasted)) };
     let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
     let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
     let mut base = desktop(ww, wh, s);
@@ -753,6 +906,43 @@ fn history(path: &str, s: f32) {
         let _ = std::fs::write(f, format!("{:.2} ms per frame at scale {s}", t0.elapsed().as_secs_f64() * 1000.0 / 40.0));
         return;
     }
+    over(&mut base, &layer);
+    save(path, ww, wh, base);
+}
+
+/// A made-up screenshot for the card and the pin: a frame and stripes.
+fn made_up_shot(w: u32, h: u32) -> crate::output::Image {
+    let px = (0..w * h).flat_map(|i| if (i % w / 40 + i / w / 40) % 2 == 0 { [235, 235, 235, 255] } else { [210, 150, 60, 255] }).collect();
+    crate::output::Image { w, h, px }
+}
+
+/// `--selftest-card out.png`: a screenshot's card, over the made-up desktop, with the pointer on
+/// its pen ("Mark up").
+fn card(path: &str, s: f32) {
+    use crate::ui::thumb::{draw_of, small_of, Item, Kind, View, H, M, W};
+    let Some(small) = small_of(&made_up_shot(1280, 800), s, false) else { return };
+    let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
+    let (pw, ph, m) = ((W * s).round() as i32, (H * s).round() as i32, (M * s).round() as i32);
+    let mut base = desktop(ww, wh, s);
+    let bd = glass::backdrop(&base, ww as usize, wh as usize, m, m, pw, ph);
+    let mut layer = vec![0u8; (ww * wh * 4) as usize];
+    draw_of(&mut layer, ww, wh, s, &View { label: "Copied".into(), hover: Some(Item::MarkUp) }, Kind::Shot, bd.as_ref(), &small);
+    over(&mut base, &layer);
+    save(path, ww, wh, base);
+}
+
+/// `--selftest-pin out.png`: a pinned picture, over the made-up desktop, with the pointer on its
+/// pen ("Mark up" on its plate).
+fn pinned(path: &str, s: f32) {
+    use crate::ui::pin::{draw_with, prepare, size, Item, View, M};
+    let img = made_up_shot(640, 400);
+    let Some(pm) = prepare(&img) else { return };
+    let (pw, ph) = size(img.w, img.h, 1.0);
+    let m = (M * s).round() as i32;
+    let (ww, wh) = (pw + 2 * m, ph + 2 * m);
+    let mut base = desktop(ww, wh, s);
+    let mut layer = vec![0u8; (ww * wh * 4) as usize];
+    draw_with(&mut layer, ww, wh, s, pw, ph, &View { pm: &pm, zoom: 1.0, over: true, hover: Some(Item::MarkUp), send: false }, false);
     over(&mut base, &layer);
     save(path, ww, wh, base);
 }

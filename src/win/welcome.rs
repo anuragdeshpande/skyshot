@@ -133,6 +133,20 @@ impl Win {
         self.render();
     }
 
+    /// The window came onto a screen of another scale (WM_DPICHANGED): laid out, drawn and put
+    /// there at that scale, as large to the eye as before, its glass taken again where it now
+    /// stands. (Hidden while "Try it now" runs, it is drawn when it comes back.)
+    fn rescale(&mut self, s: f32, layer: Layer, x: i32, y: i32) {
+        let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
+        (self.s, self.layer, self.x, self.y) = (s, layer, x, y);
+        // (the picture a step slides in over was of the old size)
+        (self.old, self.cross) = (None, 1.0);
+        if !self.trying {
+            self.bd = super::layer::glass_behind(self.hwnd, x + m, y + m, pw, ph).or(self.bd.take());
+            self.render();
+        }
+    }
+
     /// The blurred screen behind the window, as it is now (the window must not be showing).
     fn take_backdrop(&mut self) {
         let (pw, ph, m) = ((W * self.s) as i32, (H * self.s) as i32, (M * self.s).round() as i32);
@@ -142,6 +156,11 @@ impl Win {
 
 pub fn is_open() -> bool {
     WIN.with(|w| w.try_borrow().map(|g| g.is_some()).unwrap_or(true))
+}
+
+/// The window's size in pixels at a scale.
+fn size_at(s: f32) -> (i32, i32) {
+    (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32)
 }
 
 /// Opens the welcome in the middle of the screen the pointer is on, on its first step (or on
@@ -292,7 +311,7 @@ fn perform(act: Act) {
                 }),
                 Item::P(p) => flyout::click(p),
                 Item::Guides => config::update(|c| c.guides = !c.guides),
-                // (the menu step's choices: saved at once, as Settings > Appearance saves them)
+                // (the menu step's choices: saved at once, as Settings > Menu saves them)
                 Item::Menu(_) | Item::Look(_) | Item::See(_) | Item::Fav => {
                     pick(item);
                 }
@@ -398,6 +417,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 (w.x, w.y) = (mx, my);
                 Some(Act::None)
             }
+            // Onto a screen of another scale: drawn anew at it, where Windows puts it.
+            super::layer::WM_DPICHANGED | super::layer::WM_DPI_LATER => {
+                if let Some((s, layer, x, y)) = super::layer::rescaled(hwnd, wp, lp, w.s, size_at) {
+                    w.rescale(s, layer, x, y);
+                }
+                Some(Act::None)
+            }
             WM_TIMER => Some(match wp {
                 T_TRY => {
                     KillTimer(hwnd, T_TRY);
@@ -434,6 +460,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         None => {
+            // (it came while the window was busy: taken when it is free)
+            if msg == super::layer::WM_DPICHANGED || msg == super::layer::WM_DPI_LATER {
+                super::layer::dpi_later(hwnd, msg, wp);
+                return 0;
+            }
             if msg == WM_NCHITTEST {
                 let at = WIN.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|w| (w.x, w.y, w.s))));
                 if let Some((wx, wy, s)) = at {

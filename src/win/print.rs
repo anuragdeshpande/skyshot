@@ -75,6 +75,42 @@ impl Print {
         }
     }
 
+    /// The window's size in pixels at a scale.
+    fn size_at(s: f32) -> (i32, i32) {
+        (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32)
+    }
+
+    /// The window came onto a screen of another scale `s` (WM_DPICHANGED, or found so while it
+    /// is moved): laid out, drawn and put there at that scale, as large to the eye as before,
+    /// its glass taken again where it now stands and its picture made anew. Moved by its title,
+    /// the same point of it stays under the pointer (not while most of it would then stand on
+    /// a screen of another scale: tried again as it moves on, and where it is let go); else it
+    /// goes where Windows suggests (`sug`), or stays centred where it was.
+    fn rescale(&mut self, s: f32, sug: Option<RECT>) {
+        let (w, h) = Print::size_at(s);
+        let old = RECT { left: self.pos.0, top: self.pos.1, right: self.pos.0 + self.layer.w, bottom: self.pos.1 + self.layer.h };
+        let hold = self.moving.map(|d| (d, s / self.s));
+        let Some((pos, hold)) = super::layer::rescale_place(old, sug, w, h, (s * 96.0).round() as u32, hold) else { return };
+        let Some(layer) = Layer::new(w, h) else { return };
+        let (pw, ph, m) = ((W * s).round() as i32, (H * s).round() as i32, (M * s).round() as i32);
+        (self.s, self.layer, self.pos) = (s, layer, pos);
+        self.moving = hold.or(self.moving);
+        self.bd = super::layer::glass_behind(self.hwnd, pos.0 + m, pos.1 + m, pw, ph).or(self.bd.take());
+        if let Some(c) = ui::preview(&self.img, s) {
+            let g = ui::gray(&c);
+            self.pic = Some((c, g));
+        }
+        self.render();
+    }
+
+    /// Windows gives the window another scale now (it was moved there): `rescale`.
+    fn rescale_now(&mut self) {
+        let s = super::layer::window_scale(self.hwnd);
+        if !super::layer::same_scale(s, self.s) {
+            self.rescale(s, None);
+        }
+    }
+
     fn units(&self, mx: i32, my: i32) -> (f32, f32) {
         (mx as f32 / self.s - M, my as f32 / self.s - M)
     }
@@ -237,6 +273,23 @@ fn point(lp: LPARAM) -> (i32, i32) {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        // Onto a screen of another scale: drawn anew at it (`rescale`).
+        super::layer::WM_DPICHANGED | super::layer::WM_DPI_LATER => {
+            let (s, sug) = (super::layer::scale_of(hwnd, msg, wp), super::layer::suggested(msg, lp));
+            let busy = PRINT.with(|c| match c.try_borrow_mut() {
+                Ok(mut g) => {
+                    if let Some(p) = g.as_mut().filter(|p| p.hwnd == hwnd && !super::layer::same_scale(s, p.s)) {
+                        p.rescale(s, sug);
+                    }
+                    false
+                }
+                Err(_) => true,
+            });
+            if busy {
+                super::layer::dpi_later(hwnd, msg, wp);
+            }
+            return 0;
+        }
         WM_PRINTERS => {
             let names = *Box::from_raw(lp as *mut Vec<String>);
             PRINT.with(|c| {
@@ -303,6 +356,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     GetCursorPos(&mut at);
                     p.pos = (at.x - dx, at.y - dy);
                     p.layer.present(hwnd, p.pos.0, p.pos.1, 255);
+                    p.rescale_now();
                     return;
                 }
                 let (x, y) = p.units(mx, my);
@@ -347,6 +401,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let p = g.as_mut().filter(|p| p.hwnd == hwnd)?;
                 if p.moving.take().is_some() {
                     ReleaseCapture();
+                    // (let go on a screen of another scale)
+                    p.rescale_now();
                     return None;
                 }
                 let (x, y) = p.units(mx, my);
@@ -476,4 +532,18 @@ pub fn selftest_file(picture: &str, out: &str) -> bool {
     }
     let part = Image { w: sw as u32, h: sh as u32, px };
     printers::print_to(&told.setup, v.is_landscape(), v.in_color(), 1, &part, pl.dst, "Skyshot test", Some(std::path::Path::new(out)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_print_window_is_as_large_to_the_eye_at_any_scale() {
+        let (w1, h1) = Print::size_at(1.0);
+        for s in [1.25f32, 1.5, 2.0, 3.0] {
+            let (w, h) = Print::size_at(s);
+            assert!((w as f32 - w1 as f32 * s).abs() <= 1.0 && (h as f32 - h1 as f32 * s).abs() <= 1.0, "{s}");
+        }
+    }
 }

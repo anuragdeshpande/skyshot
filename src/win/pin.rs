@@ -70,6 +70,8 @@ enum Act {
     Send,
     /// Print the picture.
     Print,
+    /// Open the picture in the overlay, to be marked up.
+    MarkUp,
 }
 
 thread_local! {
@@ -201,6 +203,30 @@ impl Pin {
         self.present();
     }
 
+    /// The picture came onto a screen of another scale `s`: as large to the eye as it was (its
+    /// size in pixels follows the scale, its own zoom stays on top of that), its buttons and
+    /// shadow drawn at that scale. Dragged, the same point of it stays under the pointer (not
+    /// while most of it would then stand on a screen of another scale: tried again as it moves
+    /// on, and where it is let go: false); else it goes where Windows suggests (`sug`), or
+    /// stays centred where it was.
+    fn rescale(&mut self, s: f32, sug: Option<RECT>) -> bool {
+        let (iw, ih) = (self.img.w, self.img.h);
+        let zoom = rescaled_zoom(self.zoom, self.s, s, iw, ih);
+        let ((ow, oh), (nw, nh)) = (self.size(), pin::size(iw, ih, zoom));
+        let (om, m) = (self.m(), (M * s).round() as i32);
+        let old = RECT { left: self.x - om, top: self.y - om, right: self.x + ow + om, bottom: self.y + oh + om };
+        // (held by the pointer: from the picture's corner, the window's being the margin further)
+        let hold = self.drag.map(|(dx, dy)| ((dx + om, dy + om), nw as f32 / ow.max(1) as f32));
+        let Some(((wx, wy), hold)) = super::layer::rescale_place(old, sug, nw + 2 * m, nh + 2 * m, (s * 96.0).round() as u32, hold) else { return false };
+        (self.s, self.zoom, self.x, self.y) = (s, zoom, wx + m, wy + m);
+        if let Some((hx, hy)) = hold {
+            self.drag = Some((hx - m, hy - m));
+        }
+        self.quick = None;
+        self.show();
+        true
+    }
+
     /// The corner at a point of the window, when no button lies there.
     fn corner_at(&self, cx: i32, cy: i32) -> Option<pin::Corner> {
         if self.item_at(cx, cy).is_some() {
@@ -216,6 +242,12 @@ impl Pin {
         let (x, y) = ((cx - self.m()) as f32, (cy - self.m()) as f32);
         pin::items_with(pw, ph, self.s, self.send).into_iter().find(|(_, [bx, by, bw, bh])| x >= *bx && x < bx + bw && y >= *by && y < by + bh).map(|(it, _)| it)
     }
+}
+
+/// The zoom of a picture that goes from a screen of scale `from` to one of `to`: as large to
+/// the eye there, within the zoom it can have.
+fn rescaled_zoom(zoom: f32, from: f32, to: f32, w: u32, h: u32) -> f32 {
+    (zoom * to / from).clamp(pin::least_zoom(w, h), pin::most_zoom(w, h))
 }
 
 /// How many pictures are pinned.
@@ -323,12 +355,20 @@ fn perform(hwnd: HWND, act: Act) {
     match act {
         Act::None => {}
         Act::Close => close(hwnd),
+        Act::MarkUp => {
+            // The overlay opens on the picture, as "Mark up" on the card and in the history
+            // does, and the pin goes; or it stays, as it was, with one note why.
+            if let Err(why) = mark_up(hwnd, super::overlay::can_open(), super::overlay::try_open_picture) {
+                crate::notify("Skyshot", why.words());
+            }
+        }
         Act::Print => {
             // (the picture stays pinned; Skyshot's print window opens on it, a freeform area
             // on white)
             let Some(img) = copy() else { return };
             let img = if clear { output::on_white(&img) } else { img };
             if !super::print::open(img) {
+                crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The print window could not be opened.");
             }
         }
@@ -364,6 +404,7 @@ fn perform(hwnd: HWND, act: Act) {
                     crate::notify("Copied to the clipboard", "");
                 }
             } else {
+                crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The picture could not be copied. It is still pinned: try again.");
             }
         }
@@ -375,13 +416,47 @@ fn perform(hwnd: HWND, act: Act) {
                 if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
                     let _ = std::fs::remove_file(&path);
                 }
+                crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The picture could not be saved. It is still pinned: try again, or copy it.");
                 return;
             }
             config::count(config::Counted::Shot);
+            crate::sound::play(crate::sound::Sound::Shutter);
             if config::get().toasts {
                 crate::notify("Screenshot saved", &path.to_string_lossy());
             }
+        }
+    }
+}
+
+/// Mark up from a pin: `open` opens the overlay on its picture (`overlay::try_open_picture`)
+/// while the pin is hidden, out of the screen that is taken; once it is open the pin goes.
+/// When it does not open (or cannot now: `can`, asked before anything is hidden), the pin is
+/// back exactly as it was (its picture, place and size were never let go), and what is to be
+/// said comes back (said once, by the caller).
+fn mark_up(hwnd: HWND, can: bool, open: impl FnOnce(Image) -> Result<(), (super::overlay::Refused, Image)>) -> Result<(), super::overlay::Refused> {
+    use super::overlay::Refused;
+    if !can {
+        return Err(Refused::Busy);
+    }
+    let img = PINS.with(|p| p.try_borrow().ok()?.iter().find(|x| x.hwnd == hwnd).map(|x| x.img.clone()));
+    let Some(img) = img else { return Err(Refused::Empty) };
+    // (off the screen before the screen is taken)
+    unsafe {
+        ShowWindow(hwnd, SW_HIDE);
+        windows_sys::Win32::Graphics::Dwm::DwmFlush();
+        windows_sys::Win32::Graphics::Dwm::DwmFlush();
+    }
+    match open(img) {
+        Ok(()) => {
+            close(hwnd);
+            Ok(())
+        }
+        Err((why, _)) => {
+            unsafe {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            Err(why)
         }
     }
 }
@@ -472,6 +547,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         let p = pins.iter_mut().find(|p| p.hwnd == hwnd)?;
         let (pw, ph) = p.size();
         match msg {
+            // Onto a screen of another scale: as large to the eye there (`rescale`). (Being
+            // resized, it keeps the size it is given.)
+            super::layer::WM_DPICHANGED | super::layer::WM_DPI_LATER => {
+                let s = super::layer::scale_of(hwnd, msg, wp);
+                if p.resize.is_none() && !super::layer::same_scale(s, p.s) {
+                    p.rescale(s, super::layer::suggested(msg, lp));
+                }
+                Some((0, Act::None))
+            }
             WM_TIMER if wp == SETTLE_TIMER => {
                 KillTimer(hwnd, SETTLE_TIMER);
                 // (the zoom came to rest: where the pointer really is decides whether the pin
@@ -543,6 +627,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     // (the picture is as it was: only its window moves, which costs nothing)
                     let m = p.m();
                     SetWindowPos(hwnd, null_mut(), p.x - m, p.y - m, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    // (onto a screen of another scale)
+                    let s = super::layer::window_scale(hwnd);
+                    if !super::layer::same_scale(s, p.s) {
+                        p.rescale(s, None);
+                    }
                     return Some((0, Act::None));
                 }
                 if !p.over {
@@ -605,11 +694,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_LBUTTONUP => {
                 let (cx, cy) = point(lp);
-                if p.resize.take().is_some() || p.drag.take().is_some() {
+                let resized = p.resize.take().is_some();
+                if resized || p.drag.take().is_some() {
                     ReleaseCapture();
-                    // (it may have been dropped on a screen with another scaling)
-                    p.s = crate::scale_at(p.x + pw / 2, p.y + ph / 2);
-                    p.show();
+                    // (it may have been dropped on a screen with another scaling: dragged there,
+                    // it is as large to the eye as it was; resized there, as large as it was made)
+                    let s = super::layer::window_scale(hwnd);
+                    if resized || super::layer::same_scale(s, p.s) || !p.rescale(s, None) {
+                        p.s = s;
+                        p.show();
+                    }
                     return Some((0, Act::None));
                 }
                 let act = match p.press.take().filter(|it| p.item_at(cx, cy) == Some(*it)) {
@@ -618,6 +712,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     Some(Item::Close) => Act::Close,
                     Some(Item::Send) => Act::Send,
                     Some(Item::Print) => Act::Print,
+                    Some(Item::MarkUp) => Act::MarkUp,
                     None => Act::None,
                 };
                 Some((0, act))
@@ -669,13 +764,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             perform(hwnd, act);
             res
         }
+        // (it came while the pictures were busy: taken when they are free)
+        None if msg == super::layer::WM_DPICHANGED || msg == super::layer::WM_DPI_LATER => {
+            super::layer::dpi_later(hwnd, msg, wp);
+            0
+        }
         None => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
 
 /// Renders a picture as it looks pinned, with the pointer on its copy button (for checking the
-/// look; `SKYSHOT_PIN_HOVER=close`: on its close button); `SKYSHOT_SELFTEST_ZOOM` shows it
-/// larger or smaller.
+/// look; `SKYSHOT_PIN_HOVER=close`: on its close button, `=markup`: on its pen);
+/// `SKYSHOT_SELFTEST_ZOOM` shows it larger or smaller.
 pub fn selftest(picture: &str, out: &str) {
     let Some(img) = std::fs::read(picture).ok().and_then(|d| output::decode_png(&d)) else { return };
     let Some(pm) = pin::prepare(&img) else { return };
@@ -685,7 +785,134 @@ pub fn selftest(picture: &str, out: &str) {
     let m = (M * s).round() as i32;
     let (lw, lh) = (pw + 2 * m, ph + 2 * m);
     let Some(mut layer) = Layer::new(lw, lh) else { return };
-    pin::draw(layer.bytes(), lw, lh, s, pw, ph, &View { pm: &pm, zoom, over: true, hover: Some(if std::env::var("SKYSHOT_PIN_HOVER").map(|v| v == "close").unwrap_or(false) { Item::Close } else { Item::Copy }), send: std::env::var("SKYSHOT_PIN_SEND").is_ok() });
+    pin::draw(layer.bytes(), lw, lh, s, pw, ph, &View { pm: &pm, zoom, over: true, hover: Some(match std::env::var("SKYSHOT_PIN_HOVER").as_deref() { Ok("close") => Item::Close, Ok("markup") => Item::MarkUp, _ => Item::Copy }), send: std::env::var("SKYSHOT_PIN_SEND").is_ok() });
     let behind: Vec<u8> = [0x3a, 0x34, 0x2e, 0xff].repeat((lw * lh) as usize);
     crate::selftest_save(out, &behind, layer.bytes(), lw, lh);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::win::overlay::Refused;
+
+    fn pinned(hwnd: HWND) {
+        let img = Image { w: 6, h: 4, px: [9u8, 8, 7, 255].repeat(24) };
+        let pm = pin::prepare(&img).unwrap();
+        PINS.with(|p| p.borrow_mut().push(Pin { hwnd, img, pm, zoom: 1.5, x: 30, y: 40, s: 1.0, layer: None, over: true, hover: Some(Item::MarkUp), press: None, drag: None, resize: None, send: false, sent: vec!["a".into()], clear: false, alpha: 1.0, fade: None, drawn: (0, 0), quick: None }));
+    }
+
+    /// What of a pin must be the same after a Mark up that did not open.
+    fn state() -> Vec<(usize, Vec<u8>, f32, i32, i32, bool, Vec<String>)> {
+        PINS.with(|p| p.borrow().iter().map(|x| (x.hwnd as usize, x.img.px.clone(), x.zoom, x.x, x.y, x.over, x.sent.clone())).collect())
+    }
+
+    #[test]
+    fn mark_up_takes_the_pin_only_once_the_overlay_is_open() {
+        // (windows that do not exist: nothing is shown, hidden or closed on the real screen)
+        let (a, b) = (0x7fff_fff1usize as HWND, 0x7fff_fff3usize as HWND);
+        pinned(a);
+        pinned(b);
+        let was = state();
+        // a capture is in progress: nothing is tried, the pin stays
+        assert_eq!(mark_up(a, false, |_| panic!("tried while busy")), Err(Refused::Busy));
+        assert_eq!(state(), was);
+        // it did not open: the pin is still there while it is tried, and after, as it was
+        for why in [Refused::Screen, Refused::Window, Refused::Busy] {
+            let got = mark_up(a, true, |img| {
+                assert_eq!((img.w, img.h, img.px.len()), (6, 4, 96));
+                assert_eq!(state(), was);
+                Err((why, Image { w: 0, h: 0, px: Vec::new() }))
+            });
+            assert_eq!(got, Err(why));
+            assert_eq!(state(), was);
+        }
+        // it opened on the pin's very picture: that pin goes, the other stays
+        assert_eq!(mark_up(a, true, |img| {
+            assert_eq!(img.px, [9u8, 8, 7, 255].repeat(24));
+            Ok(())
+        }), Ok(()));
+        assert_eq!(state(), was[1..].to_vec());
+        assert_eq!(count(), 1);
+        // a pin that is gone already: nothing to open
+        assert_eq!(mark_up(a, true, |_| panic!("no pin")), Err(Refused::Empty));
+        // (what is said is one short line)
+        assert!(Refused::Busy.words().len() < 60 && Refused::Screen.words().len() < 60);
+        PINS.with(|p| p.borrow_mut().clear());
+    }
+
+    use crate::win::layer::{dpi_place, on_dpi, WM_DPICHANGED};
+
+    /// A picture pinned at scale `s` with its corner at (x, y), its window hidden (never shown).
+    fn hidden(img: Image, x: i32, y: i32, s: f32, zoom: f32) -> HWND {
+        unsafe {
+            let hinst = GetModuleHandleW(null_mut());
+            let class = wide("SkyshotPin");
+            let mut wc: WNDCLASSW = zeroed();
+            wc.style = CS_DBLCLKS;
+            wc.lpfnWndProc = Some(wndproc);
+            wc.hInstance = hinst;
+            wc.lpszClassName = class.as_ptr();
+            RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class.as_ptr(), std::ptr::null(), WS_POPUP, x, y, 10, 10, null_mut(), null_mut(), hinst, null_mut());
+            assert!(!hwnd.is_null());
+            let pm = pin::prepare(&img).expect("a picture");
+            let mut p = Pin { hwnd, img, pm, zoom, x, y, s, layer: None, over: false, hover: None, press: None, drag: None, resize: None, send: false, sent: Vec::new(), clear: false, alpha: 1.0, fade: None, drawn: (0, 0), quick: None };
+            p.show();
+            PINS.with(|pins| pins.borrow_mut().push(p));
+            hwnd
+        }
+    }
+
+    #[test]
+    fn a_picture_keeps_its_size_to_the_eye_and_its_zoom_on_any_screen() {
+        assert_eq!(rescaled_zoom(1.5, 1.0, 2.0, 200, 100), 3.0);
+        assert_eq!(rescaled_zoom(3.0, 2.0, 1.0, 200, 100), 1.5);
+        // (at 125 % and back the same, to within what is drawn)
+        let z = rescaled_zoom(rescaled_zoom(1.0, 1.25, 1.5, 200, 100), 1.5, 1.25, 200, 100);
+        assert!((z - 1.0).abs() < 0.001);
+        // (never past the zoom a picture can have)
+        assert_eq!(rescaled_zoom(3.0, 1.0, 2.0, 200, 100), pin::ZOOM_MAX);
+    }
+
+    /// Onto a screen of 200 %, a picture pinned at 100 % with a zoom of 1.5 is drawn twice as
+    /// large in pixels (as large to the eye), its zoom there 3; its buttons and shadow at that
+    /// scale, where Windows puts it. Back at 100 % it is as it was.
+    #[test]
+    fn a_pinned_picture_is_drawn_anew_on_a_screen_of_another_scale() {
+        let img = Image { w: 200, h: 100, px: [40, 90, 160, 255].repeat(200 * 100) };
+        let hwnd = hidden(img, 300, 200, 1.0, 1.5);
+        let state = || PINS.with(|p| p.borrow().iter().find(|p| p.hwnd == hwnd).map(|p| (p.s, p.zoom, p.size(), p.layer.as_ref().map(|l| (l.w, l.h)), (p.x, p.y))).unwrap());
+        let (_, _, (pw, ph), layer, _) = state();
+        assert_eq!((pw, ph), (300, 150));
+        let m1 = M.round() as i32;
+        assert_eq!(layer, Some((pw + 2 * m1, ph + 2 * m1)));
+        unsafe {
+            let old = RECT { left: 300 - m1, top: 200 - m1, right: 300 + pw + m1, bottom: 200 + ph + m1 };
+            let sug = RECT { left: 600, top: 400, right: 600 + 2 * (pw + 2 * m1), bottom: 400 + 2 * (ph + 2 * m1) };
+            SendMessageW(hwnd, WM_DPICHANGED, 192 | (192 << 16), &sug as *const RECT as LPARAM);
+            let (s, zoom, (nw, nh), layer, (x, y)) = state();
+            let m2 = (M * 2.0).round() as i32;
+            assert_eq!((s, zoom, nw, nh), (2.0, 3.0, 600, 300));
+            assert_eq!(layer, Some((600 + 2 * m2, 300 + 2 * m2)));
+            let (wx, wy) = dpi_place(Some(sug), old, 600 + 2 * m2, 300 + 2 * m2, |r| on_dpi(r, 192));
+            assert_eq!((x, y), (wx + m2, wy + m2));
+            // (what it shows is what that scale draws)
+            PINS.with(|pins| {
+                let mut pins = pins.borrow_mut();
+                let p = pins.iter_mut().find(|p| p.hwnd == hwnd).unwrap();
+                let l = p.layer.as_mut().unwrap();
+                let (lw, lh) = (l.w, l.h);
+                let mut want = vec![0u8; (lw * lh * 4) as usize];
+                let v = View { pm: &p.pm, zoom: 3.0, over: false, hover: None, send: false };
+                pin::draw_with(&mut want, lw, lh, 2.0, 600, 300, &v, false);
+                assert!(want == l.bytes(), "the picture is not the one of the new scale");
+            });
+            // Back at 100 %: as it was.
+            SendMessageW(hwnd, WM_DPICHANGED, 96 | (96 << 16), &old as *const RECT as LPARAM);
+            let (s, zoom, size, layer, _) = state();
+            assert_eq!((s, zoom, size, layer), (1.0, 1.5, (300, 150), Some((pw + 2 * m1, ph + 2 * m1))));
+        }
+        close(hwnd);
+        assert_eq!(PINS.with(|p| p.borrow().len()), 0);
+    }
 }
