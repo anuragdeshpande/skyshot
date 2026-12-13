@@ -566,6 +566,52 @@ fn add_icon() {
     }
 }
 
+thread_local! {
+    /// The size the tray icon was drawn at, in pixels.
+    static ICON_SIZE: Cell<u32> = const { Cell::new(0) };
+}
+
+/// The size of the tray's small icons at a scale (96 dots per inch is 100 %).
+pub fn icon_size_for(dpi: u32) -> u32 {
+    unsafe { windows_sys::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CXSMICON, dpi).max(16) as u32 }
+}
+
+/// The size the tray icon should have now: at the scale of the screen the taskbar is on.
+fn tray_icon_size() -> u32 {
+    use windows_sys::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTOPRIMARY};
+    unsafe {
+        let bar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
+        let dpi = if bar.is_null() { windows_sys::Win32::UI::HiDpi::GetDpiForSystem() } else { layer::monitor_dpi(MonitorFromWindow(bar, MONITOR_DEFAULTTOPRIMARY)) };
+        icon_size_for(dpi)
+    }
+}
+
+/// Draws the tray icon again when the size it should have changed (the scale or the screens
+/// changed); `shown`: it is in the tray, and is changed there.
+fn icon_again(shown: bool) {
+    let size = tray_icon_size();
+    if size == ICON_SIZE.with(|s| s.get()) {
+        return;
+    }
+    let new = make_icon(size);
+    if new.is_null() {
+        return;
+    }
+    let old = ICON.with(|i| i.replace(new));
+    ICON_SIZE.with(|s| s.set(size));
+    unsafe {
+        if shown {
+            let mut d = nid();
+            d.uFlags = NIF_ICON;
+            d.hIcon = new;
+            Shell_NotifyIconW(NIM_MODIFY, &d);
+        }
+        if !old.is_null() {
+            DestroyIcon(old);
+        }
+    }
+}
+
 /// The tray icon, drawn in code.
 fn make_icon(size: u32) -> HICON {
     let Some(mut pix) = tiny_skia::Pixmap::new(size, size) else { return null_mut() };
@@ -759,8 +805,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         m if m != 0 && m == TASKBAR_CREATED.with(|t| t.get()) => {
+            // (a new taskbar may stand on a screen of another scale)
+            icon_again(false);
             add_icon();
             0
+        }
+        // The scale or the screens changed: the tray icon is drawn again at the size it should
+        // have now.
+        layer::WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            if !ICON.with(|i| i.get()).is_null() {
+                icon_again(true);
+            }
+            if msg == layer::WM_DPICHANGED { 0 } else { DefWindowProcW(hwnd, msg, wp, lp) }
         }
         // "Skyshot" was chosen in a right-click menu (`--capture`, which waits for this
         // answer and ends): an area is captured once that menu is off the screen, the mouse
@@ -1155,7 +1211,7 @@ End skyshot.exe in Task Manager, then start Skyshot again.").as_ptr(), wide("Sky
                 desktop_menu(true);
             }
             TASKBAR_CREATED.with(|t| t.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr())));
-            ICON.with(|i| i.set(make_icon(GetSystemMetrics(SM_CXSMICON).max(16) as u32)));
+            icon_again(false);
             add_icon();
 
             update::start();
@@ -1195,6 +1251,42 @@ End skyshot.exe in Task Manager, then start Skyshot again.").as_ptr(), wide("Sky
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tray icon is drawn at the size of the small icons at the taskbar's scale, and again
+    /// only when that size changes.
+    #[test]
+    fn the_tray_icon_is_drawn_at_the_size_of_the_taskbars_scale() {
+        use windows_sys::Win32::Graphics::Gdi::{DeleteObject, GetObjectW, BITMAP};
+        assert_eq!(icon_size_for(96), 16);
+        assert_eq!(icon_size_for(144), 24);
+        assert_eq!(icon_size_for(192), 32);
+        unsafe {
+            for size in [16u32, 24, 32, 40] {
+                let icon = make_icon(size);
+                assert!(!icon.is_null());
+                let mut ii: ICONINFO = zeroed();
+                assert_ne!(GetIconInfo(icon, &mut ii), 0);
+                let mut bm: BITMAP = zeroed();
+                GetObjectW(ii.hbmColor, size_of::<BITMAP>() as i32, &mut bm as *mut BITMAP as *mut _);
+                assert_eq!((bm.bmWidth, bm.bmHeight), (size as i32, size as i32));
+                DeleteObject(ii.hbmColor);
+                DeleteObject(ii.hbmMask);
+                DestroyIcon(icon);
+            }
+            // (made at the taskbar's size; asked again with nothing changed, it stays the same icon)
+            icon_again(false);
+            let (first, size) = (ICON.with(|i| i.get()), ICON_SIZE.with(|s| s.get()));
+            assert!(!first.is_null() && size == tray_icon_size());
+            icon_again(false);
+            assert_eq!(ICON.with(|i| i.get()), first);
+            // (another size wanted: drawn anew, the old one let go)
+            ICON_SIZE.with(|s| s.set(1));
+            icon_again(false);
+            assert_ne!(ICON.with(|i| i.get()), first);
+            assert_eq!(ICON_SIZE.with(|s| s.get()), size);
+            DestroyIcon(ICON.with(|i| i.replace(null_mut())));
+        }
+    }
 
     #[test]
     fn a_portable_copy_never_writes_its_right_click_entries_by_itself() {

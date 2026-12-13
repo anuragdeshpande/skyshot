@@ -60,6 +60,42 @@ impl Trim {
         self.layer.present(self.hwnd, self.pos.0, self.pos.1, 255);
     }
 
+    /// The window's size in pixels at a scale.
+    fn size_at(&self, s: f32) -> (i32, i32) {
+        (((W + 2.0 * M) * s).round() as i32, ((self.view.height() + 2.0 * M) * s).round() as i32)
+    }
+
+    /// The window came onto a screen of another scale `s` (WM_DPICHANGED, or found so while it
+    /// is moved): laid out, drawn and put there at that scale, as large to the eye as before,
+    /// its glass taken again where it now stands and its picture made anew. Moved by its title,
+    /// the same point of it stays under the pointer (not while most of it would then stand on
+    /// a screen of another scale: tried again as it moves on, and where it is let go); else it
+    /// goes where Windows suggests (`sug`), or stays centred where it was.
+    fn rescale(&mut self, s: f32, sug: Option<RECT>) {
+        let (w, h) = self.size_at(s);
+        let old = RECT { left: self.pos.0, top: self.pos.1, right: self.pos.0 + self.layer.w, bottom: self.pos.1 + self.layer.h };
+        let hold = self.moving.map(|d| (d, s / self.s));
+        let Some((pos, hold)) = super::layer::rescale_place(old, sug, w, h, (s * 96.0).round() as u32, hold) else { return };
+        let Some(layer) = Layer::new(w, h) else { return };
+        let (pw, ph, m) = ((W * s).round() as i32, (self.view.height() * s).round() as i32, (M * s).round() as i32);
+        (self.s, self.layer, self.pos) = (s, layer, pos);
+        self.moving = hold.or(self.moving);
+        self.bd = super::layer::glass_behind(self.hwnd, pos.0 + m, pos.1 + m, pw, ph).or(self.bd.take());
+        // (the film's picture, stretched to its new size until it is read again at it)
+        self.pic = self.pic.take().and_then(|p| stretched(&p, ui::fit(&self.view, s)));
+        self.shown = None;
+        self.render();
+        self.ask();
+    }
+
+    /// Windows gives the window another scale now (it was moved there): `rescale`.
+    fn rescale_now(&mut self) {
+        let s = super::layer::window_scale(self.hwnd);
+        if !super::layer::same_scale(s, self.s) {
+            self.rescale(s, None);
+        }
+    }
+
     /// A point of the window in the design units of ui/trim.rs.
     fn units(&self, mx: i32, my: i32) -> (f32, f32) {
         (mx as f32 / self.s - M, my as f32 / self.s - M)
@@ -276,12 +312,37 @@ fn perform(act: Act) {
     }
 }
 
+/// A picture made w x h pixels (smoothly).
+fn stretched(p: &Pixmap, (w, h): (u32, u32)) -> Option<Pixmap> {
+    let mut out = Pixmap::new(w, h)?;
+    let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..tiny_skia::PixmapPaint::default() };
+    out.draw_pixmap(0, 0, p.as_ref(), &paint, tiny_skia::Transform::from_scale(w as f32 / p.width() as f32, h as f32 / p.height() as f32), None);
+    Some(out)
+}
+
 fn point(lp: LPARAM) -> (i32, i32) {
     ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32)
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        // Onto a screen of another scale: drawn anew at it (`rescale`).
+        super::layer::WM_DPICHANGED | super::layer::WM_DPI_LATER => {
+            let (s, sug) = (super::layer::scale_of(hwnd, msg, wp), super::layer::suggested(msg, lp));
+            let busy = TRIM.with(|c| match c.try_borrow_mut() {
+                Ok(mut g) => {
+                    if let Some(t) = g.as_mut().filter(|t| t.hwnd == hwnd && !super::layer::same_scale(s, t.s)) {
+                        t.rescale(s, sug);
+                    }
+                    false
+                }
+                Err(_) => true,
+            });
+            if busy {
+                super::layer::dpi_later(hwnd, msg, wp);
+            }
+            return 0;
+        }
         WM_FRAME => {
             let (ms, img) = *Box::from_raw(lp as *mut (u64, Image));
             TRIM.with(|c| {
@@ -356,6 +417,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     GetCursorPos(&mut at);
                     t.pos = (at.x - dx, at.y - dy);
                     t.layer.present(hwnd, t.pos.0, t.pos.1, 255);
+                    t.rescale_now();
                     return;
                 }
                 let (x, y) = t.units(mx, my);
@@ -420,6 +482,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if t.moving.take().is_some() || t.view.drag.take().is_some() {
                     ReleaseCapture();
                     t.render();
+                    // (let go on a screen of another scale)
+                    t.rescale_now();
                     return None;
                 }
                 let (x, y) = t.units(mx, my);
@@ -529,4 +593,21 @@ pub fn selftest(film: &str, out: &str) {
     ui::draw(layer.bytes(), lw, lh, s, &view, None, pic.as_ref());
     let behind: Vec<u8> = [0x3a, 0x34, 0x2e, 0xff].repeat((lw * lh) as usize);
     crate::selftest_save(out, &behind, layer.bytes(), lw, lh);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On a screen of another scale the film's picture is shown stretched to its new size
+    /// until it is read again at that size.
+    #[test]
+    fn the_films_picture_is_stretched_to_its_new_size() {
+        let mut p = Pixmap::new(40, 20).unwrap();
+        p.fill(tiny_skia::Color::from_rgba8(200, 100, 50, 255));
+        let q = stretched(&p, (80, 40)).unwrap();
+        assert_eq!((q.width(), q.height()), (80, 40));
+        // (all of it covered, nothing see-through at the edges)
+        assert!(q.pixels().iter().all(|c| c.alpha() == 255 && c.red() == 200));
+    }
 }

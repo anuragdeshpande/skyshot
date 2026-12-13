@@ -115,6 +115,16 @@ impl Win {
         }
     }
 
+    /// The window came onto a screen of another scale (WM_DPICHANGED): laid out, drawn and put
+    /// there at that scale, as large to the eye as before, its glass taken again where it now
+    /// stands.
+    fn rescale(&mut self, s: f32, layer: Layer, x: i32, y: i32) {
+        let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
+        (self.s, self.layer, self.x, self.y) = (s, layer, x, y);
+        self.bd = super::layer::glass_behind(self.hwnd, x + m, y + m, pw, ph).or(self.bd.take());
+        self.render();
+    }
+
     fn item_at(&self, mx: i32, my: i32) -> Option<Item> {
         let (x, y) = (mx as f32 / self.s - M, my as f32 / self.s - M);
         items(&self.view).into_iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(i, _)| i)
@@ -158,6 +168,11 @@ impl Win {
 
 pub fn is_open() -> bool {
     WIN.with(|w| w.try_borrow().map(|g| g.is_some()).unwrap_or(true))
+}
+
+/// The window's size in pixels at a scale.
+fn size_at(s: f32) -> (i32, i32) {
+    (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32)
 }
 
 /// The shortcut: opens the window, or closes it when it is open.
@@ -772,6 +787,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 Some(Act::None)
             }
+            // Onto a screen of another scale: drawn anew at it, where Windows puts it.
+            super::layer::WM_DPICHANGED | super::layer::WM_DPI_LATER => {
+                if let Some((s, layer, x, y)) = super::layer::rescaled(hwnd, wp, lp, w.s, size_at) {
+                    w.rescale(s, layer, x, y);
+                }
+                Some(Act::None)
+            }
             // (clicked somewhere else: the window goes, as a menu would; a pinned one stays)
             // (not while it is hidden for a picture opening in the overlay: see `mark_up`)
             WM_ACTIVATE if (wp & 0xffff) as u32 == WA_INACTIVE && !w.view.pinned && !w.hidden => Some(Act::Close),
@@ -798,6 +820,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         None => {
+            // (it came while the window was busy: taken when it is free)
+            if msg == super::layer::WM_DPICHANGED || msg == super::layer::WM_DPI_LATER {
+                super::layer::dpi_later(hwnd, msg, wp);
+                return 0;
+            }
             // (a click on the pinned window does not give it the keyboard)
             if msg == WM_MOUSEACTIVATE && config::get().history_pinned {
                 return 3; // MA_NOACTIVATE
@@ -922,6 +949,45 @@ pub fn selftest(path: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Onto a screen of another scale the window is drawn anew at it, as large to the eye, its
+    /// glass taken again for its new size; back, it is as it was. (Its window hidden, never shown.)
+    #[test]
+    fn the_history_is_drawn_anew_on_a_screen_of_another_scale() {
+        use super::super::layer::WM_DPICHANGED;
+        unsafe {
+            let hinst = GetModuleHandleW(null_mut());
+            let class = wide("SkyshotHistory");
+            let mut wc: WNDCLASSW = zeroed();
+            wc.lpfnWndProc = Some(wndproc);
+            wc.hInstance = hinst;
+            wc.lpszClassName = class.as_ptr();
+            RegisterClassW(&wc);
+            let (w1, h1) = size_at(1.0);
+            let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class.as_ptr(), null_mut(), WS_POPUP, 100, 100, w1, h1, null_mut(), null_mut(), hinst, null_mut());
+            assert!(!hwnd.is_null());
+            let view = View { entries: Vec::new(), scroll: 0, selected: 0, hover: None, this: "This PC", pinned: true, flash: None };
+            let (seen, found) = crate::ui::history::Found::snapshot();
+            let mut w = Win { hwnd, layer: Layer::new(w1, h1).unwrap(), bd: None, s: 1.0, x: 100, y: 100, view, before: null_mut(), tracking: false, wheel: 0, seen, fade: super::super::fade::Fade::done(), solid: 1.0, inside: true, flash: None, last: Instant::now(), ticking: false, found, high: None, hidden: false };
+            w.render();
+            WIN.with(|c| *c.borrow_mut() = Some(w));
+            let state = || WIN.with(|c| c.borrow().as_ref().map(|w| (w.s, w.layer.w, w.layer.h, w.bd.as_ref().map(|b| (b.width(), b.height())))).unwrap());
+            let sug = RECT { left: 100, top: 100, right: 100 + 2 * w1, bottom: 100 + 2 * h1 };
+            SendMessageW(hwnd, WM_DPICHANGED, 192 | (192 << 16), &sug as *const RECT as LPARAM);
+            let (s, lw, lh, bd) = state();
+            assert_eq!((s, (lw, lh)), (2.0, size_at(2.0)));
+            assert!((lw - 2 * w1).abs() <= 1 && (lh - 2 * h1).abs() <= 1);
+            assert_eq!(bd, Some((((W * 2.0) as u32).div_ceil(4), ((H * 2.0) as u32).div_ceil(4))));
+            let back = RECT { left: 100, top: 100, right: 100 + w1, bottom: 100 + h1 };
+            SendMessageW(hwnd, WM_DPICHANGED, 96 | (96 << 16), &back as *const RECT as LPARAM);
+            assert_eq!(state().0, 1.0);
+            assert_eq!((state().1, state().2), (w1, h1));
+            if let Some(w) = WIN.with(|c| c.borrow_mut().take()) {
+                KillTimer(w.hwnd, T_FRAME);
+                DestroyWindow(w.hwnd);
+            }
+        }
+    }
 
     /// What `mark_up` did, in order, with an overlay that opens or does not.
     fn steps(opens: bool) -> (bool, Vec<&'static str>) {
