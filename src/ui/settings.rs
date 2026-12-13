@@ -2234,7 +2234,7 @@ mod tests {
     fn the_tabs_are_presets_and_appearance_and_there_is_no_menu_tab() {
         let names = TABS.map(|t| t.0);
         if PRESETS_HERE {
-            assert_eq!(names, ["General", "Capture", "Presets", "Appearance", "Shortcuts", "Devices", "About"]);
+            assert_eq!(names[..], ["General", "Capture", "Presets", "Appearance", "Shortcuts", "Devices", "About"][..]);
             assert_eq!((PRESETS_TAB, LOOK_TAB), (2, 3));
         } else {
             assert_eq!(names[..], ["General", "Capture", "Appearance", "Shortcuts", "Devices", "About"]);
@@ -3308,6 +3308,7 @@ mod tests {
         };
         // (the first frame ever also loads the fonts and fills the glass: told apart. The
         // system's text is readied as Skyshot starts: `warm_text`, here as there)
+        #[cfg(windows)]
         warm_text();
         std::thread::sleep(std::time::Duration::from_millis(400));
         eprintln!("the first frame of all: {:.1} ms", frame(&mut buf, &view(0), true));
