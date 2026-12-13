@@ -5966,6 +5966,9 @@ fn other_shot() -> Shot {
 /// At zero the same area is taken again, and the marks drawn before are on the new picture.
 #[test]
 fn the_picture_taken_again_keeps_the_area_and_the_marks() {
+    if !DELAYS {
+        return; // (the Mac has no countdown yet)
+    }
     for kind in [None, Some(radial::Kind::One), Some(radial::Kind::Two)] {
         let mut o = overlay_at(1.0);
         o.ring_kind = kind;
@@ -6038,6 +6041,9 @@ fn the_picture_taken_again_keeps_the_area_and_the_marks() {
 /// else is not the overlay's.
 #[test]
 fn a_click_on_the_countdown_cancels_and_the_old_picture_stays() {
+    if !DELAYS {
+        return; // (the Mac has no countdown yet)
+    }
     for kind in [None, Some(radial::Kind::One)] {
         let mut o = overlay_at(1.0);
         o.ring_kind = kind;
@@ -6096,6 +6102,9 @@ fn pane_of(o: &Overlay) -> (R, Vec<u8>) {
 /// to flow out of), and the menu grows back.
 #[test]
 fn every_countdown_look_draws_its_frames() {
+    if !DELAYS {
+        return; // (the Mac has no countdown yet)
+    }
     for style in [count::Style::Bang, count::Style::Follow, count::Style::Edge] {
         for kind in [None, Some(radial::Kind::One), Some(radial::Kind::Two)] {
             for src in [Btn::Delay, Btn::Record] {
@@ -6942,6 +6951,9 @@ fn the_choices_stay_readable_at_the_smallest_menu() {
 /// glass. The core swells with each second's kick, and the area flashes white as it is taken.
 #[test]
 fn big_bang_takes_the_menu_over_and_hands_it_back_without_a_jump() {
+    if !DELAYS {
+        return; // (the Mac has no countdown yet)
+    }
     for kind in [Some(radial::Kind::One), Some(radial::Kind::Two), None] {
         let mut o = overlay_at(1.0);
         o.ring_kind = kind;
@@ -6998,6 +7010,9 @@ fn big_bang_takes_the_menu_over_and_hands_it_back_without_a_jump() {
 /// own picture draws the outline's way round, inside the area. In every look, over every menu.
 #[test]
 fn the_frame_goes_round_the_countdown_and_never_touches_it() {
+    if !DELAYS {
+        return; // (the Mac has no countdown yet)
+    }
     for style in [count::Style::Bang, count::Style::Follow, count::Style::Edge] {
         for kind in [Some(radial::Kind::One), Some(radial::Kind::Two), None] {
             for scale in [1.0f32, 2.0] {
@@ -7059,6 +7074,9 @@ fn the_frame_goes_round_the_countdown_and_never_touches_it() {
 /// number fits it, and all of what takes the click to cancel is on the screen too.
 #[test]
 fn the_edge_lines_tab_is_whole_on_the_screen_for_the_narrowest_area() {
+    if !DELAYS {
+        return; // (the Mac has no countdown yet)
+    }
     use crate::text::measure_px;
     for scale in [1.0f32, 2.0] {
         for size in [0.6f32, 1.0, 1.5] {
@@ -8171,7 +8189,14 @@ fn the_band_of_options_does_not_carry_over_from_the_tools_to_the_commands() {
     o.mouse_move(p.0, p.1);
     let r = o.ring.as_ref().unwrap();
     assert!(matches!(r.hover, Some(radial::Slot::Act(_))) && r.opts.is_some(), "they stay for a moment");
-    frames_for(&mut o, 150, |o| assert!(o.ring.as_ref().unwrap().opts.is_some(), "for a fifth of a second"));
+    // (judged by the clock: fifteen sleeps of 10 ms and the frames between them can take longer
+    // than the 0.2 s they stay, on a Mac they did)
+    let t0 = std::time::Instant::now();
+    frames_for(&mut o, 150, |o| {
+        if t0.elapsed().as_millis() < 150 {
+            assert!(o.ring.as_ref().unwrap().opts.is_some(), "for a fifth of a second");
+        }
+    });
     frames_for(&mut o, 450, |_| {});
     let r = o.ring.as_ref().unwrap();
     assert!(r.opts.is_none() && r.radii_now().2.is_none(), "then they have folded away");

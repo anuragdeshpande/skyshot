@@ -1638,6 +1638,9 @@ mod tests {
     /// nothing strains.
     #[test]
     fn big_bang_returns_calmly_inside_the_menu_and_only_after_the_shot() {
+        if !crate::ui::overlay::DELAYS {
+            return; // (the Mac has no countdown yet)
+        }
         for kind in [None, Some(radial::Kind::One), Some(radial::Kind::Two)] {
             for scale in [1.0f32, 2.0] {
                 let what = format!("{kind:?} at {scale}");
@@ -1720,6 +1723,9 @@ mod tests {
     /// outside the bar.
     #[test]
     fn the_toolbar_gathers_into_the_core_from_where_it_stands_and_returns_there() {
+        if !crate::ui::overlay::DELAYS {
+            return; // (the Mac has no countdown yet)
+        }
         for scale in [1.0f32, 2.0] {
             for upright in [false, true] {
                 for shift in [0, 140, -90] {
@@ -1855,6 +1861,9 @@ mod tests {
     /// there once that is done.
     #[test]
     fn the_menu_comes_back_after_the_shot() {
+        if !crate::ui::overlay::DELAYS {
+            return; // (the Mac has no countdown yet)
+        }
         for kind in [None, Some(radial::Kind::One), Some(radial::Kind::Two)] {
             for (style, animate, len) in [(Style::Bang, true, 700), (Style::Follow, true, 580), (Style::Edge, true, 680), (Style::Bang, false, 200)] {
                 let what = format!("{kind:?} {style:?} {animate}");
@@ -1881,6 +1890,9 @@ mod tests {
     /// not cut round. The area and the marks stay; a picture that is not taken changes nothing.
     #[test]
     fn a_retake_keeps_a_window_only_where_it_still_is() {
+        if !crate::ui::overlay::DELAYS {
+            return; // (the Mac has no countdown yet)
+        }
         let _held = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let before = crate::config::get().window_shadow;
         crate::config::update(|c| c.window_shadow = true);
@@ -1940,6 +1952,9 @@ mod tests {
     /// in every style, for a capture and a recording, and with less motion.
     #[test]
     fn each_number_of_a_countdown_ticks_once() {
+        if !crate::ui::overlay::DELAYS {
+            return; // (the Mac has no countdown yet)
+        }
         use crate::sound::{asked, Sound::*};
         for style in [Style::Bang, Style::Follow, Style::Edge] {
             for (src, secs) in [(Btn::Delay, 3u8), (Btn::Record, 5), (Btn::Gif, 1)] {

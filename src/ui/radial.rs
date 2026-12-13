@@ -1060,14 +1060,16 @@ impl Ring {
 }
 
 /// The least room the hub has for its words, in units: one ring's, the smaller of the two
-/// (its hub is 42 units, with 4.5 kept free at each side). The words below are written for it,
-/// with the Mac's system font in mind too, which measures a little wider than Windows' at 100 %.
+/// (its hub is 42 units, with 3.5 kept free at each side). The words below are written for it,
+/// with the Mac's system font in mind too, which measures a little wider than Windows' at 100 %:
+/// "Delay capture" is 76 px there at 100 %, so the side kept free is 3.5 (it was 4.5, and the
+/// name ended in an ellipsis on a Mac).
 #[cfg(test)]
-pub const HUB_ROOM: f32 = 75.0;
+pub const HUB_ROOM: f32 = 77.0;
 
 /// The room the hub of a ring has for its words, in units.
 pub fn hub_room(k: Kind) -> f32 {
-    2.0 * geo(k, false).hub - 9.0
+    2.0 * geo(k, false).hub - 7.0
 }
 
 /// A short name and a line under it, for the hub. Both are written to fit `HUB_ROOM` whole:
