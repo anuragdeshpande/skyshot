@@ -443,28 +443,67 @@ pub enum Saved {
     Failed,
 }
 
+/// Why there is no place for the next file.
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub enum Unplaced {
+    /// The user cancelled the save dialog.
+    Cancelled,
+    /// The save dialog could not be shown, or gave no place: nothing was chosen.
+    NoDialog,
+    /// A portable copy's own folder (in "Skyshot data") cannot be made: nothing is saved
+    /// anywhere else instead without a word.
+    Unavailable(PathBuf),
+}
+
 /// Where the next file goes: the folder chosen in the panel under the next free number, or,
 /// with "Ask where to save each file" on, wherever the system's save dialog is told (it opens
-/// in that folder with that name filled in). None when the dialog was cancelled.
+/// in that folder with that name filled in). None when the dialog was cancelled, or when a
+/// portable copy's own folder cannot be made (that is said here).
 /// `owner` is the window the dialog belongs to (0 for none).
 pub fn target(videos: bool, prefix: &str, ext: &str, owner: isize) -> Option<PathBuf> {
-    let dir = if videos { videos_dir() } else { pictures_dir() };
+    match place(videos, prefix, ext, owner) {
+        Ok(p) => Some(p),
+        Err(Unplaced::Unavailable(dir)) => {
+            unavailable(&dir);
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+/// `target`, saying why there is no place.
+pub fn place(videos: bool, prefix: &str, ext: &str, owner: isize) -> Result<PathBuf, Unplaced> {
+    let dir = if videos { videos_place() } else { pictures_place() };
+    let cfg = crate::config::get();
     // The folder chosen in Settings cannot be used (a drive that is not there, a folder that
     // may not be written): the file goes to the usual folder, and that is said, not done quietly.
-    let cfg = crate::config::get();
     let wanted = if videos { cfg.videos_dir } else { cfg.shots_dir };
-    if !wanted.is_empty() && crate::test_env("SKYSHOT_OUT_DIR").is_none() && dir != PathBuf::from(&wanted) {
-        crate::notify("The chosen folder is not available", &format!("Saving to {} instead", dir.display()));
+    if let Ok(dir) = &dir {
+        if !wanted.is_empty() && crate::test_env("SKYSHOT_OUT_DIR").is_none() && *dir != PathBuf::from(&wanted) {
+            crate::notify("The chosen folder is not available", &format!("Saving to {} instead", dir.display()));
+        }
     }
-    if crate::config::get().ask_save {
+    let dir = match dir {
+        Ok(dir) => dir,
+        // (asked where each file goes, the user chooses: the dialog opens in "Skyshot data")
+        Err(dir) if cfg.ask_save => dir.parent().map(|p| p.to_path_buf()).unwrap_or(dir),
+        Err(dir) => return Err(Unplaced::Unavailable(dir)),
+    };
+    if cfg.ask_save {
         let name = numbered(&dir, prefix, ext);
         match save_dialog(&dir, &name, ext, owner) {
-            Saved::To(p) => Some(p),
-            Saved::Cancelled | Saved::Failed => None,
+            Saved::To(p) => Ok(p),
+            Saved::Cancelled => Err(Unplaced::Cancelled),
+            Saved::Failed => Err(Unplaced::NoDialog),
         }
     } else {
-        Some(reserve(&dir, prefix, ext))
+        Ok(reserve(&dir, prefix, ext))
     }
+}
+
+/// Says that a portable copy's own folder `dir` cannot be made, so nothing was put there.
+pub fn unavailable(dir: &std::path::Path) {
+    crate::notify("Can't write to Skyshot data", &format!("{} could not be made, so nothing was saved there. Choose a folder in Settings.", dir.display()));
 }
 
 /// A recording is written into the recordings folder as it goes. With "Ask where to save each
@@ -569,15 +608,37 @@ fn chosen(dir: &str) -> Option<PathBuf> {
 }
 
 /// Where screenshots go: the folder chosen in the panel, or Pictures\Skyshot.
-/// (A portable copy's: "Skyshot data\Screenshots" until a folder is chosen.)
+/// (A portable copy's: "Skyshot data\Screenshots" until a folder is chosen, and never
+/// Pictures instead: should it not be made, that folder all the same, where nothing can be
+/// written. `pictures_place` says so.)
 pub fn pictures_dir() -> PathBuf {
-    chosen(&crate::config::get().shots_dir).or_else(|| crate::config::portable_out(false)).unwrap_or_else(|| default_dir(false))
+    pictures_place().unwrap_or_else(|dir| dir)
 }
 
 /// Where recordings go: the folder chosen in the panel, or Videos\Skyshot.
-/// (A portable copy's: "Skyshot data\Recordings" until a folder is chosen.)
+/// (A portable copy's: "Skyshot data\Recordings" until a folder is chosen; as above.)
 pub fn videos_dir() -> PathBuf {
-    chosen(&crate::config::get().videos_dir).or_else(|| crate::config::portable_out(true)).unwrap_or_else(|| default_dir(true))
+    videos_place().unwrap_or_else(|dir| dir)
+}
+
+/// `pictures_dir`, or Err with a portable copy's own folder when it cannot be made.
+pub fn pictures_place() -> Result<PathBuf, PathBuf> {
+    place_of(&crate::config::get().shots_dir, false)
+}
+
+/// `videos_dir`, or Err with a portable copy's own folder when it cannot be made.
+pub fn videos_place() -> Result<PathBuf, PathBuf> {
+    place_of(&crate::config::get().videos_dir, true)
+}
+
+fn place_of(chosen_dir: &str, videos: bool) -> Result<PathBuf, PathBuf> {
+    if let Some(d) = chosen(chosen_dir) {
+        return Ok(d);
+    }
+    match crate::config::portable_out(videos) {
+        Some(out) => out,
+        None => Ok(default_dir(videos)),
+    }
 }
 
 #[cfg(test)]
@@ -617,6 +678,46 @@ mod tests {
         std::fs::write(&from, b"third").unwrap();
         assert_eq!(put_back(&from, &path), Some(d.join("Recording 1 (3).mp4")));
         assert_eq!(std::fs::read(&path).unwrap(), b"second");
+    }
+
+    /// A portable copy whose own folders cannot be made ("Screenshots" and "Recordings" are
+    /// files in "Skyshot data"): nothing goes to Pictures or Videos instead without a word.
+    /// A folder chosen in Settings is used as ever.
+    #[test]
+    fn a_portable_copy_never_saves_outside_its_folder_without_a_word() {
+        let _lock = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = folder("portable, blocked");
+        let data = d.join(crate::config::PORTABLE_FOLDER);
+        std::fs::create_dir(&data).unwrap();
+        for name in ["Screenshots", "Recordings"] {
+            std::fs::write(data.join(name), b"").unwrap();
+        }
+        crate::config::PORTABLE_MADE_UP.with(|p| *p.borrow_mut() = Some(data.clone()));
+        let (shots, films) = (data.join("Screenshots"), data.join("Recordings"));
+        // ("not portable" and "portable, but its folder cannot be made" are told apart)
+        assert_eq!(crate::config::portable_out(false), Some(Err(shots.clone())));
+        assert_eq!(crate::config::portable_out(true), Some(Err(films.clone())));
+        assert_eq!((pictures_place(), videos_place()), (Err(shots.clone()), Err(films.clone())));
+        // (where a file would go is that folder, never Pictures or Videos)
+        assert_eq!((pictures_dir(), videos_dir()), (shots.clone(), films.clone()));
+        // and the save says so, with nothing written anywhere
+        assert_eq!(place(false, "Screenshot", "png", 0), Err(Unplaced::Unavailable(shots.clone())));
+        assert_eq!(place(true, "Recording", "mp4", 0), Err(Unplaced::Unavailable(films.clone())));
+        assert!(std::fs::metadata(&shots).unwrap().is_file() && std::fs::read_dir(&data).unwrap().count() == 2);
+        // A folder chosen in Settings is used as ever.
+        let mine = folder("portable, chosen");
+        crate::config::update(|c| c.shots_dir = mine.to_string_lossy().to_string());
+        assert_eq!(pictures_place(), Ok(mine.clone()));
+        let p = place(false, "Screenshot", "png", 0).expect("a place");
+        assert_eq!(p, mine.join("Screenshot 1.png"));
+        crate::config::update(|c| c.shots_dir = String::new());
+        // (once the folder can be made, it is)
+        std::fs::remove_file(&shots).unwrap();
+        assert_eq!(pictures_place(), Ok(shots.clone()));
+        assert!(shots.is_dir());
+        crate::config::PORTABLE_MADE_UP.with(|p| *p.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&mine);
     }
 
     #[test]
