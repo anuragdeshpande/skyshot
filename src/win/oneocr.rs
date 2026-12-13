@@ -33,9 +33,9 @@ pub const MIN_SIDE: usize = 50;
 const READ_WAIT: Duration = Duration::from_secs(10);
 const LOAD_WAIT: Duration = Duration::from_secs(15);
 
-/// A line of what was read: its words, each with its four corners (x, y each, clockwise from
-/// the top left) in pixels of the picture given.
-pub type Line = Vec<(String, [f32; 8])>;
+/// A word read, with its four corners (x, y each, clockwise from the top left) in pixels of
+/// the picture given. They come line after line, each line's words in its order.
+pub type Found = (String, [f32; 8]);
 
 type Status = i32;
 type Handle = *mut c_void;
@@ -73,35 +73,54 @@ struct Api {
 impl Api {
     /// Every function by its name from `find`; None if one is missing.
     fn resolve(find: impl Fn(&CStr) -> *const c_void) -> Option<Api> {
-        macro_rules! f {
-            ($n:literal) => {{
-                let p = find($n);
-                if p.is_null() {
-                    note(&format!("its {} is missing", $n.to_string_lossy()));
-                    return None;
-                }
-                // SAFETY: an export of that name, of the type the field is (see the top).
-                unsafe { std::mem::transmute::<*const c_void, _>(p) }
-            }};
+        const NAMES: [&CStr; 16] = [
+            c"CreateOcrInitOptions",
+            c"OcrInitOptionsSetUseModelDelayLoad",
+            c"CreateOcrPipeline",
+            c"CreateOcrProcessOptions",
+            c"OcrProcessOptionsSetMaxRecognitionLineCount",
+            c"RunOcrPipeline",
+            c"GetOcrLineCount",
+            c"GetOcrLine",
+            c"GetOcrLineWordCount",
+            c"GetOcrWord",
+            c"GetOcrWordContent",
+            c"GetOcrWordBoundingBox",
+            c"ReleaseOcrResult",
+            c"ReleaseOcrInitOptions",
+            c"ReleaseOcrPipeline",
+            c"ReleaseOcrProcessOptions",
+        ];
+        let mut p = [std::ptr::null(); 16];
+        for (at, name) in p.iter_mut().zip(NAMES) {
+            *at = find(name);
+            if at.is_null() {
+                note("it lacks a function");
+                return None;
+            }
         }
-        Some(Api {
-            create_init: f!(c"CreateOcrInitOptions"),
-            delay_load: f!(c"OcrInitOptionsSetUseModelDelayLoad"),
-            create_pipeline: f!(c"CreateOcrPipeline"),
-            create_process: f!(c"CreateOcrProcessOptions"),
-            max_lines: f!(c"OcrProcessOptionsSetMaxRecognitionLineCount"),
-            run: f!(c"RunOcrPipeline"),
-            line_count: f!(c"GetOcrLineCount"),
-            line: f!(c"GetOcrLine"),
-            word_count: f!(c"GetOcrLineWordCount"),
-            word: f!(c"GetOcrWord"),
-            word_text: f!(c"GetOcrWordContent"),
-            word_box: f!(c"GetOcrWordBoundingBox"),
-            release_result: f!(c"ReleaseOcrResult"),
-            release_init: f!(c"ReleaseOcrInitOptions"),
-            release_pipeline: f!(c"ReleaseOcrPipeline"),
-            release_process: f!(c"ReleaseOcrProcessOptions"),
-        })
+        // SAFETY: each an export of that name (none null), of the type its field is (see the top).
+        unsafe {
+            use std::mem::transmute as t;
+            Some(Api {
+                create_init: t(p[0]),
+                delay_load: t(p[1]),
+                create_pipeline: t(p[2]),
+                create_process: t(p[3]),
+                max_lines: t(p[4]),
+                run: t(p[5]),
+                line_count: t(p[6]),
+                line: t(p[7]),
+                word_count: t(p[8]),
+                word: t(p[9]),
+                word_text: t(p[10]),
+                word_box: t(p[11]),
+                release_result: t(p[12]),
+                release_init: t(p[13]),
+                release_pipeline: t(p[14]),
+                release_process: t(p[15]),
+            })
+        }
     }
 }
 
@@ -118,7 +137,7 @@ unsafe impl Send for Engine {}
 
 impl Engine {
     /// The words in the picture, line by line; None when the engine failed.
-    fn read(&self, img: &Image) -> Option<Vec<Line>> {
+    fn read(&self, img: &Image) -> Option<Vec<Found>> {
         let raw = RawImage { kind: 3, w: img.w as i32, h: img.h as i32, _reserved: 0, step: img.w as i64 * 4, data: img.px.as_ptr() };
         if img.px.len() < img.w as usize * img.h as usize * 4 {
             return None;
@@ -132,19 +151,19 @@ impl Engine {
             if result.is_null() {
                 return None;
             }
-            let lines = if ok { self.lines(result) } else { None };
+            let words = if ok { self.words(result) } else { None };
             (a.release_result)(result);
-            lines
+            words
         }
     }
 
-    unsafe fn lines(&self, result: Handle) -> Option<Vec<Line>> {
+    unsafe fn words(&self, result: Handle) -> Option<Vec<Found>> {
         let a = &self.api;
         let mut n = 0i64;
         if (a.line_count)(result, &mut n) != 0 || !(0..=100_000).contains(&n) {
             return None;
         }
-        let mut lines = Vec::new();
+        let mut words = Vec::new();
         for i in 0..n {
             let mut line: Handle = std::ptr::null_mut();
             if (a.line)(result, i, &mut line) != 0 || line.is_null() {
@@ -154,7 +173,6 @@ impl Engine {
             if (a.word_count)(line, &mut m) != 0 || !(0..=100_000).contains(&m) {
                 continue;
             }
-            let mut words = Vec::new();
             for j in 0..m {
                 let mut word: Handle = std::ptr::null_mut();
                 if (a.word)(line, j, &mut word) != 0 || word.is_null() {
@@ -166,9 +184,8 @@ impl Engine {
                 }
                 words.push((CStr::from_ptr(text).to_string_lossy().into_owned(), b.read_unaligned()));
             }
-            lines.push(words);
         }
-        Some(lines)
+        Some(words)
     }
 
     fn release(self) {
@@ -185,17 +202,17 @@ impl Engine {
 /// smallest upright one around its corners) in pixels of the picture before it was given,
 /// `k` pixels given to one of it and `pad` pixels of border taken off each side. Words of no
 /// text, or of no sensible box, are left out.
-pub fn words_of(lines: &[Line], k: f32, pad: f32) -> Vec<crate::ui::words::Word> {
+pub fn words_of(found: &[Found], k: f32, pad: f32) -> Vec<crate::ui::words::Word> {
     let mut out = Vec::new();
-    for (text, b) in lines.iter().flatten() {
+    for (text, b) in found {
         let text = text.trim();
         if text.is_empty() || b.iter().any(|v| !v.is_finite()) || k <= 0.0 {
             continue;
         }
-        let xs = [b[0], b[2], b[4], b[6]];
-        let ys = [b[1], b[3], b[5], b[7]];
-        let (x0, x1) = (xs.iter().copied().fold(f32::MAX, f32::min), xs.iter().copied().fold(f32::MIN, f32::max));
-        let (y0, y1) = (ys.iter().copied().fold(f32::MAX, f32::min), ys.iter().copied().fold(f32::MIN, f32::max));
+        let (mut x0, mut y0, mut x1, mut y1) = (b[0], b[1], b[0], b[1]);
+        for c in b.chunks_exact(2) {
+            (x0, y0, x1, y1) = (x0.min(c[0]), y0.min(c[1]), x1.max(c[0]), y1.max(c[1]));
+        }
         out.push(crate::ui::words::Word { x: x0 / k - pad, y: y0 / k - pad, w: (x1 - x0) / k, h: (y1 - y0) / k, text: text.to_string() });
     }
     out
@@ -211,7 +228,13 @@ enum Slot {
 
 static SLOT: Mutex<Slot> = Mutex::new(Slot::Untried);
 /// Since when a reading has held the engine (a reading that never ends is not waited for again).
-static HELD: Mutex<Option<Instant>> = Mutex::new(None);
+static HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The clock of `HELD`, in milliseconds.
+fn ms() -> u64 {
+    // SAFETY: no arguments.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
+}
 /// Whether the user wants it: 0 not yet told (each thread's settings say), 1 no, 2 yes. The
 /// settings are each thread's own copy; this is the newest, for the history's reading thread.
 static WANT: AtomicU8 = AtomicU8::new(0);
@@ -307,16 +330,15 @@ fn package_paths(family: &str) -> Vec<PathBuf> {
 /// A path the engine can be given (it takes 8-bit text): as it is when plain ASCII, else its
 /// short form, if that is.
 fn narrow(p: &Path) -> Option<std::ffi::CString> {
-    let s = p.to_string_lossy();
-    if s.is_ascii() && p.to_str().is_some() {
-        return std::ffi::CString::new(s.as_bytes()).ok();
+    let mut s = p.to_string_lossy().into_owned();
+    if !s.is_ascii() {
+        let w = crate::win::wide(&s);
+        let mut buf = [0u16; 1024];
+        // SAFETY: a wide path ending in 0 and a buffer of the length given.
+        let n = unsafe { windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        s = String::from_utf16_lossy(buf.get(..n).filter(|_| n > 0)?);
     }
-    let w = crate::win::wide(&p.to_string_lossy());
-    let mut buf = vec![0u16; 1024];
-    // SAFETY: a wide path ending in 0 and a buffer of the length given.
-    let n = unsafe { windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    let short = String::from_utf16(buf.get(..n).filter(|_| n > 0)?).ok()?;
-    short.is_ascii().then(|| std::ffi::CString::new(short).ok()).flatten()
+    s.is_ascii().then(|| std::ffi::CString::new(s).ok()).flatten()
 }
 
 /// Loads the engine from `dir`: Err says why not.
@@ -343,28 +365,21 @@ fn load(dir: &Path) -> Result<Engine, &'static str> {
     // is released if a later step fails. (The library stays: its threads may have started.)
     unsafe {
         let a = &e.api;
-        let fail = |e: &Engine| {
-            if !e.process.is_null() {
-                (e.api.release_process)(e.process);
+        let started = (a.create_init)(&mut e.init) == 0
+            && !e.init.is_null()
+            && (a.delay_load)(e.init, 0) == 0
+            && (a.create_pipeline)(model.as_ptr(), KEY.as_ptr(), e.init, &mut e.pipeline) == 0
+            && !e.pipeline.is_null()
+            && (a.create_process)(&mut e.process) == 0
+            && !e.process.is_null()
+            && (a.max_lines)(e.process, 1000) == 0;
+        if !started {
+            for (h, release) in [(e.process, a.release_process), (e.pipeline, a.release_pipeline), (e.init, a.release_init)] {
+                if !h.is_null() {
+                    release(h);
+                }
             }
-            if !e.pipeline.is_null() {
-                (e.api.release_pipeline)(e.pipeline);
-            }
-            if !e.init.is_null() {
-                (e.api.release_init)(e.init);
-            }
-        };
-        if (a.create_init)(&mut e.init) != 0 || e.init.is_null() || (a.delay_load)(e.init, 0) != 0 {
-            fail(&e);
-            return Err("its options could not be made");
-        }
-        if (a.create_pipeline)(model.as_ptr(), KEY.as_ptr(), e.init, &mut e.pipeline) != 0 || e.pipeline.is_null() {
-            fail(&e);
-            return Err("its model could not be opened");
-        }
-        if (a.create_process)(&mut e.process) != 0 || e.process.is_null() || (a.max_lines)(e.process, 1000) != 0 {
-            fail(&e);
-            return Err("its options could not be made");
+            return Err("its model or options could not be made");
         }
     }
     Ok(e)
@@ -381,7 +396,7 @@ pub fn found() -> bool {
         Ok(Slot::Gone) => false,
         Ok(Slot::Untried) => {
             if !WARMING.swap(true, Ordering::SeqCst) {
-                let _ = std::thread::Builder::new().name("sharper text recognition".into()).spawn(|| ensure(&mut slot()));
+                start(None, false);
             }
             true
         }
@@ -394,7 +409,7 @@ pub fn found() -> bool {
 /// first time: its lines, or None when it is not there, failed, or took too long (then
 /// Windows' own reads). `quiet`: for the history, on a thread that runs only while nothing else
 /// wants the processor.
-pub fn read(img: Image, quiet: bool) -> Option<Vec<Line>> {
+pub fn read(img: Image, quiet: bool) -> Option<Vec<Found>> {
     // (not loaded yet, or held by another reading that may be loading it: room for the load)
     let ready = match SLOT.try_lock().as_deref() {
         Ok(Slot::Gone) => return None,
@@ -402,29 +417,40 @@ pub fn read(img: Image, quiet: bool) -> Option<Vec<Line>> {
         _ => false,
     };
     // (a reading that has held it far too long: it is not waited for again)
-    if HELD.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed() > READ_WAIT) {
+    let held = HELD.load(Ordering::Relaxed);
+    if held != 0 && ms().saturating_sub(held) > READ_WAIT.as_millis() as u64 {
         return None;
     }
-    let (tx, rx) = std::sync::mpsc::channel();
+    let answer = start(Some(img), quiet)?;
+    let wait = if ready { READ_WAIT } else { LOAD_WAIT + READ_WAIT };
+    let got = answer.0.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut got, _) = answer.1.wait_timeout_while(got, wait, |r| r.is_none()).unwrap_or_else(|e| e.into_inner());
+    got.take().unwrap_or_else(|| {
+        note("it took too long");
+        None
+    })
+}
+
+/// What a reading's thread answers, when it has.
+type Answer = std::sync::Arc<(Mutex<Option<Option<Vec<Found>>>>, std::sync::Condvar)>;
+
+/// Reads `img` on a thread of its own (only loads the engine, without one).
+fn start(img: Option<Image>, quiet: bool) -> Option<Answer> {
+    let answer = Answer::default();
+    let a = answer.clone();
     std::thread::Builder::new()
-        .name("sharper text recognition".into())
         .spawn(move || {
             if quiet {
                 use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
                 // SAFETY: the calling thread's own handle, and a priority Windows knows.
                 unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
             }
-            let _ = tx.send(read_now(&img));
+            let r = read_now(img.as_ref());
+            *a.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+            a.1.notify_all();
         })
         .ok()?;
-    let wait = if ready { READ_WAIT } else { LOAD_WAIT + READ_WAIT };
-    match rx.recv_timeout(wait) {
-        Ok(r) => r,
-        Err(_) => {
-            note("it took too long");
-            None
-        }
-    }
+    Some(answer)
 }
 
 /// The engine loaded, the first time it is asked for: found or gone for good.
@@ -440,14 +466,14 @@ fn ensure(s: &mut Slot) {
     }
 }
 
-/// Reads on this thread, loading the engine the first time.
-fn read_now(img: &Image) -> Option<Vec<Line>> {
+/// Reads on this thread, loading the engine the first time (without a picture, only that).
+fn read_now(img: Option<&Image>) -> Option<Vec<Found>> {
     let mut s = slot();
     ensure(&mut s);
-    let Slot::Ready(e) = &*s else { return None };
-    *HELD.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    let (Slot::Ready(e), Some(img)) = (&*s, img) else { return None };
+    HELD.store(ms().max(1), Ordering::Relaxed);
     let r = e.read(img);
-    *HELD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    HELD.store(0, Ordering::Relaxed);
     if r.is_none() {
         note("it failed to read a picture");
     }
@@ -523,11 +549,13 @@ mod tests {
     #[test]
     fn its_words_become_skyshots() {
         let quad = |x: f32, y: f32, w: f32, h: f32| [x, y, x + w, y, x + w, y + h, x, y + h];
-        let lines: Vec<Line> = vec![
-            vec![("Hello ".into(), quad(44.0, 24.0, 100.0, 30.0)), ("world".into(), quad(164.0, 24.0, 110.0, 30.0))],
-            vec![(" ".into(), quad(0.0, 0.0, 5.0, 5.0)), ("bad".into(), [f32::NAN; 8])],
+        let lines: Vec<Found> = vec![
+            ("Hello ".into(), quad(44.0, 24.0, 100.0, 30.0)),
+            ("world".into(), quad(164.0, 24.0, 110.0, 30.0)),
+            (" ".into(), quad(0.0, 0.0, 5.0, 5.0)),
+            ("bad".into(), [f32::NAN; 8]),
             // (a slanted box: its corners are not in order of size)
-            vec![("tilt".into(), [60.0, 110.0, 140.0, 100.0, 144.0, 130.0, 64.0, 140.0])],
+            ("tilt".into(), [60.0, 110.0, 140.0, 100.0, 144.0, 130.0, 64.0, 140.0]),
         ];
         let w = words_of(&lines, 2.0, 12.0);
         let texts: Vec<&str> = w.iter().map(|w| w.text.as_str()).collect();

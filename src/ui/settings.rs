@@ -191,9 +191,15 @@ pub fn toggle_win_shadow() {
 
 /// The switch of the sharper text recognition is clicked.
 pub fn toggle_sharper() {
-    crate::config::update(|c| c.sharper_ocr = !c.sharper_ocr);
+    let mut on = false;
+    crate::config::update(|c| {
+        c.sharper_ocr = !c.sharper_ocr;
+        on = c.sharper_ocr;
+    });
     #[cfg(windows)]
-    crate::win::oneocr::want(crate::config::get().sharper_ocr);
+    crate::win::oneocr::want(on);
+    #[cfg(not(windows))]
+    let _ = on;
 }
 
 /// The switch of the sounds is clicked. Switched on, the sounds are made ready and the shutter
@@ -2040,7 +2046,7 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                     row_light(&mut pm);
                     // (on, with no such engine here: it says so)
                     #[cfg(windows)]
-                    let missing = crate::config::get().sharper_ocr && !crate::win::oneocr::found();
+                    let missing = v.knobs[SHARPER_SW] > 0.5 && !crate::win::oneocr::found();
                     #[cfg(not(windows))]
                     let missing = false;
                     labels.push((SHARPER_TEXT.0.into(), x + 12.0, y + 5.0, Font::Body, soft()));

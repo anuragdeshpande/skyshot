@@ -253,13 +253,14 @@ mod tests {
     #[test]
     #[ignore]
     fn the_sharper_engine_reads_a_made_up_picture() {
-        if !super::super::oneocr::found() {
-            eprintln!("the Snipping Tool's engine is not on this PC: nothing to test");
-            return;
-        }
         let (small, said) = page(640, 120, 18.0);
         let t = std::time::Instant::now();
-        let read = read_sharper(&small, ENLARGED, false).expect("the engine reads");
+        let Some(read) = read_sharper(&small, ENLARGED, false) else {
+            // (also where its files are in a package that Windows will not load them from:
+            // `SKYSHOT_TESTS=1 SKYSHOT_ONEOCR_DIR=folder` with the three files tries them)
+            eprintln!("the Snipping Tool's engine cannot be used on this PC: nothing to test");
+            return;
+        };
         let first = t.elapsed();
         assert!(share(&read, &said) > 0.95, "{:.2} of {said:?}", share(&read, &said));
         let Read::Words(words) = &read else { unreachable!() };
