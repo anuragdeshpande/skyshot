@@ -160,46 +160,6 @@ impl Drop for Pane {
     }
 }
 
-thread_local! {
-    /// What Big bang lets go of after a delayed capture, while it shows: its window, what it
-    /// draws, and when it began.
-    static RELEASE: std::cell::RefCell<Option<(Pane, crate::ui::overlay::count::Release, std::time::Instant)>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Plays Big bang's release where the core stood (ui/count.rs `Release`): the overlay and the
-/// countdown's own windows are gone by now, so it has a small window of its own, which the
-/// mouse goes through, for less than half a second.
-pub fn release(rel: crate::ui::overlay::count::Release) {
-    RELEASE.with(|r| *r.borrow_mut() = Some((Pane::new(true), rel, crate::ui::anim::now())));
-    if release_frame() {
-        unsafe {
-            SetTimer(null_mut(), 0, 8, Some(release_tick));
-        }
-    }
-}
-
-unsafe extern "system" fn release_tick(_: HWND, _: u32, id: usize, _: u32) {
-    if !release_frame() {
-        KillTimer(null_mut(), id);
-    }
-}
-
-/// One frame of it; false once it is over (its window is gone then).
-fn release_frame() -> bool {
-    RELEASE.with(|r| {
-        let Ok(mut g) = r.try_borrow_mut() else { return true };
-        let Some((pane, rel, began)) = g.as_mut() else { return false };
-        let t = crate::ui::anim::since(*began).as_secs_f32() * 1000.0;
-        if t >= crate::ui::overlay::count::RELEASE_MS {
-            *g = None;
-            return false;
-        }
-        let half = rel.half();
-        pane.show(rel.x - half, rel.y - half, 2 * half, 2 * half, 255, |buf| rel.paint(buf, t));
-        true
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

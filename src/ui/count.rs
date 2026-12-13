@@ -1,10 +1,9 @@
 //! The countdown of a delayed capture or recording. A seconds chip under Delay capture, Record
 //! or GIF starts it: the menu shrinks into a small shape that counts, the frozen picture and
 //! its dimming go so that the screen is live and usable, and at zero the recording starts, or
-//! the same area is taken again (the marks drawn before stay on the new picture) and the
-//! capture finishes by itself: the system saves and copies it and the overlay goes (Big bang's
-//! core lets go as it does, `Release`). Only where that picture could not be put out does the
-//! menu grow back over it.
+//! the same area is taken again (the marks drawn before stay on the new picture), the system
+//! saves and copies it, and the menu grows back over the new picture (`Phase::Back`), for
+//! more; the capture's card waits until the menu has settled (`count_settles_in`).
 //!
 //! While it counts nothing of it lies in the overlay's own picture: the overlay's window fades
 //! away (`count_veil`) and lets the mouse through, and the countdown is drawn into small
@@ -171,50 +170,6 @@ pub struct Handoff {
     pub red: (f32, f32),
     pub red_r: f32,
     pub reduced: bool,
-}
-
-/// What Big bang's core lets go of at zero of a delayed capture, once the picture is taken and
-/// the overlay is gone: the core lights up and goes out, and one fine line runs out from it
-/// and fades. Its middle on the screen (pixels), its size and rounding (units), the scale.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Release {
-    pub x: i32,
-    pub y: i32,
-    pub w: f32,
-    pub h: f32,
-    pub r: f32,
-    pub scale: f32,
-}
-
-/// How long the release takes (ms), and how far its line runs out (units).
-pub const RELEASE_MS: f32 = 420.0;
-const RELEASE_RUN: f32 = 30.0;
-
-impl Release {
-    /// Half the side of its square picture, in pixels.
-    pub fn half(&self) -> i32 {
-        ((self.w.max(self.h) / 2.0 + RELEASE_RUN + 4.0) * self.scale).ceil() as i32
-    }
-
-    /// Draws it `t` ms in, into `buf` (premultiplied BGRA, a square of twice `half`).
-    pub fn paint(&self, buf: &mut [u8], t: f32) {
-        buf.fill(0);
-        let n = 2 * self.half();
-        if n <= 0 || buf.len() < (n * n * 4) as usize || t >= RELEASE_MS {
-            return;
-        }
-        let Some(mut pm) = PixmapMut::from_bytes(buf, n as u32, n as u32) else { return };
-        let (c, sc) = (n as f32 / 2.0, self.scale);
-        let (w, h, r) = (self.w * sc, self.h * sc, self.r * sc);
-        // (the core, light for a moment)
-        let a = (1.0 - c01(t / 190.0)).powi(2);
-        fill_rrect(&mut pm, c - w / 2.0, c - h / 2.0, w, h, r, 0xffffff, (255.0 * 0.85 * a) as u8);
-        outline(&mut pm, c - w / 2.0 + 0.5, c - h / 2.0 + 0.5, w - 1.0, h - 1.0, r, (1.5 * sc).max(1.0), RED, a);
-        // (and the line that runs out of it)
-        let k = c01(t / RELEASE_MS);
-        let d = eo(k) * RELEASE_RUN * sc;
-        outline(&mut pm, c - w / 2.0 - d, c - h / 2.0 - d, w + 2.0 * d, h + 2.0 * d, r + d, sc.max(1.0), RED, (1.0 - k) * 0.5);
-    }
 }
 
 const RS: f32 = 18.0;
@@ -1265,13 +1220,10 @@ impl Overlay {
         Some(Handoff { x: self.shot.x + cx.round() as i32, y: self.shot.y + cy.round() as i32, w, h, r, scale: sc, red, red_r, reduced: c.reduced })
     }
 
-    /// What Big bang lets go of once a delayed capture's picture is taken (`Release`): None for
-    /// the other looks, for a recording, and with less motion asked for.
-    pub fn count_release(&self) -> Option<Release> {
-        let c = self.count.as_ref().filter(|c| c.style == Style::Bang && !c.reduced && !c.records())?;
-        let (cx, cy) = c.home();
-        let (tw, th, tr) = c.tgt();
-        Some(Release { x: self.shot.x + cx.round() as i32, y: self.shot.y + cy.round() as i32, w: tw, h: th, r: tr, scale: c.sc })
+    /// How long until the menu that grows back after a countdown has settled (ms, rounded
+    /// up); 0 when none is growing back.
+    pub fn count_settles_in(&self) -> u32 {
+        self.count.as_ref().filter(|c| c.phase != Phase::Go).map(|c| (c.back_len() - c.ms()).max(0.0).ceil() as u32).unwrap_or(0)
     }
 
     /// Draws the countdown into `buf` (premultiplied BGRA, the size of `count_pane`).
@@ -1905,51 +1857,34 @@ mod tests {
         assert!(back_out(0.0).abs() < 1e-6 && (back_out(1.0) - 1.0).abs() < 1e-6);
     }
 
-    /// Big bang lets go once a delayed capture is taken: where the core stood, light at first
-    /// and gone within its time, its line never outside its picture. Not for a recording, the
-    /// other looks, or with less motion asked for.
+    /// After the shot the menu grows back over the new picture in every look, and says how
+    /// long it has left to settle (the capture's card waits that long): all of it at first,
+    /// nothing once it is back; nothing while it counts.
     #[test]
-    fn big_bang_lets_go_where_the_core_stood() {
+    fn the_menu_comes_back_after_the_shot_and_says_when_it_has_settled() {
         for kind in [None, Some(radial::Kind::One), Some(radial::Kind::Two)] {
-            for scale in [1.0f32, 2.0] {
-                let what = format!("{kind:?} at {scale}");
-                let mut o = fresh(scale, kind);
+            for (style, animate, len) in [(Style::Bang, true, 700), (Style::Follow, true, 580), (Style::Edge, true, 680), (Style::Bang, false, 200)] {
+                let what = format!("{kind:?} {style:?} {animate}");
+                let mut o = fresh(1.0, kind);
+                o.animate = animate;
                 assert!(o.count_start(Btn::Delay, 3));
-                o.count.as_mut().unwrap().style = Style::Bang;
-                o.count_age(400.0);
-                let hot = o.count_hot().unwrap();
+                o.count.as_mut().unwrap().style = style;
+                o.count_age(1000.0);
+                assert_eq!(o.count_settles_in(), 0, "{what}");
                 o.count_age(3001.0);
+                assert_eq!(o.count_tick(), Step::Shoot, "{what}");
                 assert!(o.count_shot(Some(again(&o))));
-                let rel = o.count_release().expect("a release");
-                assert!(((hot.l + hot.r) / 2 - rel.x).abs() <= 1 && ((hot.t + hot.b) / 2 - rel.y).abs() <= 1, "{what}: {rel:?} against {hot:?}");
-                assert_eq!((rel.w, rel.h, rel.r), target(Style::Bang, kind.is_none()), "{what}");
-                let n = 2 * rel.half();
-                let mut buf = vec![7u8; (n * n * 4) as usize];
-                let shown = |buf: &[u8]| buf.chunks_exact(4).filter(|p| p[3] > 8).count();
-                rel.paint(&mut buf, 10.0);
-                let first = shown(&buf);
-                assert!(buf[((n / 2 * n + n / 2) * 4 + 3) as usize] > 150, "{what}: the core is not light at first");
-                for t in [10.0, 120.0, 250.0, 360.0] {
-                    rel.paint(&mut buf, t);
-                    // (nothing at the picture's rim: the line is never cut)
-                    let rim = (0..n).any(|i| [i, (n - 1) * n + i, i * n, i * n + n - 1].iter().any(|k| buf[(*k * 4 + 3) as usize] != 0));
-                    assert!(shown(&buf) > 0 && !rim, "{what} at {t}");
-                }
-                rel.paint(&mut buf, 250.0);
-                assert!(buf[((n / 2 * n + n / 2) * 4 + 3) as usize] == 0 && first > 0, "{what}: the core is still lit");
-                rel.paint(&mut buf, RELEASE_MS);
-                assert!(buf.iter().all(|v| *v == 0), "{what}: it is not over");
-                // (none where it does not belong)
-                for (src, style, animate) in [(Btn::Record, Style::Bang, true), (Btn::Delay, Style::Follow, true), (Btn::Delay, Style::Edge, true), (Btn::Delay, Style::Bang, false)] {
-                    let mut o = fresh(scale, kind);
-                    o.animate = animate;
-                    assert!(o.count_start(src, 3));
-                    o.count.as_mut().unwrap().style = style;
-                    assert_eq!(o.count_release(), None, "{what}: {src:?} {style:?} {animate}");
-                }
+                assert_eq!(o.count.as_ref().map(|c| c.phase), Some(Phase::Back), "{what}");
+                // (the clock runs on between two lines: a few ms either way)
+                let near = |o: &Overlay, ms: u32| o.count_settles_in().abs_diff(ms) <= 3;
+                o.count_age(0.0);
+                assert!(near(&o, len), "{what}: {}", o.count_settles_in());
+                o.count_age(len as f32 / 2.0);
+                assert!(near(&o, len - len / 2), "{what}: {}", o.count_settles_in());
+                o.count_age(len as f32 + 1.0);
+                assert_eq!((o.count_tick(), o.count_settles_in(), o.menu_shows()), (Step::Done, 0, true), "{what}");
             }
         }
-        assert_eq!(fresh(1.0, None).count_release(), None);
     }
 
     /// A picture taken again is of the screen as it is now: a window that was picked by a

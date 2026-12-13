@@ -125,6 +125,7 @@ Draw an arrow and the icon ring returns beside the mark. Copy the selection, pin
 | **Capture an area** | Print Screen, then drag. A click without dragging takes the window under the mouse. Drag with the middle mouse button, or with Ctrl held (Cmd on a Mac), and the area is copied the moment you let go. A magnifier beside the pointer shows the pixels around it, where it is and its colour (C copies the colour). Clicked the tray icon by mistake? Click the same spot again and the capture closes. |
 | **Mark it up** | Arrow, rectangle, text, numbered steps (1, 2, 3...) and blur. A slider (or the mouse wheel) sets the size, a palette the colour. Anything already placed can be selected, moved, reshaped, recoloured or deleted, and it all travels with the frame when you move it. |
 | **Copy or save** | Ctrl+C copies, Ctrl+S saves a lossless PNG as `Screenshot 1.png`, `Screenshot 2.png`, ... in your folder. |
+| **Delay capture** | Ctrl+D on a selection, or the stopwatch: saves and copies after 3, 5 or 10 s, the screen live meanwhile (a click on the countdown cancels); the menu stays for more. Windows for now. |
 | **Quick captures** | Alt+Shift+Print Screen (Option+Shift+R on a Mac) takes the area of your last capture again, as the screen is now. Alt+Print Screen (Option+Shift+W on a Mac) takes the window in front. Both are copied at once, with no overlay. |
 | **Thumbnail** | After a capture its small picture waits in the corner of the screen for a few seconds: copy it again, save it, or click it to pin it. Swipe it to the right to send it away. It follows the switch for the notes in Settings. |
 | **Print** | Ctrl+P on a selection (or the printer on the toolbar, on a pinned picture and on the corner card) opens Skyshot's own print window: the sheet as it will print, the printer, fit to the page, fill the page or actual size, portrait or landscape, copies, colour or black and white. |
@@ -167,6 +168,7 @@ Draw an arrow and the icon ring returns beside the mark. Copy the selection, pin
 | Ctrl+Shift+P | Save as PDF |
 | Ctrl+H | Hide private details (again: show them) |
 | Ctrl+B | Backdrop |
+| Ctrl+D | Delay capture |
 | Ctrl+R / Ctrl+G | Record MP4 / GIF |
 | Ctrl+L | Scrolling capture of a whole page |
 | Ctrl+A | Select the full screen |

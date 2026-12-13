@@ -258,7 +258,7 @@ impl Btn {
             Btn::Pin => "Pin: stays above the windows (Ctrl+F)",
             Btn::Record => "Record video (Ctrl+R)",
             Btn::Gif => "Record GIF (Ctrl+G)",
-            Btn::Delay => "Delay capture: saves and copies after 3, 5 or 10 s (Ctrl+D)",
+            Btn::Delay => "Delay capture: saves and copies after 3, 5 or 10 s; the menu stays for more (Ctrl+D)",
             Btn::Now => "Now",
             Btn::Secs(3) => "In 3 seconds",
             Btn::Secs(5) => "In 5 seconds",
