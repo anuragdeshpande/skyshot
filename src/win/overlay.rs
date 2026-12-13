@@ -45,6 +45,9 @@ struct CountWin {
 }
 
 thread_local! {
+    /// A delayed capture's picture was just taken again (zero of Delay capture, or its "now"):
+    /// the `Action::Save` that follows finishes the capture by itself (`finish_delayed`).
+    static DELAYED: Cell<bool> = const { Cell::new(false) };
     /// The clock of a test render's countdown (`spec_step`), in microseconds.
     static SPEC_US: Cell<u64> = const { Cell::new(0) };
     /// The countdown's shape as it stood at zero, for the recording that starts from it.
@@ -181,8 +184,24 @@ impl Host {
         }
     }
 
+    /// The overlay's window is on the screen again as it stood before its picture was taken
+    /// again: the picture could not be put out, and stays open on the new picture.
+    fn back_on_screen(&mut self) {
+        if self.count.is_some() {
+            self.count_restore();
+            self.count_show();
+        } else {
+            unsafe {
+                SetLayeredWindowAttributes(self.hwnd, 0, 255, LWA_ALPHA);
+                veil_style(self.hwnd, false, false);
+                InvalidateRect(self.hwnd, null_mut(), 0);
+            }
+        }
+    }
+
     /// One frame of a countdown. What it returns is done once the overlay is no longer held:
-    /// at zero of a delayed recording, the recording.
+    /// at zero of a delayed recording, the recording; at zero of a delayed capture, the
+    /// capture itself.
     fn count_frame(&mut self) -> Action {
         use crate::ui::overlay::count::Step;
         if self.count.is_none() {
@@ -201,7 +220,7 @@ impl Host {
                     ShowWindow(self.hwnd, SW_HIDE);
                     windows_sys::Win32::Graphics::Dwm::DwmFlush();
                 }
-                let shot = capture::capture(config::get().capture_cursor);
+                let shot = screen_again();
                 let wins = shot.as_ref().map(|s| wins_of(self.hwnd, s));
                 if !self.ov.count_shot_with(shot, wins) {
                     // (no picture, or one of other screens: the old picture, the area and the
@@ -218,8 +237,11 @@ impl Host {
                     ov.compose(frame, ov.bounds());
                     ov.prev_ext = ov.extent();
                 }
-                self.count_restore();
-                self.count_show();
+                // The capture finishes by itself, once the overlay is no longer held: saved,
+                // copied, and the overlay goes (`finish_delayed`). Its window stays off the
+                // screen meanwhile; only if the picture cannot be put out is it shown again.
+                DELAYED.with(|d| d.set(true));
+                return Action::Save;
             }
             Step::Start(act) => {
                 HANDOFF.with(|h| h.set(self.ov.count_handoff()));
@@ -1300,6 +1322,7 @@ fn close(hwnd: HWND) {
 }
 
 fn perform(hwnd: HWND, act: Action) {
+    let delayed = DELAYED.with(|d| d.take()) && act == Action::Save;
     match act {
         Action::None => return,
         Action::Close => {
@@ -1316,7 +1339,10 @@ fn perform(hwnd: HWND, act: Action) {
         }
         Action::Retake => {
             // "Now" under Delay capture: the overlay's window is not on the screen for the
-            // moment the screen is taken again; the area and the marks stay as they are.
+            // moment the screen is taken again; the area and the marks stay as they are, and
+            // the capture finishes by itself, as at zero of a countdown (`finish_delayed`).
+            // (It used to end here, with the new picture under the same menu: over a screen
+            // that had not changed nothing was seen to happen at all.)
             unsafe {
                 veil_style(hwnd, true, false);
                 SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
@@ -1325,27 +1351,34 @@ fn perform(hwnd: HWND, act: Action) {
             }
             // (and a capture card that could not be kept out of captures steps aside: thumb.rs)
             let aside = super::thumb::step_aside();
-            let shot = capture::capture(config::get().capture_cursor);
+            let shot = screen_again();
             // (the windows as they are on it: a picked window that is still exactly there keeps
             // its shadow and round corners)
             let wins = shot.as_ref().map(|s| wins_of(hwnd, s));
             if aside {
                 super::thumb::step_back();
             }
-            OV.with(|o| {
-                if let Some(h) = o.borrow_mut().as_mut() {
-                    if shot.map(|s| h.ov.retake_with(s, wins)).unwrap_or(false) {
-                        let (ov, frame) = h.parts();
-                        ov.compose(frame, ov.bounds());
-                        ov.prev_ext = ov.extent();
-                    } else {
-                        // (the old picture, the area and the marks stay; a note says so)
-                        let (t, l) = crate::ui::overlay::count::RETAKE_FAILED;
-                        crate::sound::play(crate::sound::Sound::Error);
-                        crate::notify(t, l);
-                    }
+            let taken = OV.with(|o| {
+                let mut g = o.borrow_mut();
+                let Some(h) = g.as_mut() else { return false };
+                if shot.map(|s| h.ov.retake_with(s, wins)).unwrap_or(false) {
+                    let (ov, frame) = h.parts();
+                    ov.compose(frame, ov.bounds());
+                    ov.prev_ext = ov.extent();
+                    true
+                } else {
+                    // (the old picture, the area and the marks stay; a note says so)
+                    let (t, l) = crate::ui::overlay::count::RETAKE_FAILED;
+                    crate::sound::play(crate::sound::Sound::Error);
+                    crate::notify(t, l);
+                    false
                 }
             });
+            if taken {
+                // (its window stays off the screen: it goes, or `finish_delayed` shows it again)
+                DELAYED.with(|d| d.set(true));
+                return perform(hwnd, Action::Save);
+            }
             unsafe {
                 SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
                 veil_style(hwnd, false, false);
@@ -1559,7 +1592,16 @@ fn perform(hwnd: HWND, act: Action) {
         }
         _ => {}
     }
-    let Some(Made { img, clear, from, .. }) = made() else { return not_made() };
+    let Some(made) = made() else {
+        if delayed {
+            OV.with(|o| o.borrow_mut().as_mut().map(|h| h.back_on_screen()));
+        }
+        return not_made();
+    };
+    if delayed {
+        return finish_delayed(hwnd, made, notify, &completed);
+    }
+    let Made { img, clear, from, .. } = made;
     match act {
         Action::Copy => {
             // (the picture stays open until it is on the clipboard: a copy that fails loses
@@ -1597,12 +1639,7 @@ fn perform(hwnd: HWND, act: Action) {
             // Written beside its place and put there whole (a write that fails halfway leaves
             // no half file); and the picture stays open until it is saved, so that a save that
             // fails loses nothing.
-            let ok = if clear { output::encode_cut(&img, ext, true) } else { output::encode_as(&img, ext) }.map(|d| config::write_safely(&path, &d)).unwrap_or(false);
-            if !ok {
-                // (the empty file that held the name, if this save made it)
-                if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
-                    let _ = std::fs::remove_file(&path);
-                }
+            if !write_out(&img, clear, ext, &path) {
                 crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The screenshot could not be saved. It is still open: try again, or copy it.");
                 return;
@@ -1624,6 +1661,173 @@ fn perform(hwnd: HWND, act: Action) {
         }
         _ => {}
     }
+}
+
+/// Writes the picture to its file, whole or not at all; false when it could not be written
+/// (the empty file that held the name, if this save made it, is taken away again).
+fn write_out(img: &output::Image, clear: bool, ext: &str, path: &std::path::Path) -> bool {
+    let ok = if clear { output::encode_cut(img, ext, true) } else { output::encode_as(img, ext) }.map(|d| config::write_safely(path, &d)).unwrap_or(false);
+    if !ok && std::fs::metadata(path).map(|m| m.len() == 0).unwrap_or(false) {
+        let _ = std::fs::remove_file(path);
+    }
+    ok
+}
+
+/// The screen as it is now, for an area that is taken again.
+fn screen_again() -> Option<Shot> {
+    #[cfg(test)]
+    if on_trial() {
+        return TRIAL.with(|t| t.borrow().as_ref().and_then(|t| t.screen.as_ref().map(|s| Shot { x: s.x, y: s.y, w: s.w, h: s.h, px: s.px.clone() })));
+    }
+    capture::capture(config::get().capture_cursor)
+}
+
+/// What a delayed capture says when only one of its two went well, and whether the overlay
+/// goes (it does when the picture is somewhere: in its file or on the clipboard).
+pub fn delayed_outcome(saved: bool, copied: bool) -> (bool, Option<&'static str>) {
+    match (saved, copied) {
+        (true, true) => (true, None),
+        (true, false) => (true, Some("Saved, but the screenshot could not be copied.")),
+        (false, true) => (true, Some("Copied, but the screenshot could not be saved.")),
+        (false, false) => (false, Some("The screenshot could not be saved or copied. It is still open: try again.")),
+    }
+}
+
+/// A delayed capture finishes by itself (zero of Delay capture, and its "now"): the picture
+/// just taken again is saved as Save saves it (the same folder, name and format, the same
+/// question where to) and copied as Copy copies it; its card flies in from the area, the
+/// shutter is heard once, and the overlay goes. One of the two failing does not stop the
+/// other, and one note says which. Only when neither worked, or the question where to save
+/// was cancelled, does the picture stay open, on the screen again.
+fn finish_delayed(hwnd: HWND, made: Made, cards: bool, completed: &dyn Fn()) {
+    let Made { img, clear, from, .. } = made;
+    let trial = on_trial();
+    let stay = || {
+        #[cfg(test)]
+        if trial {
+            return TRIAL.with(|t| t.borrow_mut().as_mut().unwrap().stayed += 1);
+        }
+        OV.with(|o| o.borrow_mut().as_mut().map(|h| h.back_on_screen()));
+    };
+    let say = |note: &'static str| {
+        #[cfg(test)]
+        if trial {
+            return TRIAL.with(|t| t.borrow_mut().as_mut().unwrap().notes.push(note));
+        }
+        crate::notify("Skyshot", note);
+    };
+    // (asked where each file goes: the question stands over the new picture, and "Cancel"
+    // there leaves it open, as after Save)
+    let asks = !trial && config::get().ask_save;
+    if asks {
+        stay();
+    }
+    let path = delayed_place(hwnd);
+    if path.is_none() && asks {
+        return;
+    }
+    let saved = path.as_ref().is_some_and(|p| write_out(&img, clear, "png", p));
+    let copied = delayed_copy(&img, clear);
+    let (goes, note) = delayed_outcome(saved, copied);
+    if !goes {
+        crate::sound::play(crate::sound::Sound::Error);
+        say(note.unwrap_or_default());
+        if !asks {
+            stay();
+        }
+        return;
+    }
+    // (Big bang's core lets go where it stood, once the overlay is gone)
+    let release = OV.with(|o| o.borrow().as_ref().and_then(|h| h.ov.count_release()));
+    completed();
+    close(hwnd);
+    config::count(config::Counted::Shot);
+    crate::sound::play(crate::sound::Sound::Shutter);
+    if let Some(note) = note {
+        say(note);
+    }
+    let label = if saved { "Saved" } else { "Copied" };
+    #[cfg(test)]
+    if trial {
+        return TRIAL.with(|t| t.borrow_mut().as_mut().unwrap().done.push(Done { saved: path.filter(|_| saved), label, from, release }));
+    }
+    if let Some(rel) = release {
+        super::count::release(rel);
+    }
+    super::thumb::fly_from(from.0, from.1, from.2, from.3);
+    if cards && clear {
+        super::thumb::show_clear(label, img);
+    } else if cards {
+        crate::shot_done(label, img);
+    }
+}
+
+/// Where a delayed capture's file goes: where Save's goes.
+fn delayed_place(hwnd: HWND) -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    if on_trial() {
+        return TRIAL.with(|t| t.borrow().as_ref().and_then(|t| t.dir.clone())).map(|d| output::reserve(&d, "Screenshot", "png"));
+    }
+    output::target(false, "Screenshot", "png", hwnd as isize)
+}
+
+/// Puts a delayed capture on the clipboard, as Copy does.
+fn delayed_copy(img: &output::Image, clear: bool) -> bool {
+    #[cfg(test)]
+    if on_trial() {
+        return TRIAL.with(|t| {
+            let mut t = t.borrow_mut();
+            let t = t.as_mut().unwrap();
+            if t.copies {
+                t.copied.push(img.clone());
+            }
+            t.copies
+        });
+    }
+    if clear {
+        copy_clear(img)
+    } else {
+        copy_out(img.clone())
+    }
+}
+
+/// Whether a test stands in for the world a delayed capture goes out to (`Trial`).
+fn on_trial() -> bool {
+    #[cfg(test)]
+    return TRIAL.with(|t| t.borrow().is_some());
+    #[cfg(not(test))]
+    false
+}
+
+/// A test in place of the world a delayed capture goes out to: the screen it is given when
+/// it takes the area again, where its file goes, whether the clipboard takes it; and what
+/// was done. Nothing of the real screen, clipboard or folders is touched while one is set,
+/// no note or card is shown, and the overlay's window is never put on the screen.
+#[cfg(test)]
+#[derive(Default)]
+struct Trial {
+    screen: Option<Shot>,
+    dir: Option<std::path::PathBuf>,
+    copies: bool,
+    copied: Vec<output::Image>,
+    notes: Vec<&'static str>,
+    stayed: u32,
+    done: Vec<Done>,
+}
+
+/// One capture that went out in a test: its file, what its card says, where the card flies
+/// from, and what Big bang lets go of.
+#[cfg(test)]
+struct Done {
+    saved: Option<std::path::PathBuf>,
+    label: &'static str,
+    from: (i32, i32, i32, i32),
+    release: Option<crate::ui::overlay::count::Release>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TRIAL: RefCell<Option<Trial>> = const { RefCell::new(None) };
 }
 
 /// What goes out of the overlay, made once (`perform`): the picture, whether it keeps
@@ -1902,6 +2106,167 @@ mod tests {
         assert!(why == Refused::Busy && back.px == img.px && (back.w, back.h) == (30, 20));
         let Err((why, back)) = try_open_picture(output::Image { w: 0, h: 0, px: Vec::new() }) else { panic!() };
         assert!(why == Refused::Empty && back.w == 0);
+    }
+
+    /// An overlay over a made-up screen (grey `v`), with an area chosen and a mark drawn, in a
+    /// window that is never shown; and the world it goes out to a test's (`Trial`), with a
+    /// made-up screen (grey `now`) to take again and a folder of its own.
+    fn on_a_made_up_screen(v: u8, now: Option<u8>, dir: Option<&std::path::Path>, copies: bool) -> super::HWND {
+        use super::*;
+        let (w, h) = (640, 400);
+        let grey = |v: u8| Shot { x: 0, y: 0, w, h, px: [v, v, v, 255].repeat((w * h) as usize) };
+        unsafe {
+            let hinst = GetModuleHandleW(null_mut());
+            let class = wide("SkyshotOverlayTrial");
+            static REG: Once = Once::new();
+            REG.call_once(|| {
+                let mut wc: WNDCLASSW = zeroed();
+                wc.lpfnWndProc = Some(wndproc);
+                wc.hInstance = hinst;
+                wc.lpszClassName = class.as_ptr();
+                RegisterClassW(&wc);
+            });
+            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class.as_ptr(), std::ptr::null(), WS_POPUP, -32000, -32000, w, h, null_mut(), null_mut(), hinst, null_mut());
+            assert!(!hwnd.is_null());
+            let screen = GetDC(null_mut());
+            let memdc = CreateCompatibleDC(screen);
+            ReleaseDC(null_mut(), screen);
+            let mut bi: BITMAPINFO = zeroed();
+            bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            (bi.bmiHeader.biWidth, bi.bmiHeader.biHeight, bi.bmiHeader.biPlanes, bi.bmiHeader.biBitCount) = (w, -h, 1, 32);
+            let mut bits: *mut c_void = null_mut();
+            let dib = CreateDIBSection(memdc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            assert!(!dib.is_null() && !bits.is_null());
+            let old_bmp = SelectObject(memdc, dib);
+            let mut ov = Overlay::new(grey(v), 1.0, false, None, Vec::new(), vec![R { l: 0, t: 0, r: w, b: h }], COLORS[0], 5.0);
+            ov.animate = true;
+            ov.lbutton_down(100, 60);
+            ov.mouse_move(300, 200);
+            ov.mouse_move(500, 300);
+            ov.lbutton_up(500, 300);
+            assert_eq!(ov.sel, Some(R { l: 100, t: 60, r: 500, b: 300 }));
+            ov.marks.push(Mark::Rect { l: 150.0, t: 100.0, r: 300.0, b: 200.0, color: COLORS[0], width: 6.0 });
+            OV.with(|o| *o.borrow_mut() = Some(Host { hwnd, memdc, dib, old_bmp, bits: bits as *mut u8, ov, gliding: false, pacer: None, half: 0, count: None }));
+            TRIAL.with(|t| *t.borrow_mut() = Some(Trial { screen: now.map(grey), dir: dir.map(|d| d.to_path_buf()), copies, ..Default::default() }));
+            hwnd
+        }
+    }
+
+    /// Delay capture finishes by itself. At zero of its countdown, and at once by its "now",
+    /// the area is taken again with its marks, saved once and copied once (the same picture),
+    /// the shutter is heard once, the card flies in from the area, and the overlay is gone;
+    /// Big bang lets go where its core stood (only after a countdown). One of the two failing
+    /// does not stop the other, and one note says which; when neither works the picture stays
+    /// open on the new picture, and when the screen cannot be taken again all is as it was:
+    /// the old picture, the menu back, nothing saved or copied.
+    #[test]
+    fn a_delayed_capture_saves_copies_and_closes_by_itself() {
+        use super::*;
+        use crate::sound::{asked, Sound};
+        use crate::ui::overlay::count::{Phase, Style};
+        use crate::ui::overlay::Btn;
+        let _held = config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("skyshot-delayed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = || std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).collect::<Vec<_>>();
+        // (how it is set off: the countdown run to zero, or the "now" chip)
+        let zero = |hwnd: HWND, style: Style| {
+            let act = OV.with(|o| {
+                let mut g = o.borrow_mut();
+                let h = g.as_mut().unwrap();
+                assert!(h.ov.count_start(Btn::Delay, 3));
+                h.ov.count.as_mut().unwrap().style = style;
+                // (its windows are made, and never shown)
+                use crate::win::count::Pane;
+                h.count = Some(CountWin { main: Pane::new(true), strips: [Pane::new(true), Pane::new(true), Pane::new(true), Pane::new(true)], hidden: true });
+                h.ov.count_age(3001.0);
+                h.count_frame()
+            });
+            assert_eq!(act, Action::Save, "zero hands the capture on");
+            perform(hwnd, act);
+        };
+        let shots = config::get().stats.shots;
+        let mut took = 0;
+        for (how, style) in [("zero", Style::Bang), ("zero", Style::Follow), ("zero", Style::Edge), ("now", Style::Bang)] {
+            let what = format!("{how}, {style:?}");
+            let before = files().len();
+            let hwnd = on_a_made_up_screen(90, Some(200), Some(&dir), true);
+            asked();
+            if how == "zero" {
+                zero(hwnd, style);
+            } else {
+                perform(hwnd, Action::Retake);
+            }
+            took += 1;
+            assert!(OV.with(|o| o.borrow().is_none()), "{what}: the overlay is still there");
+            assert!(!DELAYED.with(|d| d.get()), "{what}");
+            let t = TRIAL.with(|t| t.borrow_mut().take()).unwrap();
+            assert_eq!((t.done.len(), t.copied.len(), t.stayed, t.notes.len()), (1, 1, 0, 0), "{what}");
+            assert_eq!(asked().iter().filter(|s| !matches!(s, Sound::Tick | Sound::LastTick)).copied().collect::<Vec<_>>(), vec![Sound::Shutter], "{what}: one shutter");
+            // (one new file, the area of the new screen with the mark on it; the same picture copied)
+            let now = files();
+            assert_eq!(now.len(), before + 1, "{what}");
+            let done = &t.done[0];
+            let path = done.saved.clone().expect("saved");
+            assert!(now.contains(&path) && path.extension().is_some_and(|e| e == "png"), "{what}: {path:?}");
+            let img = output::decode_png(&std::fs::read(&path).unwrap()).expect("a PNG");
+            assert_eq!((img.w, img.h), (400, 240), "{what}");
+            let at = |x: usize, y: usize| img.px[(y * 400 + x) * 4..][..4].to_vec();
+            assert_eq!(at(300, 200), vec![200, 200, 200, 255], "{what}: not the screen as it is now");
+            let edge = at(50, 80);
+            assert!(edge[0] != edge[1] || edge[1] != edge[2], "{what}: the mark is not on it ({edge:?})");
+            assert_eq!((t.copied[0].w, t.copied[0].h), (400, 240), "{what}");
+            assert_eq!((done.label, done.from), ("Saved", (100, 60, 400, 240)), "{what}");
+            assert_eq!(done.release.is_some(), how == "zero" && style == Style::Bang, "{what}");
+            assert_eq!(config::get().last_shot, Some([100, 60, 500, 300]), "{what}");
+        }
+        assert_eq!(config::get().stats.shots, shots + took, "each counted once");
+        // One of the two fails: the other still happens, the overlay goes, one note says which.
+        for (saves, copies, label, note) in [(true, false, "Saved", "Saved, but the screenshot could not be copied."), (false, true, "Copied", "Copied, but the screenshot could not be saved.")] {
+            let before = files().len();
+            let hwnd = on_a_made_up_screen(90, Some(200), saves.then_some(dir.as_path()), copies);
+            asked();
+            perform(hwnd, Action::Retake);
+            assert!(OV.with(|o| o.borrow().is_none()));
+            let t = TRIAL.with(|t| t.borrow_mut().take()).unwrap();
+            assert_eq!((t.done.len(), t.done[0].label, t.copied.len(), t.notes.clone(), t.stayed), (1, label, copies as usize, vec![note], 0));
+            assert_eq!((files().len(), asked()), (before + saves as usize, vec![Sound::Shutter]));
+        }
+        // Neither: the picture stays open, on the new screen, and can be tried again.
+        let before = files().len();
+        let hwnd = on_a_made_up_screen(90, Some(200), None, false);
+        asked();
+        perform(hwnd, Action::Retake);
+        let t = TRIAL.with(|t| t.borrow_mut().take()).unwrap();
+        assert_eq!((t.done.len(), t.copied.len(), t.stayed, t.notes.len(), files().len()), (0, 0, 1, 1, before));
+        assert_eq!(asked(), vec![Sound::Error]);
+        assert!(OV.with(|o| o.borrow().as_ref().is_some_and(|h| h.ov.shot.px[0] == 200 && h.ov.marks.len() == 1)));
+        TRIAL.with(|t| *t.borrow_mut() = Some(Trial::default()));
+        close(hwnd);
+        assert!(OV.with(|o| o.borrow().is_none()));
+        // The screen cannot be taken again at zero: nothing is saved or copied, and the menu
+        // comes back over the old picture (the system's note says so; neither is shown here).
+        let hwnd = on_a_made_up_screen(90, None, Some(&dir), true);
+        let failed = OV.with(|o| {
+            let mut g = o.borrow_mut();
+            let h = g.as_mut().unwrap();
+            assert!(h.ov.count_start(Btn::Delay, 3));
+            h.ov.count_age(3001.0);
+            // (as `count_frame` asks at zero, without its windows)
+            let shot = screen_again();
+            !h.ov.count_shot_with(shot, None) && h.ov.count.as_ref().map(|c| c.phase) == Some(Phase::Cancel) && h.ov.shot.px[0] == 90
+        });
+        assert!(failed && !DELAYED.with(|d| d.get()));
+        let t = TRIAL.with(|t| t.borrow_mut().take()).unwrap();
+        assert_eq!((t.done.len(), t.copied.len(), files().len()), (0, 0, before));
+        TRIAL.with(|t| *t.borrow_mut() = Some(Trial::default()));
+        close(hwnd);
+        TRIAL.with(|t| *t.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+        // (what is said, and when the overlay goes)
+        assert_eq!(delayed_outcome(true, true), (true, None));
+        assert!(!delayed_outcome(false, false).0 && delayed_outcome(false, false).1.is_some());
     }
 
     #[test]
