@@ -2262,7 +2262,7 @@ mod tests {
             ov.lbutton_up(500, 300);
             assert_eq!(ov.sel, Some(R { l: 100, t: 60, r: 500, b: 300 }));
             ov.marks.push(Mark::Rect { l: 150.0, t: 100.0, r: 300.0, b: 200.0, color: COLORS[0], width: 6.0 });
-            OV.with(|o| *o.borrow_mut() = Some(Host { hwnd, memdc, dib, old_bmp, bits: bits as *mut u8, ov, gliding: false, pacer: None, half: 0, count: None }));
+            OV.with(|o| *o.borrow_mut() = Some(Host { hwnd, memdc, dib, old_bmp, bits: bits as *mut u8, ov, gliding: false, pacer: None, half: 0, count: None, leaving: false, before: std::ptr::null_mut() }));
             TRIAL.with(|t| *t.borrow_mut() = Some(Trial { screen: now.map(grey), dir: dir.map(|d| d.to_path_buf()), copies, ..Default::default() }));
             hwnd
         }
