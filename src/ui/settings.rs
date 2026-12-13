@@ -372,7 +372,9 @@ thread_local! {
     /// The window's glass, filled for the tallest the window is and kept by what it is
     /// filled from (the picture's size, the scaling, the theme, the screen behind).
     #[allow(clippy::type_complexity)]
-    static GLASS: std::cell::RefCell<Option<((i32, i32, u32, u8, u64), std::rc::Rc<Vec<u8>>)>> = const { std::cell::RefCell::new(None) };
+    static GLASS: std::cell::RefCell<Vec<((i32, i32, u32, u8, u64), std::rc::Rc<Vec<u8>>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// What was readied ahead of need (`warm`): the tabs whose lines of text are kept, by theme.
+    static WARMED: std::cell::RefCell<std::collections::HashSet<(usize, u8, u32)>> = std::cell::RefCell::new(std::collections::HashSet::new());
     /// The window's ground for the height it has now (`ground`): (what it is filled from,
     /// the height, the picture).
     #[allow(clippy::type_complexity)]
@@ -385,6 +387,14 @@ thread_local! {
     static LAST: std::cell::RefCell<Option<Last>> = const { std::cell::RefCell::new(None) };
     /// How many rows of the window the last `draw` drew again (all of them: its height).
     static DREW: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+    /// `warm` has more to make.
+    static WARM_LEFT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether frames that draw nothing make things ahead (`warm`): in the tests only those
+    /// that ask for it (the many tests side by side made all of it each, and slowed the
+    /// timings of the others).
+    static WARM_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(cfg!(not(test))) };
+    /// The rows it changed, from the first to the last.
+    static DIRTY: std::cell::Cell<(i32, i32)> = const { std::cell::Cell::new((0, 0)) };
     /// The lines of text drawn so far, each as how much of its pixels it covers (`lay_text`).
     #[allow(clippy::type_complexity)]
     static MASKS: std::cell::RefCell<std::collections::HashMap<(String, u8, u32, u32, u32), Mask>> = std::cell::RefCell::new(std::collections::HashMap::new());
@@ -433,7 +443,8 @@ pub fn animating() -> bool {
 /// The settings window was closed: nothing plays, and nothing is remembered for the next one.
 pub fn closed() {
     REVEAL.with(|r| *r.borrow_mut() = None);
-    GLASS.with(|g| *g.borrow_mut() = None);
+    GLASS.with(|g| *g.borrow_mut() = Vec::new());
+    WARMED.with(|w| w.borrow_mut().clear());
     SCRATCH.with(|t| *t.borrow_mut() = Vec::new());
     GROUND.with(|g| *g.borrow_mut() = None);
     SPARE.with(|t| *t.borrow_mut() = Vec::new());
@@ -1227,27 +1238,35 @@ fn ground_kept(c: &Ctx, hh: f32) -> Option<std::rc::Rc<Vec<u8>>> {
     GROUND.with(|g| g.borrow().as_ref().filter(|(k, h, _)| *k == key && *h == hh.to_bits()).map(|(_, _, px)| px.clone()))
 }
 
+/// The window's glass, filled once for each theme (`h`: how high the panel is at most, in
+/// pixels) and kept while the window is open: changing the theme then fills no glass (it was
+/// 5 ms of the frame that showed it, at 200 %; `warm` fills the others ahead).
+fn glass_of(c: &Ctx, h: f32) -> std::rc::Rc<Vec<u8>> {
+    let key = ground_key(c);
+    let o = M * c.s;
+    GLASS.with(|g| {
+        let mut g = g.borrow_mut();
+        if let Some((_, px)) = g.iter().find(|(k, px)| *k == key && px.len() == (c.lw * c.lh * 4) as usize) {
+            return px.clone();
+        }
+        let px = std::rc::Rc::new(glass::panel_glass(c.lw, c.lh, c.bd, o, o, W * c.s, h, 14.0 * c.s, c.s, 132));
+        // (one for each theme: one for another place, size or backdrop is let go)
+        g.retain(|(k, _)| (k.0, k.1, k.2, k.4) == (key.0, key.1, key.2, key.4) && k.3 != key.3);
+        g.push((key, px.clone()));
+        px
+    })
+}
+
 /// Draws the ground of the window for a panel `hh` units high into `px`, a picture of the
 /// window's size that holds nothing: its shadow and glass, the darker column of tabs that
 /// follows its left corners, and the logo. The glass itself is filled once, for the tallest
 /// the window is, and kept (`GLASS`).
 fn ground_into(px: &mut [u8], c: &Ctx, hh: f32) {
-    let (lw, lh, s, bd) = (c.lw, c.lh, c.s, c.bd);
-    let key = ground_key(c);
+    let (lw, lh, s) = (c.lw, c.lh, c.s);
     let o = M * s;
     let u = |x: f32| o + x * s;
     let bottom = u(hh).round();
-    let kept = GLASS.with(|g| {
-        let mut g = g.borrow_mut();
-        match g.as_ref() {
-            Some((k, px)) if *k == key => px.clone(),
-            _ => {
-                let px = std::rc::Rc::new(glass::panel_glass(lw, lh, bd, o, o, W * s, (u(H).round() - o).max(bottom - o), 14.0 * s, s, 132));
-                *g = Some((key, px.clone()));
-                px
-            }
-        }
-    });
+    let kept = glass_of(c, (u(H).round() - o).max(bottom - o));
     let Some(mut pm) = PixmapMut::from_bytes(px, lw as u32, lh as u32) else { return };
     glass::panel_kept(&mut pm, &kept, o, o, W * s, bottom - o, 14.0 * s, s);
     // The column of tabs: a darker strip that follows the window's left corners.
@@ -1307,30 +1326,11 @@ fn lay_text(buf: &mut [u8], lw: i32, lh: i32, x: i32, y: i32, t: &str, font: u8,
         return direct(buf);
     }
     let key = (t.to_string(), font, big.map(|p| p.to_bits()).unwrap_or(0), rgb, s.to_bits());
+    if !ready_mask(&key, t, font, big, rgb, s) {
+        return direct(buf);
+    }
     MASKS.with(|m| {
-        let mut m = m.borrow_mut();
-        if !m.contains_key(&key) {
-            let (w, h) = match big {
-                Some(px) => text::measure_px(t, px),
-                None => text::measure(t, FONTS[font as usize], s),
-            };
-            // (a line too long for one go is drawn in pieces by `text::draw`: left to it)
-            if w <= 0 || h <= 0 || w > 1200 || h > 200 {
-                drop(m);
-                return direct(buf);
-            }
-            // (drawn on nothing: what is left of each pixel's fourth number is how much of it
-            // the ink covers)
-            let mut px = vec![0u8; (w * h * 4) as usize];
-            match big {
-                Some(p) => text::draw_px(&mut px, w, h, 0, 0, t, p, rgb),
-                None => text::draw(&mut px, w, h, 0, 0, t, FONTS[font as usize], rgb, 255, s),
-            }
-            if m.len() > 1500 {
-                m.clear();
-            }
-            m.insert(key.clone(), Mask { w, h, a: px.chunks_exact(4).map(|p| p[3]).collect() });
-        }
+        let m = m.borrow();
         let mask = &m[&key];
         let (r, g, b) = ((rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff);
         let (x0, x1) = ((-x).clamp(0, mask.w), (lw - x).clamp(0, mask.w));
@@ -1352,6 +1352,37 @@ fn lay_text(buf: &mut [u8], lw: i32, lh: i32, x: i32, y: i32, t: &str, font: u8,
                 d[3] = (a + d[3] as u32 * inv / 255).min(255) as u8;
             }
         }
+    })
+}
+
+/// Makes the mask of a line of text (`lay_text`) when it is not kept yet. False for a line
+/// that is not kept so (too long for one go: `text::draw` draws it in pieces).
+fn ready_mask(key: &(String, u8, u32, u32, u32), t: &str, font: u8, big: Option<f32>, rgb: u32, s: f32) -> bool {
+    MASKS.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.contains_key(key) {
+            return true;
+        }
+        let (w, h) = match big {
+            Some(px) => text::measure_px(t, px),
+            None => text::measure(t, FONTS[font as usize], s),
+        };
+        // (a line too long for one go is drawn in pieces by `text::draw`: left to it)
+        if w <= 0 || h <= 0 || w > 1200 || h > 200 {
+            return false;
+        }
+        // (drawn on nothing: what is left of each pixel's fourth number is how much of it the
+        // ink covers)
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        match big {
+            Some(p) => text::draw_px(&mut px, w, h, 0, 0, t, p, rgb),
+            None => text::draw(&mut px, w, h, 0, 0, t, FONTS[font as usize], rgb, 255, s),
+        }
+        if m.len() > 1500 {
+            m.clear();
+        }
+        m.insert(key.clone(), Mask { w, h, a: px.chunks_exact(4).map(|p| p[3]).collect() });
+        true
     })
 }
 
@@ -1433,14 +1464,39 @@ fn sample(buf: &[u8]) -> u64 {
     buf.iter().step_by(1021).fold(buf.len() as u64, |a, &x| a.wrapping_mul(0x100000001b3).wrapping_add(x as u64))
 }
 
+/// How far above the lower of two heights of the window (design units) its ground differs
+/// between them in more than its side edges (`ground_rows`).
+const GROUND_SAME: f32 = 32.0;
+
+/// The rows (from, to) where the ground of the window differs between the heights `a` and
+/// `b` (pixels): round the foot of either, with its shadow. Above them only the side edges
+/// differ, by a shade (the hairlines along the sides are drawn so), in the columns
+/// `ground_edges` gives; below them there is nothing in either.
+fn ground_rows(a: f32, b: f32, s: f32) -> (i32, i32) {
+    ((((M + a.min(b) - GROUND_SAME) * s).floor() as i32).max(0), ((M + a.max(b) + 64.0) * s).ceil() as i32)
+}
+
+/// The columns of the window's side edges (from, to), each a few pixels round its edge.
+fn ground_edges(lw: i32, s: f32) -> [(i32, i32); 2] {
+    let (l, r) = (M * s, (M + W) * s);
+    [((l.floor() as i32 - 2).clamp(0, lw), (l.ceil() as i32 + 3).clamp(0, lw)), ((r.floor() as i32 - 3).clamp(0, lw), (r.ceil() as i32 + 2).clamp(0, lw))]
+}
+
 /// The rows where the picture of the list `new` differs from that of `old`, as (from, to):
 /// every op that is in one and not in the other makes its rows differ. (Most frames change
-/// an op or two: a knob on its way, a highlight fading in.)
-fn differ(old: &[Laid], new: &[Laid], lh: i32, out: &mut Vec<(i32, i32)>) {
+/// an op or two: a knob on its way, a highlight fading in.) A ground for another height (the
+/// window's height gliding) is the rows of its foot, and the rows above them to have their
+/// side edges put right: `edges` (those rows, and the height).
+fn differ(old: &[Laid], new: &[Laid], lh: i32, s: f32, out: &mut Vec<(i32, i32)>, edges: &mut Option<(i32, f32)>) {
     let (mut i, mut j) = (0, 0);
-    // (a ground for another height: all of the window. Its shadow is laid from a picture of
-    // its own in pieces that fall elsewhere for every height, so no row is sure to stay.)
-    let ground = |a: &Laid, b: &Laid| matches!((&a.op, &b.op), (Op::Ground(_), Op::Ground(_))).then_some((0, lh));
+    let mut ground = |a: &Laid, b: &Laid| match (&a.op, &b.op) {
+        (Op::Ground(x), Op::Ground(y)) => {
+            let (from, to) = ground_rows(*x, *y, s);
+            *edges = Some((from.min(lh), *y));
+            Some((from.min(lh), to.min(lh)))
+        }
+        _ => None,
+    };
     while i < old.len() && j < new.len() {
         if old[i] == new[j] {
             (i, j) = (i + 1, j + 1);
@@ -1509,9 +1565,10 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
     let key = (lw, lh, s.to_bits(), theme(), sum_of(bd), buf.as_ptr() as usize);
     let last = LAST.with(|l| l.borrow_mut().take()).filter(|l| l.key == key && l.sum == sample(buf));
     let mut rows: Vec<(i32, i32)> = Vec::new();
+    let mut edges = None;
     let all = match &last {
         Some(l) => {
-            differ(&l.ops, &ops, lh, &mut rows);
+            differ(&l.ops, &ops, lh, s, &mut rows, &mut edges);
             rows.extend(l.lays.iter().copied().chain(lays.iter().map(|l| (l.at[1], l.at[3]))));
             rows.retain(|r| r.1 > r.0);
             rows.sort_unstable();
@@ -1530,6 +1587,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         None => true,
     };
     DREW.with(|d| d.set(if all { lh } else { rows.iter().map(|r| r.1 - r.0).sum() }));
+    DIRTY.with(|d| d.set(if all { (0, lh) } else { (rows.first().map(|r| r.0).unwrap_or(0), rows.last().map(|r| r.1).unwrap_or(0)) }));
     if all {
         play(buf, &c, &ops, None);
     } else if !rows.is_empty() {
@@ -1543,6 +1601,17 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             buf[i..j].copy_from_slice(&tmp[i..j]);
         }
         SPARE.with(|t| *t.borrow_mut() = tmp);
+        // (the height glided: above the ground's foot only its side edges differ, where
+        // nothing else is drawn; they are taken from the ground for this height)
+        if let Some((y1, hh)) = edges {
+            let px = ground(&c, hh);
+            for (x0, x1) in ground_edges(lw, s) {
+                for y in 0..y1.min(lh) {
+                    let (i, j) = (((y * lw + x0) * 4) as usize, ((y * lw + x1) * 4) as usize);
+                    buf[i..j].copy_from_slice(&px[i..j]);
+                }
+            }
+        }
     }
     for lay in &lays {
         let [x0, y0, x1, y1] = lay.at;
@@ -1563,14 +1632,105 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         }
         SCRATCH.with(|t| *t.borrow_mut() = tmp);
     }
+    // (a frame that changed nothing, with nothing else moving, as when the window fades in:
+    // something a later frame would wait for is made ahead, a piece a frame)
+    let idle = !all && rows.is_empty() && lays.is_empty() && !crate::ui::setlive::animating() && WARM_ON.with(|w| w.get());
+    WARM_LEFT.with(|w| w.set(if idle { warm(&c, v) } else { w.get() || last.is_none() }));
     let lays = lays.iter().map(|l| (l.at[1], l.at[3])).collect();
     LAST.with(|l| *l.borrow_mut() = Some(Last { key, ops, lays, sum: sample(buf) }));
+}
+
+/// Makes one thing ahead of need that a frame would otherwise make while it is waited for,
+/// a piece (5 ms or less at 200 %) at a time: the pictures of the presets, the lines of text
+/// of the other tabs, and for the other themes the window's glass and its lines of text (a
+/// tab first shown, or a theme chosen, took 8 to 15 ms: the system draws each line of text
+/// once, and the glass is filled for each theme). True while more is left.
+fn warm(c: &Ctx, v: &View) -> bool {
+    let s = c.s;
+    // The presets' pictures.
+    if PRESETS_HERE {
+        let pv = View { tab: PRESETS_TAB, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
+        let o = M * s;
+        let u = |x: f32| o + x * s;
+        for (item, [x, y, w, _]) in build(&pv, s).1 {
+            if let Item::Preset(i) = item {
+                let pre = crate::config::PRESETS[i as usize];
+                let (px, py) = (u(x + 8.0).round() as i32, u(y + 8.0).round() as i32);
+                let (pw, ph) = (u(x + w - 8.0).round() as i32 - px, u(y + 8.0 + PRESET_PIC).round() as i32 - py);
+                if crate::ui::preview::warm_preset(pre.capture_menu.min(2), preset_look(&pre), pw, ph, s) {
+                    return true;
+                }
+            }
+        }
+    }
+    // The lines of text of every tab, this theme first, then the glass and the lines of the
+    // other themes (each drawn as the theme is for that moment, and put back).
+    let now = theme();
+    for th in [now, (now + 1) % 3, (now + 2) % 3] {
+        if th != now {
+            set_theme(th);
+            let glass_kept = GLASS.with(|g| g.borrow().iter().any(|(k, _)| *k == ground_key(c)));
+            if !glass_kept {
+                glass_of(c, ((M + H) * s).round() - M * s);
+                set_theme(now);
+                return true;
+            }
+        }
+        let tabs = std::iter::once(v.tab).chain((0..TABS.len()).filter(|t| *t != v.tab));
+        for tab in tabs {
+            let todo = WARMED.with(|w| w.borrow_mut().insert((tab, th, s.to_bits())));
+            if todo {
+                let tv = View { tab, hover: None, slide: 0.0, focus: None, ..v.clone() };
+                let tv = View { height: tab_height(&tv, s), ..tv };
+                let (cards, its) = build(&tv, s);
+                for l in record(c.lw, c.lh, s, &tv, &cards, &its, true) {
+                    match &l.op {
+                        Op::Text(t, _, _, font, rgb) => {
+                            ready_mask(&(t.clone(), *font, 0, *rgb, s.to_bits()), t, *font, None, *rgb, s);
+                        }
+                        Op::Big(t, _, _, px, rgb) => {
+                            ready_mask(&(t.clone(), 0, px.to_bits(), *rgb, s.to_bits()), t, 0, Some(*px), *rgb, s);
+                        }
+                        _ => {}
+                    }
+                }
+                set_theme(now);
+                return true;
+            }
+        }
+    }
+    set_theme(now);
+    false
+}
+
+/// Whether `warm` has more to make: the window asks for a frame now and then until it has not.
+pub fn warming() -> bool {
+    WARM_LEFT.with(|w| w.get())
+}
+
+/// Readies the system's text on a thread of its own, as Skyshot starts: the first line drawn in
+/// a run took 140 ms (Windows readies the font the first time it draws with it), and the first
+/// frame of Settings, of the welcome or of a capture waited for it.
+#[cfg(windows)]
+pub fn warm_text() {
+    let _ = std::thread::Builder::new().name("skyshot-text-warm".into()).spawn(|| {
+        let mut b = vec![0u8; 64 * 40 * 4];
+        for f in FONTS {
+            text::draw(&mut b, 64, 40, 0, 0, "Sk", f, 0xffffff, 255, 1.0);
+        }
+    });
 }
 
 /// Whether the last `draw` changed anything in its buffer: when not, the window need not be
 /// shown again.
 pub fn drew() -> bool {
     DREW.with(|d| d.get()) > 0
+}
+
+/// The rows (from, to) the last `draw` changed in its buffer, when it changed any: only they
+/// need to be shown again.
+pub fn drew_rows() -> Option<(i32, i32)> {
+    Some(DIRTY.with(|d| d.get())).filter(|r| r.1 > r.0 && drew())
 }
 
 /// The list of what the window is made of, with the parts `its` in the cards `cards`; without
@@ -2939,6 +3099,129 @@ mod tests {
         closed();
     }
 
+    /// What frames at rest make ahead (the presets' pictures, the other tabs' text, the other
+    /// themes' glass and text) is what a frame makes when it needs it: every tab in every
+    /// theme, drawn from what was made ahead, is pixel for pixel the tab drawn with nothing
+    /// kept; and the frames that made it drew nothing and left the theme as it was.
+    #[test]
+    fn what_is_made_ahead_is_what_a_frame_would_make() {
+        let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let s = 1.5;
+        let (lw, lh) = (((W + 2.0 * M) * s) as i32, ((H + 2.0 * M) * s) as i32);
+        let mut bd = Pixmap::new((W * s) as u32, (H * s) as u32).unwrap();
+        for (i, b) in bd.data_mut().iter_mut().enumerate() {
+            *b = if i % 4 == 3 { 255 } else { ((i.wrapping_mul(2654435761) >> 11) % 230) as u8 };
+        }
+        let before = theme();
+        closed();
+        let mut buf = vec![0u8; (lw * lh * 4) as usize];
+        let base = View { height: tab_height(&view(0), s), ..view(0) };
+        draw(&mut buf, lw, lh, s, &base, Some(&bd));
+        WARM_ON.with(|w| w.set(true));
+        let mut n = 0;
+        draw(&mut buf, lw, lh, s, &base, Some(&bd));
+        // (other tests change the theme for a moment, which is everybody's: a frame drawn
+        // across such a moment is not counted)
+        while warming() && n < 400 {
+            let th = theme();
+            draw(&mut buf, lw, lh, s, &base, Some(&bd));
+            let moved = theme() != th || LAST.with(|l| l.borrow().as_ref().map(|l| l.key.3 != th).unwrap_or(true));
+            assert!(moved || !drew(), "a frame that made something ahead drew");
+            n += 1;
+        }
+        WARM_ON.with(|w| w.set(false));
+        assert!(!warming() && n >= 3 + TABS.len(), "only {n} pieces were made ahead");
+        let mut fresh = vec![0u8; buf.len()];
+        for th in [1u8, 2, 0] {
+            set_theme(th);
+            // (three tabs of each theme drawn fresh: the system's text is everybody's, and a
+            // test that draws much of it slows the timings of others)
+            for tab in [1, LOOK_TAB, ABOUT_TAB] {
+                let v = View { height: tab_height(&view(tab), s), ..view(tab) };
+                for k in 0..8 {
+                    set_theme(th);
+                    LAST.with(|l| l.borrow_mut().take());
+                    draw(&mut buf, lw, lh, s, &v, Some(&bd));
+                    let kept_glass = GLASS.with(|g| g.borrow().len());
+                    let masks = MASKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+                    GLASS.with(|g| g.borrow_mut().clear());
+                    GROUND.with(|g| *g.borrow_mut() = None);
+                    LAST.with(|l| l.borrow_mut().take());
+                    fresh.fill(0);
+                    draw(&mut fresh, lw, lh, s, &v, Some(&bd));
+                    MASKS.with(|m| *m.borrow_mut() = masks);
+                    for t in [0u8, 1, 2] {
+                        set_theme(t);
+                        glass_of(&Ctx { lw, lh, s, bd: Some(&bd) }, ((M + H) * s).round() - M * s);
+                    }
+                    set_theme(th);
+                    if theme() != th || (buf != fresh && k < 7) {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    }
+                    assert!(buf == fresh, "tab {tab} in theme {th}: what was made ahead draws otherwise");
+                    assert!(kept_glass == 3, "the glass of every theme is kept ({kept_glass})");
+                    break;
+                }
+            }
+        }
+        set_theme(before);
+        closed();
+    }
+
+    /// The height gliding over a real backdrop (the glass then has its own colours, and the
+    /// hairlines along the sides differ by a shade from one height to the next): each frame
+    /// draws only the rows of the window's foot and its side edges, and is pixel for pixel the
+    /// frame drawn whole.
+    #[test]
+    fn the_height_gliding_draws_the_foot_and_is_the_frame_drawn_whole() {
+        let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for s in [1.0f32, 1.5, 2.0] {
+            let (lw, lh) = (((W + 2.0 * M) * s) as i32, ((H + 2.0 * M) * s) as i32);
+            let mut bd = Pixmap::new((W * s) as u32, (H * s) as u32).unwrap();
+            for (i, b) in bd.data_mut().iter_mut().enumerate() {
+                *b = if i % 4 == 3 { 255 } else { ((i.wrapping_mul(2654435761) >> 13) % 200) as u8 };
+            }
+            let mut kept = vec![0u8; (lw * lh * 4) as usize];
+            let mut fresh = vec![0u8; kept.len()];
+            for tab in [0, LOOK_TAB] {
+                let base = View { height: tab_height(&view(tab), s), ..view(tab) };
+                // (as the window's own frames glide it: down by 120, back up, and a little past)
+                let mut heights = vec![base.height];
+                for to in [base.height - 120.0, (base.height + 50.0).min(H), base.height] {
+                    let mut h = *heights.last().unwrap();
+                    for _ in 0..12 {
+                        h += (to - h) * 0.13;
+                        heights.push(h.clamp(200.0, H));
+                    }
+                }
+                heights.extend([base.height - 0.4, base.height + 0.3, base.height]);
+                let mut glided = 0;
+                for (k, h) in heights.iter().enumerate() {
+                    let v = View { height: h.min(H), ..base.clone() };
+                    let th = theme();
+                    draw(&mut kept, lw, lh, s, &v, Some(&bd));
+                    let drew = DREW.with(|d| d.get());
+                    let last = LAST.with(|l| l.borrow_mut().take());
+                    fresh.fill(0);
+                    draw(&mut fresh, lw, lh, s, &v, Some(&bd));
+                    LAST.with(|l| *l.borrow_mut() = last);
+                    if theme() != th {
+                        continue;
+                    }
+                    if let Some(i) = kept.iter().zip(fresh.iter()).position(|(a, b)| a != b) {
+                        panic!("tab {tab}, scale {s}, height {h}: the pixel at {}, {} is not the one a whole drawing leaves ({drew} rows drawn)", (i / 4) as i32 % lw, (i / 4) as i32 / lw);
+                    }
+                    if k > 0 && drew > 0 && drew * 3 < lh {
+                        glided += 1;
+                    }
+                }
+                assert!(glided > 20, "tab {tab}, scale {s}: only {glided} frames of the height gliding were a strip of the window");
+            }
+        }
+        closed();
+    }
+
     /// A line of text laid from what is kept of it is, pixel for pixel, the line `text::draw`
     /// draws: on glass and on nothing, in light and in dark ink, cut by the picture's edges.
     #[test]
@@ -2989,7 +3272,10 @@ mod tests {
             t.sort_by(|a, b| a.total_cmp(b));
             eprintln!("{what}: {} frames, median {:.2} ms, worst {:.2} ms", t.len(), t[t.len() / 2], t[t.len() - 1]);
         };
-        // (the first frame ever also loads the fonts and fills the glass: told apart)
+        // (the first frame ever also loads the fonts and fills the glass: told apart. The
+        // system's text is readied as Skyshot starts: `warm_text`, here as there)
+        warm_text();
+        std::thread::sleep(std::time::Duration::from_millis(400));
         eprintln!("the first frame of all: {:.1} ms", frame(&mut buf, &view(0), true));
         for tab in 0..TABS.len() {
             let base = View { height: tab_height(&view(tab), s), ..view(tab) };
@@ -3166,6 +3452,8 @@ mod tests {
                 slider_key(Item::MenuSize, 1);
             }),
         ];
+        // (each change is written by the settings' own thread, as in the program)
+        crate::config::UPDATE_WAITS.with(|w| w.set(false));
         with(
             |c| (c.capture_menu, c.menu_focus, c.menu_look, c.menu_size) = (1, 1, 0, 100),
             || {
@@ -3218,7 +3506,15 @@ mod tests {
                 }
                 MENU_SLIDING.store(0, std::sync::atomic::Ordering::SeqCst);
                 eprintln!("the size's slider dragged, 60 steps: worst window {:.1} ms, worst preview {:.1} ms", worst.0, worst.1);
-                // (the theme: both windows fill their glass anew)
+                // (the theme: both windows fill their glass anew, unless it was filled ahead
+                // while they were at rest, as the window does: `warm`)
+                WARM_ON.with(|w| w.set(true));
+                draw(&mut buf, lw, lh, s, &v, bd.as_ref());
+                while warming() {
+                    draw(&mut buf, lw, lh, s, &v, bd.as_ref());
+                }
+                while setlive::warm(sw, sh, s, true, setlive::WIDE, sbd.as_ref()) {}
+                WARM_ON.with(|w| w.set(false));
                 let before = theme();
                 for th in [1u8, 2, 0] {
                     let t = std::time::Instant::now();

@@ -34,6 +34,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// A slow look at what may have changed outside (devices, an update check).
 const T_WATCH: usize = 2;
+/// A frame now and then while something is made ahead (`ui::settings::warming`).
+const T_WARM: usize = 3;
 
 struct Win {
     hwnd: HWND,
@@ -60,6 +62,10 @@ struct Win {
     pace: Pace<super::overlay::Pacer>,
     /// Where and how solid the window was last shown: (x, y, alpha).
     put: Option<(i32, i32, u8)>,
+    /// Something is still to be made ahead (`ui::settings::warming`, `setlive::warm`), and
+    /// the timer that asks for frames for it runs.
+    warm: bool,
+    warm_timer: bool,
 }
 
 /// Who asks for frames: the Settings window (`own`: something of it moves) and its preview
@@ -249,12 +255,15 @@ impl Win {
         let (lw, lh) = (self.layer.w, self.layer.h);
         draw(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref());
         let mut drew = crate::ui::settings::drew();
+        // (the rows that changed: only they are handed to the screen)
+        let mut rows = crate::ui::settings::drew_rows();
         // (options of the Appearance tab are opening or shutting, or a preset's picture plays)
         moving |= crate::ui::settings::animating();
         if self.cross < 1.0 {
             if let Some(old) = &self.old {
                 blend_from(self.layer.bytes(), old, lw, lh, anim::ease_out(self.cross));
                 drew = true;
+                rows = Some((0, lh));
             }
         } else {
             self.old = None;
@@ -264,13 +273,30 @@ impl Win {
         let rise = ((1.0 - a) * 10.0 * self.s) as i32;
         // (shown again only when its picture, its place or how solid it is changed)
         let put = (self.x, self.y + rise, (a * 255.0) as u8);
-        if drew || self.put != Some(put) {
+        if self.put == Some(put) {
+            if let Some((a, b)) = rows.filter(|_| drew) {
+                self.layer.present_dirty(self.hwnd, put.0, put.1, put.2, [0, a, lw, b]);
+            }
+        } else {
             self.layer.present(self.hwnd, put.0, put.1, put.2);
             self.put = Some(put);
         }
         self.own_moving = moving;
         self.pace.own = moving;
         self.render_side();
+        // (while something is still to be made ahead: a frame now and then for it, which
+        // makes a piece when nothing else is drawn)
+        let warm = crate::ui::settings::warming() || self.warm;
+        if warm != self.warm_timer {
+            unsafe {
+                if warm {
+                    SetTimer(self.hwnd, T_WARM, 40, None);
+                } else {
+                    KillTimer(self.hwnd, T_WARM);
+                }
+            }
+            self.warm_timer = warm;
+        }
     }
 
     /// One frame of whatever moves: all of the window while something of its own does, else
@@ -313,6 +339,8 @@ impl Win {
                 side.made_at = (x, y);
                 let (lw, lh) = (side.layer.w, side.layer.h);
                 let drew = setlive::draw(side.layer.bytes(), lw, lh, s, side.right, side.w, hh, side.bd.as_ref());
+                // (the part that changed, when only the picture did)
+                let part = setlive::drew_part();
                 // It slides out from under the window's edge: so much of it shows as has come out.
                 let vis = ((anim::ease_out(out) * lw as f32).round() as i32).clamp(1, lw);
                 let alpha = ((out * 3.0).min(1.0) * fade * 255.0) as u8;
@@ -320,7 +348,14 @@ impl Win {
                 let (px, from) = if side.right { (x + lw_main - m, lw - vis) } else { (x + m - vis, 0) };
                 // (shown again only when its picture, its place or how much of it shows changed)
                 let put = (px, y, vis, alpha);
-                if drew || side.put != Some(put) {
+                if side.put == Some(put) && from == 0 && vis == lw {
+                    if drew {
+                        match part {
+                            Some(r) => side.layer.present_dirty(side.hwnd, px, y, alpha, r),
+                            None => side.layer.present(side.hwnd, px, y, alpha),
+                        }
+                    }
+                } else if drew || side.put != Some(put) {
                     side.layer.present_slice(side.hwnd, px, y, from, vis, alpha);
                     side.put = Some(put);
                 }
@@ -343,6 +378,9 @@ impl Win {
                 }
             }
         }
+        // (the preview at rest, and nothing left for the window to make ahead: its glass for
+        // the other themes)
+        self.warm = !more && !self.own_moving && !crate::ui::settings::warming() && side.as_ref().filter(|sd| sd.shown).map(|sd| setlive::warm(sd.layer.w, sd.layer.h, s, sd.right, sd.w, sd.bd.as_ref())).unwrap_or(false);
         self.side = side;
         self.pace.side = more;
         let hwnd = self.hwnd;
@@ -479,7 +517,7 @@ pub fn open(tab: Option<usize>) {
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
         let tab = tab.unwrap_or_else(|| LAST_TAB.with(|t| t.get())).min(TABS.len() - 1);
         let view = View { tab, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0, focus: None };
-        let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, last: Instant::now(), shown: 0.0, old: None, cross: 1.0, sliding: false, own_moving: false, side: None, pace: Pace::new(), put: None };
+        let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, last: Instant::now(), shown: 0.0, old: None, cross: 1.0, sliding: false, own_moving: false, side: None, pace: Pace::new(), put: None, warm: false, warm_timer: false };
         w.render();
         WIN.with(|c| *c.borrow_mut() = Some(w));
         SetTimer(hwnd, T_WATCH, 500, None);
@@ -501,6 +539,9 @@ pub fn close() {
             DestroyWindow(w.hwnd);
         }
     }
+    // (what was changed in it is in the settings file once it is gone: `config::update`
+    // writes on a thread of its own, soon after each change)
+    config::flush();
 }
 
 /// Draws the window again, when it is open (something outside changed).
@@ -762,8 +803,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_TIMER => {
                 // (the slow look only draws when the devices or an update check may show
-                // something new)
-                if w.view.tab == DEVICES_TAB || w.view.knobs != knob_targets() {
+                // something new; the other is for what is made ahead)
+                if wp == T_WARM || w.view.tab == DEVICES_TAB || w.view.knobs != knob_targets() {
                     w.render();
                 }
                 Some(Act::None)
@@ -924,7 +965,7 @@ mod tests {
             let m = (M * s).round() as i32;
             let bd = super::super::layer::glass_behind(hwnd, x + m, y + m, (W * s) as i32, (H * s) as i32);
             let view = View { tab: 0, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0, focus: None };
-            let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, last: Instant::now(), shown: 1.0, old: None, cross: 1.0, sliding: false, own_moving: false, side: None, pace: Pace::new(), put: None };
+            let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, last: Instant::now(), shown: 1.0, old: None, cross: 1.0, sliding: false, own_moving: false, side: None, pace: Pace::new(), put: None, warm: false, warm_timer: false };
             w.render();
             WIN.with(|c| *c.borrow_mut() = Some(w));
             hwnd

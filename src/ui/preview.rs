@@ -128,6 +128,26 @@ pub(crate) fn desktop(w: i32, h: i32) -> Vec<u8> {
     px
 }
 
+/// The made-up screen of w x h pixels, kept by its size (the presets' three pictures are of one
+/// size, or two a pixel apart: made anew for each it was a fifth of the time each took).
+fn page(w: i32, h: i32) -> Vec<u8> {
+    thread_local! {
+        static PAGES: RefCell<Vec<((i32, i32), std::rc::Rc<Vec<u8>>)>> = const { RefCell::new(Vec::new()) };
+    }
+    PAGES.with(|p| {
+        let mut p = p.borrow_mut();
+        if let Some((_, px)) = p.iter().find(|(k, _)| *k == (w, h)) {
+            return px.as_ref().clone();
+        }
+        let px = std::rc::Rc::new(desktop(w, h));
+        if p.len() >= 3 {
+            p.remove(0);
+        }
+        p.push(((w, h), px.clone()));
+        px.as_ref().clone()
+    })
+}
+
 /// The overlay of picture `which` (as `config.capture_menu`) for a tile of that size, and the
 /// made-up pointer's way: from where the area was let go to the command it lights.
 fn build(which: u8, key: Key, animate: bool) -> (Overlay, (i32, i32), (i32, i32)) {
@@ -147,7 +167,7 @@ fn build(which: u8, key: Key, animate: bool) -> (Overlay, (i32, i32), (i32, i32)
     let p = |v: f32| (v * scale).round() as i32;
     let sel = R { l: p(l), t: p(t), r: p(r), b: p(b) };
     let from = (sel.r, sel.b);
-    let shot = Shot { x: 0, y: 0, w: fw, h: fh, px: desktop(fw, fh) };
+    let shot = Shot { x: 0, y: 0, w: fw, h: fh, px: page(fw, fh) };
     let ov = Overlay::preview(shot, scale, sel, from, which, key.look, animate);
     // (with the favourite under the pointer, the ring's is lit where the pointer is already)
     let to = match which {
@@ -246,6 +266,25 @@ pub fn point_preset(hover: Option<u8>) {
             PRESETS.with(|st| st.borrow_mut().want = Some(h.min(2)));
         }
     }
+}
+
+/// Makes the picture of preset `which` (see `show_preset`) for a tile w x h when it is not
+/// kept yet, so that the frame that first shows it need not: true when one was made. (Each
+/// took 5 to 10 ms, and the first frame of the Presets tab made all three.)
+pub fn warm_preset(which: u8, look: radial::Look, w: i32, h: i32, s: f32) -> bool {
+    if w < 8 || h < 8 || which > 2 {
+        return false;
+    }
+    let key = Key { w, h, theme: theme(), look };
+    PRESETS.with(|st| {
+        let Ok(mut st) = st.try_borrow_mut() else { return false };
+        let i = which as usize;
+        if st.stills[i].as_ref().map(|(k, _)| *k == key).unwrap_or(false) {
+            return false;
+        }
+        st.stills[i] = still(which, key, s).map(|p| (key, p));
+        true
+    })
 }
 
 /// True while a preset's picture moves or is about to.
