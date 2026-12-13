@@ -1481,6 +1481,10 @@ fn tests(args: &[String]) {
             });
             later(2.5, quit);
         }
+        // `SKYSHOT_SIDE_DRAG_TEST=1`: Settings dragged with its preview out (setside.rs).
+        if test_env("SKYSHOT_SIDE_DRAG_TEST").is_some() {
+            later(0.5, setside::drag_test);
+        }
         // `SKYSHOT_SETTINGS_LIVE_TEST=1`: the live preview beside Settings (setside.rs `test`).
         if test_env("SKYSHOT_SETTINGS_LIVE_TEST").is_some() {
             later(1.0, setside::test);

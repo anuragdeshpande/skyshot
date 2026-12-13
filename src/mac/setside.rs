@@ -38,6 +38,9 @@ pub struct Side {
     w: f32,
     /// On screen, as a child of the Settings window.
     shown: bool,
+    /// Let go where it belongs on the other side or at another width: it slides back first,
+    /// and comes out again there (as on Windows: win/settings.rs `resit`).
+    resit: bool,
     /// How many columns of it showed and how solid it was, as last put on screen.
     put: Option<(i32, u8)>,
 }
@@ -69,10 +72,12 @@ pub struct Counts {
     pub drawn: u32,
     /// Pointer events from the preview's window (a real pointer on it ends a play).
     pub pointer: u32,
+    /// Times its window was made (each with a new picture of the screen for its glass).
+    pub made: u32,
 }
 
 thread_local! {
-    static COUNTS: Cell<Counts> = const { Cell::new(Counts { ticks: 0, busy: 0, own: 0, drawn: 0, pointer: 0 }) };
+    static COUNTS: Cell<Counts> = const { Cell::new(Counts { ticks: 0, busy: 0, own: 0, drawn: 0, pointer: 0, made: 0 }) };
 }
 
 /// Counts something for the test (`Counts`).
@@ -142,7 +147,8 @@ fn make(parent: &Surface, right: bool, w: f32) -> Option<Side> {
         .then(|| capture::capture_points(gx, py + M as f64, w as f64, H as f64))
         .flatten()
         .and_then(|(bw, bh, px)| glass::backdrop(&px, bw as usize, bh as usize, 0, 0, pw, ph));
-    Some(Side { surface, bd, right, w, shown: false, put: None })
+    count(|c| c.made += 1);
+    Some(Side { surface, bd, right, w, shown: false, resit: false, put: None })
 }
 
 impl Side {
@@ -231,12 +237,34 @@ impl Side {
 /// Whenever it is not there (another tab once it has slid back, no room beside the window,
 /// no window for it) nothing of it plays or is pointed at any more, it is off screen, and it
 /// asks for no frames.
-pub fn frame(side: &mut Option<Side>, parent: &Surface, view: &View, fade: f32) -> bool {
-    let want = setlive::LIVE_HERE && view.tab == LOOK_TAB;
-    let place = place(&parent.win);
+///
+/// While the Settings window is `dragging` the preview keeps its side and width and only goes
+/// with it (worked out anew for every point of a drag, it was made anew each time, with a new
+/// picture of the screen, and flickered). Let go where it belongs elsewhere, it slides back on
+/// its own side and comes out again on the new one. As on Windows (win/settings.rs
+/// `render_side`).
+pub fn frame(side: &mut Option<Side>, parent: &Surface, view: &View, fade: f32, dragging: bool) -> bool {
+    let mut want = setlive::LIVE_HERE && view.tab == LOOK_TAB;
+    let mut place = place(&parent.win);
+    let mut gone = false;
+    if let Some(sd) = side.as_mut() {
+        let kept = Some((sd.right, sd.w));
+        if dragging || sd.resit {
+            place = kept;
+        } else if place != kept && sd.shown {
+            sd.resit = true;
+            place = kept;
+        } else if place != kept {
+            gone = true;
+        }
+    }
     // (made anew where the window was moved to where another side or width is called for)
-    if side.as_ref().map(|sd| place != Some((sd.right, sd.w))).unwrap_or(false) {
+    if gone {
         *side = None;
+    }
+    let resit = side.as_ref().map(|sd| sd.resit).unwrap_or(false);
+    if resit {
+        want = false;
     }
     let s = parent.scale as f32;
     let out = setlive::shown(want && place.is_some());
@@ -265,6 +293,11 @@ pub fn frame(side: &mut Option<Side>, parent: &Surface, view: &View, fade: f32) 
         if let Some(sd) = side.as_mut().filter(|sd| sd.shown && !(want && place.is_some())) {
             sd.hide(parent);
         }
+    }
+    // (slid back for a new place: it is made there and slides out again at once)
+    if resit && !more {
+        *side = None;
+        return frame(side, parent, view, fade, dragging);
     }
     more
 }
@@ -387,6 +420,51 @@ fn why() -> String {
         crate::ui::preview::presets_moving(),
         setlive::animating(),
     )
+}
+
+/// For the drag test: the preview's side, width, whether it is on screen and on its way back
+/// for a new place.
+pub fn state(side: &Side) -> (bool, f32, bool, bool) {
+    (side.right, side.w, side.shown, side.resit)
+}
+
+/// `SKYSHOT_SIDE_DRAG_TEST=1`: Settings opened on Appearance with its preview out, then
+/// dragged 400 points to the right in steps of 16 (as a drag by its title moves it, the
+/// pointer left alone), to where the preview belongs on the left; then let go. The log says
+/// ("side drag: ...") how often the preview's window was made during the drag (it must not
+/// be: it keeps its side and width and goes with the window) and, once let go, how it slides
+/// back on the right and comes out on the left (made once more). Then Skyshot quits.
+pub fn drag_test() {
+    use super::{later, log, settings};
+    settings::open(Some(LOOK_TAB));
+    later(1.2, || {
+        log(&format!("side drag: before: {:?}", settings::test_side_state()));
+        let _ = counted();
+        fn step(n: u32) {
+            if n < 25 {
+                settings::test_drag_step(16.0, true);
+                if n % 6 == 0 {
+                    log(&format!("side drag: step {n}: {:?}", settings::test_side_state()));
+                }
+                super::later(0.016, move || step(n + 1));
+                return;
+            }
+            log(&format!("side drag: dragged; made during the drag {} (0 is right): {:?}", counted().made, settings::test_side_state()));
+            settings::test_drag_step(0.0, false);
+            fn watch(t: u32) {
+                log(&format!("side drag: {} ms after letting go: {:?}, made {}", t * 50, settings::test_side_state(), COUNTS.with(|c| c.get().made)));
+                if t < 16 {
+                    super::later(0.05, move || watch(t + 1));
+                }
+            }
+            watch(0);
+        }
+        step(0);
+    });
+    later(3.2, || {
+        settings::close();
+        super::quit();
+    });
 }
 
 /// `SKYSHOT_SETTINGS_LIVE_TEST=1`: Settings opened on Appearance, the preview beside it looked

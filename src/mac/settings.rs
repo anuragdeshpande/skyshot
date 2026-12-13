@@ -124,7 +124,7 @@ impl Win {
     /// The live preview's frame (setside.rs), and the frame timer kept running for exactly as
     /// long as either window has something moving.
     fn render_side(&mut self) {
-        self.side_moving = setside::frame(&mut self.side, &self.surface, &self.view, anim::ease_out(self.shown));
+        self.side_moving = setside::frame(&mut self.side, &self.surface, &self.view, anim::ease_out(self.shown), self.drag.is_some());
         let moving = self.own_moving || self.side_moving;
         if moving && !self.ticking {
             super::start_timer(super::Timer::SettingsFrame, 0.015);
@@ -460,7 +460,11 @@ pub fn event(ev: Ev) {
                 }
                 Act::None
             }
-            Ev::MouseUp(_, _) if w.drag.take().map(|((mx, my), _)| capture::mouse() != (mx, my)).unwrap_or(false) => Act::None,
+            Ev::MouseUp(_, _) if w.drag.take().map(|((mx, my), _)| capture::mouse() != (mx, my)).unwrap_or(false) => {
+                // (let go: the preview finds its place for where the window now stands)
+                w.render_side();
+                Act::None
+            }
             Ev::MouseMove(x, y) => {
                 let h = w.item_at(x, y);
                 if h != w.view.hover {
@@ -631,6 +635,28 @@ pub fn test_screen() -> Option<usize> {
 }
 
 /// For the live test: the window's buffer (px), its scale, and whether it has its glass.
+/// For the side drag test: the window moved `dx` points to the right as a drag by its title
+/// moves it (`dragging`), or let go (`dragging` false, nothing moved).
+pub fn test_drag_step(dx: f64, dragging: bool) {
+    WIN.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return };
+        let Some(w) = g.as_mut() else { return };
+        if dragging {
+            let frame: NSRect = unsafe { msg_send![&*w.surface.win, frame] };
+            w.drag = Some(((0.0, 0.0), frame.origin));
+            w.surface.shift(dx, 0.0);
+        } else {
+            w.drag = None;
+        }
+        w.render_side();
+    });
+}
+
+/// For the side drag test: the preview's side, width, on screen, sliding back for a new place.
+pub fn test_side_state() -> Option<(bool, f32, bool, bool)> {
+    WIN.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().and_then(|w| w.side.as_ref().map(setside::state))))
+}
+
 /// For the live test: the window's top (points from the top of the main screen) and how
 /// solid it is.
 pub fn test_place() -> Option<(f64, f64)> {
