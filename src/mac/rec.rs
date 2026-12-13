@@ -6,6 +6,7 @@ use super::capture::{self, Screen};
 use super::ffi::*;
 use super::surface::{Ev, Kind, Surface, LEVEL_FLOAT};
 use crate::output;
+use crate::ui::overlay::count::{self, Handoff};
 use crate::ui::recpill::{self, button_at, Button, PH, PM, PW};
 use block2::RcBlock;
 use objc2::rc::{Allocated, Retained};
@@ -19,6 +20,34 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const FPS: i32 = 30;
+
+/// How long the control takes to flow out of the countdown, and the frame to draw itself (s);
+/// with less motion both only fade in, in `INTRO_FADE`. As on Windows (win/rec.rs).
+const INTRO: f32 = 0.42;
+const INTRO_FRAME: f32 = 0.25;
+const INTRO_FADE: f32 = 0.16;
+/// How long the control takes to leave once the file is written, as the card comes in (s).
+const LEAVE: f32 = 0.16;
+
+/// The way from a countdown into a recording: since when, the countdown's shape and its middle
+/// (points on the screen), and how far round the area's edge the frame begins (the point
+/// nearest the countdown).
+struct Intro {
+    t0: Instant,
+    from: Handoff,
+    at: (f64, f64),
+    start: f32,
+}
+
+/// The control on its way out once the file is written: it shrinks a little into its own
+/// middle and fades (with less motion it only fades).
+struct Leaving {
+    pill: Surface,
+    scale: f32,
+    t0: Instant,
+    /// Begun by a countdown: the overlay comes back over its area once the control is gone.
+    back: Option<super::overlay::Again>,
+}
 
 #[link(name = "AVFoundation", kind = "framework")]
 extern "C" {
@@ -194,6 +223,11 @@ struct Rec {
     /// The area recorded (x, y, w, h in points): the recording's card flies in from there, as
     /// on Windows.
     area: [f64; 4],
+    /// Where the control stands (points, its window's top left corner).
+    pos: (f64, f64),
+    /// Started at the end of a countdown: the control flows out of the countdown's shape, from
+    /// its place to its own, while the red frame draws itself round the area.
+    intro: Option<Intro>,
     /// Held locked while recording: the installer of another copy sees it and leaves this one
     /// running (see `recording_elsewhere`).
     _busy: Option<std::fs::File>,
@@ -227,6 +261,12 @@ pub fn recording_elsewhere() -> bool {
 
 thread_local! {
     static REC: RefCell<Option<Rec>> = const { RefCell::new(None) };
+    static LEAVING: RefCell<Option<Leaving>> = const { RefCell::new(None) };
+}
+
+/// Less motion: macOS's Reduce motion (or the shared switch).
+fn reduced() -> bool {
+    crate::ui::anim::reduced() || super::settings::reduce_motion()
 }
 
 pub fn active() -> bool {
@@ -301,10 +341,21 @@ unsafe fn mp4_writer(path: &std::path::Path, w: i32, h: i32) -> Option<(Obj, Obj
 }
 
 /// Starts recording the rectangle (points on the screen), as an MP4 or as an animated GIF.
-pub fn start(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool) {
+pub fn start(x: f64, y: f64, w: f64, h: f64, scale: f64, gif: bool) {
+    start_from(x, y, w, h, scale, gif, None)
+}
+
+/// Starts recording the area (points on the screen). At the end of a countdown (`from`: its
+/// shape as it stood at zero, and its middle in points) the recording starts at once all the
+/// same, and what shows of it arrives from the countdown: the control flows out of the shape
+/// and travels to its place, and the frame draws itself round the area. Neither is in the
+/// recording. As on Windows (win/rec.rs `start_from`).
+pub fn start_from(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool, from: Option<(Handoff, (f64, f64))>) {
     if active() {
         return;
     }
+    // (a control still on its way out of the last recording goes at once)
+    leave_now();
     let Some(screen) = capture::screen_at(x + w / 2.0, y + h / 2.0) else { return };
     let k = screen.scale;
     // The film has the screen's own pixels; a GIF has one pixel to the point, or it gets huge.
@@ -405,11 +456,17 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool) {
     // A red frame just outside the recorded area; the mouse goes through it.
     let s = k as f32;
     let g = 4.0;
+    let arriving = from.is_some();
     let frame = Surface::new(Kind::Frame, x - g, y - g, w + 2.0 * g, h + 2.0 * g, k, LEVEL_FLOAT, false, false).map(|mut f| {
         let (lw, lh) = (f.w, f.h);
-        recpill::render_frame(&mut f.buf, lw, lh, (g * k).round() as i32, (w * k).round() as i32, (h * k).round() as i32, s);
+        // (arriving from a countdown it draws itself: `intro_frame`)
+        if !arriving {
+            recpill::render_frame(&mut f.buf, lw, lh, (g * k).round() as i32, (w * k).round() as i32, (h * k).round() as i32, s);
+        }
         f.click_through();
-        f.hide_from_capture();
+        if !super::filmed() {
+            f.hide_from_capture();
+        }
         f.show(false);
         f
     });
@@ -440,13 +497,71 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool) {
         crate::notify("Skyshot", "The recording could not be started.");
         return;
     };
-    pill.hide_from_capture();
-    let mut rec = Rec { shared, stream, _sink: sink, path, frame, pill, started: Instant::now(), scale: s, hover: None, stopping: false, again: None, area: [x, y, w, h], _busy: busy };
-    rec.render();
+    if !super::filmed() {
+        pill.hide_from_capture();
+    }
+    let intro = from.map(|(from, at)| Intro { t0: Instant::now(), from, at, start: count::box_near(x as f32, y as f32, w as f32, h as f32, at.0 as f32, at.1 as f32) });
+    let mut rec = Rec { shared, stream, _sink: sink, path, frame, pill, started: Instant::now(), scale: s, hover: None, stopping: false, again: None, area: [x, y, w, h], pos: (px, py), intro, _busy: busy };
+    if arriving {
+        rec.intro_frame();
+    } else {
+        rec.render();
+    }
     rec.pill.show(false);
     REC.with(|c| *c.borrow_mut() = Some(rec));
     crate::sound::play(crate::sound::Sound::RecordStart);
     super::start_timer(super::Timer::Rec, 0.25);
+    if arriving {
+        super::start_timer(super::Timer::RecFrame, 1.0 / 60.0);
+    }
+}
+
+/// The frames of the control's way in (from a countdown) and of its way out.
+pub fn frame() {
+    let arriving = REC.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(|r| !r.intro_frame())).unwrap_or(false));
+    let leaving = leave_frame();
+    if !arriving && !leaving {
+        super::stop_timer(super::Timer::RecFrame);
+    }
+}
+
+/// A control still on its way out goes at once (another recording begins). The overlay it
+/// was to bring back comes now.
+fn leave_now() {
+    if let Some(l) = LEAVING.with(|l| l.borrow_mut().take()) {
+        l.pill.close();
+        if let Some(a) = l.back {
+            super::later(0.1, move || super::overlay::open_again(a));
+        }
+    }
+}
+
+/// One frame of the control's way out; true while it is still leaving.
+fn leave_frame() -> bool {
+    let done = LEAVING.with(|l| {
+        let Ok(mut g) = l.try_borrow_mut() else { return false };
+        let Some(lv) = g.as_mut() else { return false };
+        let k = lv.t0.elapsed().as_secs_f32() / LEAVE;
+        if k >= 1.0 {
+            return true;
+        }
+        let (lw, lh, s) = (lv.pill.w, lv.pill.h, lv.scale);
+        let alpha = if reduced() {
+            // (less motion: the control as it stood, only fading)
+            recpill::render(&mut lv.pill.buf, lw, lh, s, 0, false, false, true, None);
+            ((1.0 - k) * 255.0) as u8
+        } else {
+            count::pill_leave(&mut lv.pill.buf, lw, lh, s, k, false)
+        };
+        lv.pill.invalidate(None);
+        lv.pill.set_alpha(alpha);
+        false
+    });
+    if done {
+        leave_now();
+        return false;
+    }
+    LEAVING.with(|l| l.try_borrow().map(|g| g.is_some()).unwrap_or(true))
 }
 
 /// The recording that runs was begun by a countdown (overlay.rs `count_frame`): once it is
@@ -521,34 +636,42 @@ pub fn stop() {
 
 /// The film is written (or not): tidy up and say where the file is.
 pub fn finished(ok: bool) {
-    let Some(mut rec) = REC.with(|c| c.borrow_mut().take()) else { return };
+    let Some(rec) = REC.with(|c| c.borrow_mut().take()) else { return };
     super::stop_timer(super::Timer::Rec);
-    rec.pill.close();
-    if let Some(f) = &rec.frame {
+    let Rec { frame, pill, scale, mut path, mut again, area, .. } = rec;
+    if let Some(f) = &frame {
         f.close();
     }
+    // The control leaves as the card comes in: it shrinks a little into its own middle and
+    // fades (with less motion it only fades). As on Windows (win/rec.rs `finish`).
+    leave_now();
+    LEAVING.with(|l| *l.borrow_mut() = Some(Leaving { pill, scale, t0: Instant::now(), back: None }));
+    super::start_timer(super::Timer::RecFrame, 1.0 / 60.0);
     if ok {
-        match output::ask_where_recording(std::mem::take(&mut rec.path)) {
+        match output::ask_where_recording(std::mem::take(&mut path)) {
             Some(path) => {
                 crate::config::count(crate::config::Counted::Recording);
                 crate::sound::play(crate::sound::Sound::RecordStop);
                 // (its card in the corner: its first picture, Trim, its folder, flying in from
                 // the area recorded)
-                super::fly::fly_from(rec.area);
+                super::fly::fly_from(area);
                 super::thumb::show_film("Recording saved", &path)
             }
             None => crate::notify("Recording discarded", ""),
         }
     } else {
-        let _ = std::fs::remove_file(&rec.path);
+        let _ = std::fs::remove_file(&path);
         crate::sound::play(crate::sound::Sound::Error);
         crate::notify("Recording stopped", "It could not be written. Try a smaller area, or free some disk space.");
     }
     // Begun by a countdown: the overlay comes back over its area, on a fresh picture taken
-    // once the control and the frame are off the screen (a moment for the window server to
-    // show the screen without them).
-    if let Some(a) = rec.again.take() {
-        super::later(0.15, move || super::overlay::open_again(a));
+    // once the control has left and the frame is off the screen (a moment for the window
+    // server to show the screen without them: `leave_now`).
+    if let Some(a) = again.take() {
+        LEAVING.with(|l| match l.borrow_mut().as_mut() {
+            Some(lv) => lv.back = Some(a),
+            None => super::later(0.15, move || super::overlay::open_again(a)),
+        });
     }
 }
 
@@ -640,7 +763,69 @@ pub fn event(kind: Kind, ev: Ev) {
 }
 
 impl Rec {
+    /// One frame of the way from the countdown into the recording; true once it is over and
+    /// the control and the frame stand as they always do. As on Windows (win/rec.rs).
+    fn intro_frame(&mut self) -> bool {
+        let Some(intro) = self.intro.as_ref() else { return true };
+        let t = intro.t0.elapsed().as_secs_f32();
+        let (from, at, start) = (intro.from, intro.at, intro.start);
+        let reduced = from.reduced || reduced();
+        let s = self.scale;
+        let k = t / if reduced { INTRO_FADE } else { INTRO };
+        let [_, _, w, h] = self.area;
+        let g = 4.0;
+        if k >= 1.0 || self.stopping {
+            self.intro = None;
+            if let Some(f) = self.frame.as_mut() {
+                let (lw, lh, fk) = (f.w, f.h, f.scale);
+                recpill::render_frame(&mut f.buf, lw, lh, (g * fk).round() as i32, (w * fk).round() as i32, (h * fk).round() as i32, s);
+                f.set_alpha(255);
+                f.invalidate(None);
+            }
+            let (pw, ph) = (self.pill.w as f64 / self.pill.scale, self.pill.h as f64 / self.pill.scale);
+            self.pill.resize(self.pos.0, self.pos.1, pw, ph);
+            self.pill.set_alpha(255);
+            self.render();
+            return true;
+        }
+        // The control: out of the countdown's shape, from its place to the control's own.
+        let (lw, lh) = (self.pill.w, self.pill.h);
+        let from = Handoff { reduced, ..from };
+        count::pill_morph(&mut self.pill.buf, lw, lh, s, k, &from);
+        let e = if reduced { 1.0 } else { crate::ui::anim::ease_in_out(k) as f64 };
+        let (pw, ph) = (lw as f64 / self.pill.scale, lh as f64 / self.pill.scale);
+        let (fx, fy) = (at.0 - pw / 2.0, at.1 - ph / 2.0);
+        let (px, py) = (fx + (self.pos.0 - fx) * e, fy + (self.pos.1 - fy) * e);
+        // (on whole pixels, as Windows has it)
+        let ks = self.pill.scale;
+        self.pill.resize((px * ks).round() / ks, (py * ks).round() / ks, pw, ph);
+        self.pill.invalidate(None);
+        // The frame: it draws itself round the area from the point nearest the countdown
+        // (with less motion it fades in whole).
+        if let Some(f) = self.frame.as_mut() {
+            let (fw, fh, fk) = (f.w, f.h, f.scale);
+            let (run, alpha) = if reduced { (1.0, (k * 255.0) as u8) } else { (crate::ui::anim::ease_out((t / INTRO_FRAME).min(1.0)), 255) };
+            let gp = (g * fk).round() as f32;
+            let bw = (2.0 * s).round().max(2.0);
+            f.buf.fill(0);
+            if let Some(mut pm) = tiny_skia::PixmapMut::from_bytes(&mut f.buf, fw as u32, fh as u32) {
+                count::box_run(&mut pm, gp, gp, (w * fk).round() as f32, (h * fk).round() as f32, bw, crate::draw::RED, 255, start, run);
+            }
+            f.set_alpha(alpha);
+            // (only its edges change: the area inside stays clear)
+            let gi = gp as i32 + 1;
+            for part in [(0, 0, fw, gi), (0, fh - gi, fw, fh), (0, 0, gi, fh), (fw - gi, 0, fw, fh)] {
+                f.invalidate(Some(part));
+            }
+        }
+        false
+    }
+
     fn render(&mut self) {
+        // (still arriving from a countdown: that draws it)
+        if self.intro.is_some() && !self.stopping {
+            return;
+        }
         let (lw, lh) = (self.pill.w, self.pill.h);
         // The clock counts recorded time only.
         let (secs, paused) = self.shared.lock().map(|s| (s.now().as_secs(), s.pause_at.is_some())).unwrap_or((0, false));

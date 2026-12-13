@@ -59,6 +59,9 @@ thread_local! {
     /// A recording that a countdown started: handed from `count_frame` to `perform`, and on
     /// to the recording.
     static AGAIN: std::cell::Cell<Option<Again>> = const { std::cell::Cell::new(None) };
+    /// The countdown's small shape at zero, with its middle in points on the screen: the
+    /// recording's control flows out of it (as on Windows, `count_handoff`).
+    static HANDOFF: std::cell::Cell<Option<(crate::ui::overlay::count::Handoff, (f64, f64))>> = const { std::cell::Cell::new(None) };
 }
 
 /// For the live test: how many times an area was taken again (by a countdown or "now").
@@ -120,6 +123,7 @@ pub fn open_again(a: Again) {
 }
 
 fn open_with(video: bool, again: Option<Again>) {
+    super::settings::sync_motion();
     if is_open() || super::rec::active() || super::scroll::active() {
         return;
     }
@@ -794,6 +798,8 @@ impl Host {
                 crate::sound::play(crate::sound::Sound::Shutter);
             }
             Step::Start(act) => {
+                let (sc, k) = (self.screen, self.screen.scale);
+                HANDOFF.with(|h| h.set(self.ov.count_handoff().map(|f| (f, (sc.x + (f.x - self.ov.shot.x) as f64 / k, sc.y + (f.y - self.ov.shot.y) as f64 / k)))));
                 let ov = &self.ov;
                 AGAIN.with(|a| a.set(ov.sel.map(|area| Again { area, screen: self.screen.id, kind: ov.ring_kind, video: ov.video })));
                 self.count = None;
@@ -983,6 +989,7 @@ fn perform(act: Action) {
         Action::Record | Action::Gif | Action::Scroll | Action::ScrollHand => {
             // (begun by a countdown: once saved, the overlay comes back over the area)
             let again = AGAIN.with(|a| a.take());
+            let from = HANDOFF.with(|h| h.take());
             let Some(host) = close() else { return };
             let Some(s) = host.ov.sel else { return };
             // The selection in points on the screen.
@@ -993,7 +1000,7 @@ fn perform(act: Action) {
             } else if act == Action::ScrollHand {
                 super::byhand::start(x, y, w, h, k);
             } else {
-                super::rec::start(x, y, w, h, k, act == Action::Gif);
+                super::rec::start_from(x, y, w, h, k, act == Action::Gif, from);
                 if let Some(a) = again {
                     super::rec::come_back(a);
                 }

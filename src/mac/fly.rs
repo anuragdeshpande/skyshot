@@ -107,7 +107,7 @@ impl Fly {
         surface.click_through();
         // (`SKYSHOT_FLIGHT_FILMED`, for a test only: left in captures, so that a film of the
         // screen shows what the eye sees of the flight)
-        let filmed = super::test_env("SKYSHOT_FLIGHT_FILMED").is_some();
+        let filmed = super::filmed();
         if !filmed {
             surface.hide_from_capture();
         }

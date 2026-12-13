@@ -30,6 +30,8 @@ struct Win {
     last: Instant,
     /// How far the window has faded in, 0 to 1.
     shown: f32,
+    /// How far down (points) the window stands while it rises into place as it fades in.
+    risen: f64,
     /// The picture before the tab changed, and how far the new one has come over it.
     old: Option<Vec<u8>>,
     cross: f32,
@@ -98,6 +100,12 @@ impl Win {
         unsafe {
             let _: () = msg_send![&*self.surface.win, setAlphaValue: anim::ease_out(self.shown) as f64];
         }
+        // (it rises 10 points into place as it fades in, as on Windows)
+        let rise = (1.0 - anim::ease_out(self.shown) as f64) * 10.0;
+        if (rise - self.risen).abs() > 0.01 {
+            self.surface.shift(0.0, rise - self.risen);
+            self.risen = rise;
+        }
         self.surface.invalidate(None);
         self.own_moving = moving;
         self.render_side();
@@ -155,6 +163,12 @@ pub fn is_open() -> bool {
 }
 
 /// Whether macOS is set to show less motion (Accessibility > Display > Reduce motion).
+/// Tells the shared motion (`anim::reduced`) whether macOS's Reduce motion is on, as Windows
+/// tells it the system's animation setting: asked again whenever a window that moves opens.
+pub fn sync_motion() {
+    crate::ui::anim::set_reduced(reduce_motion());
+}
+
 pub fn reduce_motion() -> bool {
     unsafe {
         let ws: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
@@ -165,6 +179,7 @@ pub fn reduce_motion() -> bool {
 /// Opens the window in the middle of the screen the pointer is on, on `tab` (or the one it was
 /// last on). Open already, it comes to the front.
 pub fn open(tab: Option<usize>) {
+    sync_motion();
     if is_open() {
         WIN.with(|c| {
             if let Ok(mut g) = c.try_borrow_mut() {
@@ -194,7 +209,7 @@ pub fn open(tab: Option<usize>) {
     let tab = tab.unwrap_or_else(|| LAST_TAB.with(|t| t.get())).min(TABS.len() - 1);
     let view = View { tab, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0, focus: None };
     let shown = if anim::reduced() { 1.0 } else { 0.0 };
-    let mut w = Win { surface, bd, s, view, last: Instant::now(), shown, old: None, cross: 1.0, ticking: false, own_moving: false, side_moving: false, side: None, drag: None, sliding: false };
+    let mut w = Win { surface, bd, s, view, last: Instant::now(), shown, risen: 0.0, old: None, cross: 1.0, ticking: false, own_moving: false, side_moving: false, side: None, drag: None, sliding: false };
     w.render();
     w.surface.show(true);
     // (the live preview, when it opens on Appearance: put beside it now that it is on screen)
@@ -616,6 +631,12 @@ pub fn test_screen() -> Option<usize> {
 }
 
 /// For the live test: the window's buffer (px), its scale, and whether it has its glass.
+/// For the live test: the window's top (points from the top of the main screen) and how
+/// solid it is.
+pub fn test_place() -> Option<(f64, f64)> {
+    WIN.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|w| (super::fly::frame_of(&w.surface)[1], unsafe { objc2::msg_send![&*w.surface.win, alphaValue] }))))
+}
+
 pub fn test_size() -> Option<(i32, i32, f32, bool)> {
     WIN.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|w| (w.surface.w, w.surface.h, w.s, w.bd.is_some()))))
 }

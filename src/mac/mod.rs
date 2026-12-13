@@ -82,6 +82,13 @@ pub fn test_mode() -> bool {
 }
 
 /// A test switch's value, in test mode only.
+/// For a test only (`SKYSHOT_FILMED=1`, or `SKYSHOT_FLIGHT_FILMED=1`): Skyshot's moving
+/// windows (the card's flying picture, the recording's control and frame) are left in screen
+/// captures, so that a film of the screen shows what the eye sees of their motion.
+pub fn filmed() -> bool {
+    test_env("SKYSHOT_FILMED").is_some() || test_env("SKYSHOT_FLIGHT_FILMED").is_some()
+}
+
 pub fn test_env(name: &str) -> Option<String> {
     if test_mode() {
         std::env::var(name).ok()
@@ -124,6 +131,8 @@ pub enum Timer {
     Probe,
     /// The control of a whole page scrolled by hand (byhand.rs).
     Hand,
+    /// The recording control's frames on its way in from a countdown and on its way out.
+    RecFrame,
 }
 
 /// The frames counted by `Timer::Probe`.
@@ -165,6 +174,11 @@ define_class!(
         #[unsafe(method(recTick:))]
         fn rec_tick(&self, _t: Option<&AnyObject>) {
             rec::tick();
+        }
+
+        #[unsafe(method(recFrame:))]
+        fn rec_frame(&self, _t: Option<&AnyObject>) {
+            rec::frame();
         }
 
         #[unsafe(method(handFrame:))]
@@ -549,6 +563,7 @@ pub fn start_timer(which: Timer, secs: f64) {
         Timer::Print => sel!(printTick:),
         Timer::Probe => sel!(probeTick:),
         Timer::Hand => sel!(handFrame:),
+        Timer::RecFrame => sel!(recFrame:),
     };
     // Frames (a timer of a frame's length or less) come with the screen's own refresh, as
     // often as it shows a new picture: 120 times a second on a ProMotion screen, 60 on most
@@ -1139,6 +1154,7 @@ pub fn start_in_place() {
     }
     add_status_item();
     let keys_ok = register_hotkeys();
+    settings::sync_motion();
     log(&format!("started; hotkeys registered: {keys_ok}; screen access: {}", capture::allowed()));
     if !keys_ok {
         later(0.5, || notify("A shortcut is taken", "Open Settings → Shortcuts to choose a new shortcut."));
@@ -1322,6 +1338,30 @@ fn tests(args: &[String]) {
                 }
                 quit();
             });
+        }
+        // `SKYSHOT_RISE_TEST=1`: Settings, then the welcome, opened; every 20 ms of their first
+        // 300 the log says where each window's top is and how solid it is (they fade in and
+        // rise 10 points into place in 160 ms, as on Windows).
+        if test_env("SKYSHOT_RISE_TEST").is_some() {
+            fn watch(name: &'static str, place: fn() -> Option<(f64, f64)>, t0: std::time::Instant, n: u32) {
+                if n > 15 {
+                    return;
+                }
+                if let Some((y, a)) = place() {
+                    log(&format!("rise test: {name} at {} ms: top {y:.1}, alpha {a:.2}", t0.elapsed().as_millis()));
+                }
+                later(0.02, move || watch(name, place, t0, n + 1));
+            }
+            later(0.5, || {
+                settings::open(Some(0));
+                watch("settings", settings::test_place, std::time::Instant::now(), 0);
+            });
+            later(1.5, || {
+                settings::close();
+                welcome::open(0);
+                watch("welcome", welcome::test_place, std::time::Instant::now(), 0);
+            });
+            later(2.5, quit);
         }
         // `SKYSHOT_RESCALE_TEST=1`: Settings, the history and the welcome told that their screen
         // now has another scale (as when one is dragged to another screen), then the one before;

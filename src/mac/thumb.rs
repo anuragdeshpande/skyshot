@@ -102,6 +102,7 @@ pub fn show_film(label: &str, path: &Path) {
 
 fn show_of(img: Image, k: f64, label: &str, card: Card, file: Option<PathBuf>, clear: bool) {
     let made = Instant::now();
+    super::settings::sync_motion();
     close();
     super::toast::close();
     // (said just before, for this card only)

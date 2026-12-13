@@ -520,6 +520,15 @@ impl Surface {
         true
     }
 
+    /// Moves the window by (dx, dy) points (dy down), wherever it is: a window that rises as it
+    /// fades in, even one the user has dragged meanwhile.
+    pub fn shift(&self, dx: f64, dy: f64) {
+        unsafe {
+            let f: NSRect = msg_send![&*self.win, frame];
+            let _: () = msg_send![&*self.win, setFrameOrigin: NSPoint::new(f.origin.x + dx, f.origin.y - dy)];
+        }
+    }
+
     /// Puts the window at (x, y), `w` x `h` points (from the top-left of the main screen), with
     /// a buffer of that size; what it shows is drawn again by the caller.
     pub fn resize(&mut self, x: f64, y: f64, w: f64, h: f64) {
