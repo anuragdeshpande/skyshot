@@ -624,15 +624,21 @@ fn settings(path: &str, s: f32) {
     setlive::draw(&mut side, sw, sh, s, true, setlive::WIDE, hh, sbd.as_ref());
     setlive::point(o, s);
     let mut t = 0;
+    // (how long each frame of the play took to draw: said on stderr)
+    let (mut n, mut sum, mut most) = (0u32, 0.0f64, 0.0f64);
     loop {
         crate::ui::anim::set_film_time(Some(3_000_000 + t * 1000));
+        let t0 = std::time::Instant::now();
         setlive::draw(&mut side, sw, sh, s, true, setlive::WIDE, hh, sbd.as_ref());
+        let took = t0.elapsed().as_secs_f64() * 1000.0;
+        (n, sum, most) = (n + 1, sum + took, most.max(took));
         if t >= ms {
             break;
         }
         t = (t + 8).min(ms);
     }
     crate::ui::anim::set_film_time(None);
+    eprintln!("live preview: {n} frames drawn, {:.2} ms each on average, {most:.2} ms at most", sum / n.max(1) as f64);
     // (both windows on one sheet, the preview where it stands beside the other)
     let mut both = vec![0u8; (cw * wh * 4) as usize];
     for y in 0..wh {
