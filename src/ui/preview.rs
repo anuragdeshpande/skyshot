@@ -487,16 +487,26 @@ mod tests {
     #[test]
     fn a_moving_picture_comes_to_rest() {
         let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let k = key(radial::Look::default());
         for which in 0..3 {
-            // (nothing glides, and it began long ago: every part of its motion is over)
-            let (ov, from, to) = build(which, k, false);
-            let frame = vec![0u8; ov.shot.px.len()];
-            let mut l = Live { which, key: k, ov, frame, since: Instant::now() - std::time::Duration::from_secs_f32(WAIT + TRAVEL + REST + 1.0), from, to };
-            let (pic, done) = step(&mut l, 1.0);
-            assert_eq!(l.ov.mouse, to);
-            assert!(done, "picture {which} rests");
-            assert!(differ(&pic.unwrap(), &still(which, k, 1.0).unwrap()) < 0.01, "picture {which} ends as its finished one");
+            // (the theme is everyone's: what was drawn while another test changed it is drawn
+            // again)
+            for attempt in 0..8 {
+                let th = crate::draw::theme();
+                let k = key(radial::Look::default());
+                // (nothing glides, and it began long ago: every part of its motion is over)
+                let (ov, from, to) = build(which, k, false);
+                let frame = vec![0u8; ov.shot.px.len()];
+                let mut l = Live { which, key: k, ov, frame, since: Instant::now() - std::time::Duration::from_secs_f32(WAIT + TRAVEL + REST + 1.0), from, to };
+                let (pic, done) = step(&mut l, 1.0);
+                let finished = still(which, k, 1.0).unwrap();
+                if crate::draw::theme() != th && attempt < 7 {
+                    continue;
+                }
+                assert_eq!(l.ov.mouse, to);
+                assert!(done, "picture {which} rests");
+                assert!(differ(&pic.unwrap(), &finished) < 0.01, "picture {which} ends as its finished one");
+                break;
+            }
         }
     }
 
