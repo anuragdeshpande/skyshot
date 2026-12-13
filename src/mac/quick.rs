@@ -13,6 +13,8 @@ use objc2_foundation::NSRect;
 
 /// The last area chosen in the overlay, taken again on the screen the pointer is on.
 pub fn repeat_area() {
+    // (a cancelled capture still fading away goes first: it is not to be in the picture)
+    super::overlay::end_leave();
     if !super::ensure_allowed() {
         return;
     }
@@ -51,6 +53,8 @@ pub fn repeat_area() {
 
 /// The window in front (of the app in front, not Skyshot), as it is on the screen.
 pub fn active_window() {
+    // (a cancelled capture still fading away goes first: it is not to be in the picture)
+    super::overlay::end_leave();
     if !super::ensure_allowed() {
         return;
     }

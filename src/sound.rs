@@ -70,6 +70,10 @@ impl Sound {
 pub fn play(s: Sound) {
     #[cfg(test)]
     ASKED.with(|a| a.borrow_mut().push(s));
+    // (a live test hears nothing: it reads what was asked for instead)
+    if crate::test_mode() {
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(s);
+    }
     if !allowed(|| crate::config::get().sounds, cfg!(test) || crate::test_mode(), selftest()) {
         return;
     }
@@ -93,6 +97,15 @@ pub fn warm() {
 thread_local! {
     /// For the tests: every sound asked for on this thread, heard or not.
     static ASKED: std::cell::RefCell<Vec<Sound>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// For the live tests (`SKYSHOT_TESTS=1`): every sound asked for, heard or not, in order.
+static LIVE: std::sync::Mutex<Vec<Sound>> = std::sync::Mutex::new(Vec::new());
+
+/// For the live tests: the sounds asked for since the last look (src/mac/counttest.rs).
+#[cfg_attr(windows, allow(dead_code))]
+pub fn asked_live() -> Vec<Sound> {
+    std::mem::take(&mut *LIVE.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// For the tests: the sounds asked for on this thread since the last look, and none kept.

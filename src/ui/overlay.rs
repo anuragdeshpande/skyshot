@@ -4335,7 +4335,6 @@ impl Overlay {
     /// False: nothing moves here (less motion was asked for, the window gives no frames, a
     /// countdown runs), and the window closes at once, as it always did. Only for a capture
     /// that was cancelled: whatever does something (Copy, Save, Pin, a recording) closes at once.
-    #[cfg_attr(not(windows), allow(dead_code))] // (the Mac's window does not ask yet)
     pub fn leave(&mut self) -> bool {
         if self.leaving.is_some() {
             return true;
@@ -4373,14 +4372,12 @@ impl Overlay {
 
     /// How much of the overlay's window shows while it leaves, 1 to 0: slowly at first, then
     /// faster, as things do that go. (1 while it is not leaving.)
-    #[cfg_attr(not(windows), allow(dead_code))] // (the Mac's window does not ask yet)
     pub fn leave_veil(&self) -> f32 {
         let q = self.leave_q();
         1.0 - q * q
     }
 
     /// It has left: the window closes now.
-    #[cfg_attr(not(windows), allow(dead_code))] // (the Mac's window does not ask yet)
     pub fn left(&self) -> bool {
         self.leaving.is_some() && self.leave_q() >= 1.0
     }

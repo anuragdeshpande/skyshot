@@ -28,28 +28,69 @@ struct Host {
     ticking: bool,
     /// A button went down in the overlay and has not been let go: a drag may be going on.
     held: bool,
+    /// The windows of a countdown while it runs (ui/count.rs).
+    count: Option<CountWin>,
+    /// The capture was cancelled and its window fades away (`Host::leave`): nothing is open
+    /// any more as far as anyone else can tell (`is_open`).
+    leaving: bool,
+}
+
+/// A countdown's windows: the one with its shape, which alone takes a click, then the four
+/// thin ones along the area's edges; whether the overlay's own window is off the screen
+/// meanwhile.
+struct CountWin {
+    panes: Vec<super::count::Pane>,
+    hidden: bool,
+}
+
+/// Where a recording that a countdown started came from: its area (the overlay's pixels on
+/// that screen), the screen, the menu, and whether the overlay was opened for video. Once the
+/// recording is saved the overlay comes back over it (`open_again`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Again {
+    pub area: R,
+    pub screen: u32,
+    pub kind: Option<crate::ui::overlay::radial::Kind>,
+    pub video: bool,
 }
 
 thread_local! {
     static OV: RefCell<Option<Host>> = const { RefCell::new(None) };
+    /// A recording that a countdown started: handed from `count_frame` to `perform`, and on
+    /// to the recording.
+    static AGAIN: std::cell::Cell<Option<Again>> = const { std::cell::Cell::new(None) };
 }
 
+/// For the live test: how many times an area was taken again (by a countdown or "now").
+static RETAKES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether the overlay is open. Not while it leaves (`Host::leave`): it is on its way out, and
+/// a new capture closes it at once.
 pub fn is_open() -> bool {
-    OV.with(|o| o.try_borrow().map(|g| g.is_some()).unwrap_or(true))
+    OV.with(|o| o.try_borrow().map(|g| g.as_ref().is_some_and(|h| !h.leaving)).unwrap_or(true))
 }
 
 /// The whole screen the mouse is on, as a shot in pixels, with that screen.
 pub fn grab_screen() -> Option<(Shot, Screen)> {
     let (mx, my) = capture::mouse();
-    let screen = capture::screen_at(mx, my)?;
-    // With "Capture the cursor in screenshots" on, the screen is taken through a filter that
-    // draws the pointer; otherwise as a plain rectangle, which never has it (and is quicker).
-    let got = if config::get().capture_cursor { capture::capture_screen(&screen, true) } else { None };
-    let (w, h, px) = match got {
-        Some(g) => g,
-        None => capture::capture_points(screen.x, screen.y, screen.w, screen.h)?,
-    };
+    grab_screen_of(capture::screen_at(mx, my)?)
+}
+
+/// A whole screen as a shot in pixels, with that screen.
+fn grab_screen_of(screen: Screen) -> Option<(Shot, Screen)> {
+    let (w, h, px) = shoot_screen(&screen)?;
     Some((Shot { x: 0, y: 0, w, h, px }, Screen { scale: w as f64 / screen.w, ..screen }))
+}
+
+/// A picture of a whole screen. With "Capture the cursor in screenshots" on, it is taken
+/// through a filter that draws the pointer; otherwise as a plain rectangle, which never has it
+/// (and is quicker).
+fn shoot_screen(screen: &Screen) -> Option<(i32, i32, Vec<u8>)> {
+    let got = if config::get().capture_cursor { capture::capture_screen(screen, true) } else { None };
+    match got {
+        Some(g) => Some(g),
+        None => capture::capture_points(screen.x, screen.y, screen.w, screen.h),
+    }
 }
 
 /// Opens the overlay for a freeform area: every new area is drawn by hand around what is
@@ -68,18 +109,37 @@ pub fn open_text() {
 }
 
 pub fn open(video: bool) {
+    open_with(video, None);
+}
+
+/// The overlay comes back after a recording that a countdown started was saved: over a fresh
+/// picture of the same screen, the same area selected, the same menu opening on it as it
+/// always opens. Nothing happens, and nothing is said, when the screen cannot be taken.
+pub fn open_again(a: Again) {
+    open_with(a.video, Some(a));
+}
+
+fn open_with(video: bool, again: Option<Again>) {
     if is_open() || super::rec::active() || super::scroll::active() {
         return;
     }
+    // (a cancelled capture still fading away goes at once: a new one is asked for)
+    end_leave();
     if !super::ensure_allowed() {
         return;
     }
     let cfg = config::get();
     crate::ui::anim::set_reduced(super::settings::reduce_motion());
     let t0 = std::time::Instant::now();
-    let Some((shot, screen)) = grab_screen() else {
-        crate::sound::play(crate::sound::Sound::Error);
-        crate::notify("Skyshot", "The screen could not be captured.");
+    let grabbed = match again {
+        Some(a) => capture::screens().into_iter().find(|s| s.id == a.screen).and_then(grab_screen_of),
+        None => grab_screen(),
+    };
+    let Some((shot, screen)) = grabbed else {
+        if again.is_none() {
+            crate::sound::play(crate::sound::Sound::Error);
+            crate::notify("Skyshot", "The screen could not be captured.");
+        }
         return;
     };
     let t_capture = t0.elapsed();
@@ -88,7 +148,7 @@ pub fn open(video: bool) {
 
     let bounds = R { l: 0, t: 0, r: shot.w, b: shot.h };
     let mut sel = None;
-    if cfg.keep_selection {
+    if cfg.keep_selection && again.is_none() {
         if let Some([l, t, r, b]) = cfg.last_rect {
             let rc = R { l, t, r, b };
             if rc.l >= 0 && rc.t >= 0 && rc.r <= shot.w && rc.b <= shot.h && rc.w() > 2 && rc.h() > 2 {
@@ -103,6 +163,14 @@ pub fn open(video: bool) {
     let mut ov = Overlay::new(shot, scale, video, sel, wins, vec![bounds], cfg.arrow_color, cfg.arrow_width.clamp(1.0, crate::ui::overlay::SIZE_MAX));
     // (this window gives frames while the toolbar glides: see `frame`)
     ov.animate = true;
+    // (back after a recording: the same area, and the same menu opening on it)
+    if let Some(a) = again {
+        let rc = a.area;
+        if rc.l >= 0 && rc.t >= 0 && rc.r <= ov.shot.w && rc.b <= ov.shot.h && rc.w() > 2 && rc.h() > 2 {
+            (ov.ring_kind, ov.sel) = (a.kind, Some(rc));
+            ov.open_ring((rc.l + rc.r) / 2, (rc.t + rc.b) / 2);
+        }
+    }
     ov.compose(&mut surface.buf, bounds);
     ov.prev_ext = ov.extent();
     let t_compose = t0.elapsed();
@@ -112,7 +180,7 @@ pub fn open(video: bool) {
         msg_send![&*ws, frontmostApplication]
     };
     let cross = cross_cursor(scale);
-    OV.with(|o| *o.borrow_mut() = Some(Host { surface, ov, screen, wheel: 0.0, before, cross, dropper: None, ticking: false, held: false }));
+    OV.with(|o| *o.borrow_mut() = Some(Host { surface, ov, screen, wheel: 0.0, before, cross, dropper: None, ticking: false, held: false, count: None, leaving: false }));
     OV.with(|o| {
         if let Some(h) = o.borrow_mut().as_mut() {
             h.surface.show(true);
@@ -170,6 +238,8 @@ pub fn try_open_picture(img: output::Image) -> Result<(), (super::markup::Refuse
     if let Err(why) = can_open() {
         return Err((why, img));
     }
+    // (a cancelled capture still fading away goes at once)
+    end_leave();
     crate::ui::anim::set_reduced(super::settings::reduce_motion());
     let cfg = config::get();
     // The screen the pointer is on, as it is (never with the pointer drawn in it: it was on the
@@ -200,7 +270,7 @@ pub fn try_open_picture(img: output::Image) -> Result<(), (super::markup::Refuse
         msg_send![&*ws, frontmostApplication]
     };
     let cross = cross_cursor(scale);
-    OV.with(|o| *o.borrow_mut() = Some(Host { surface, ov, screen, wheel: 0.0, before, cross, dropper: None, ticking: false, held: false }));
+    OV.with(|o| *o.borrow_mut() = Some(Host { surface, ov, screen, wheel: 0.0, before, cross, dropper: None, ticking: false, held: false, count: None, leaving: false }));
     OV.with(|o| {
         if let Some(h) = o.borrow_mut().as_mut() {
             h.surface.show(true);
@@ -442,7 +512,11 @@ impl Host {
             Ev::Exited | Ev::ResignKey | Ev::Rescale(_) => Action::None,
         };
         self.invalidate();
-        self.set_cursor();
+        // (while the screen is live under a countdown, or the window leaves, the pointer is
+        // the other app's)
+        if !self.leaving && !self.ov.count_live() {
+            self.set_cursor();
+        }
         if self.ov.animating() && !self.ticking {
             super::start_timer(super::Timer::OverlayFrame, 0.015);
             self.ticking = true;
@@ -469,20 +543,333 @@ fn cmd_held() -> bool {
     flags & (1 << 20) != 0
 }
 
-/// One frame while the toolbar glides; the last one puts it in its place and stops the timer.
+/// One frame while something moves (the toolbar glides, a countdown runs, a cancelled
+/// capture leaves); the last one puts it in its place and stops the timer. What a countdown or
+/// a leaving asks for is done once the overlay is no longer held: at zero of a delayed
+/// recording the recording, and the close once a cancelled capture has left.
 pub fn frame() {
-    OV.with(|o| {
-        let Ok(mut g) = o.try_borrow_mut() else { return };
+    let act = OV.with(|o| {
+        let Ok(mut g) = o.try_borrow_mut() else { return Action::None };
         let Some(h) = g.as_mut() else {
             super::stop_timer(super::Timer::OverlayFrame);
-            return;
+            return Action::None;
         };
         let more = h.ov.animating();
         h.ov.tick();
+        let act = if h.leaving { h.leave_frame() } else { h.count_frame() };
         h.invalidate();
-        if !more {
+        if !more && !h.leaving && h.count.is_none() {
             super::stop_timer(super::Timer::OverlayFrame);
             h.ticking = false;
+        }
+        act
+    });
+    perform(act);
+}
+
+/// An event of a countdown's window (`Kind::Count`, 0 its shape): its picture drawn, or a
+/// click on its shape, which cancels the countdown, and the overlay is back over the old
+/// picture.
+pub fn count_event(i: u8, ev: Ev) {
+    if let Ev::Draw(dirty) = ev {
+        OV.with(|o| {
+            if let Ok(g) = o.try_borrow() {
+                if let Some(p) = g.as_ref().and_then(|h| h.count.as_ref()).and_then(|c| c.panes.get(i as usize)) {
+                    p.blit(dirty);
+                }
+            }
+        });
+        return;
+    }
+    let Ev::MouseUp(x, y) = ev else { return };
+    if i != 0 {
+        return;
+    }
+    OV.with(|o| {
+        let Ok(mut g) = o.try_borrow_mut() else { return };
+        let Some(h) = g.as_mut() else { return };
+        let Some(at) = h.count.as_ref().and_then(|c| c.panes.first()).and_then(|p| p.at) else { return };
+        if h.ov.count_click(at.l + x, at.t + y) {
+            super::log("countdown: cancelled by a click on it");
+            h.count_restore();
+        }
+    });
+}
+
+impl Host {
+    /// Sets how solid the overlay's window is, 0 to 1.
+    fn set_alpha(&self, a: f32) {
+        unsafe {
+            let _: () = msg_send![&*self.surface.win, setAlphaValue: a.clamp(0.0, 1.0) as f64];
+        }
+    }
+
+    /// Whether the overlay's window lets the mouse through to what is under it.
+    fn pass_mouse(&self, through: bool) {
+        unsafe {
+            let _: () = msg_send![&*self.surface.win, setIgnoresMouseEvents: through];
+        }
+    }
+
+    /// The overlay's window gives up the keyboard and may not take it back by itself: the app
+    /// that had it before the overlay opened has it again (or, when that was Skyshot itself or
+    /// is not known, whatever macOS gives it to).
+    fn give_keys_away(&mut self) {
+        self.held = false;
+        self.surface.allow_keys(false);
+        unsafe {
+            let me: Retained<AnyObject> = msg_send![class!(NSRunningApplication), currentApplication];
+            let other = self.before.as_ref().filter(|b| {
+                let same: bool = msg_send![&***b, isEqual: &*me];
+                !same
+            });
+            match other {
+                Some(app) => {
+                    let _: bool = msg_send![&**app, activateWithOptions: 0usize];
+                }
+                None => {
+                    let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
+                    let _: () = msg_send![&*app, deactivate];
+                }
+            }
+            let arrow: Retained<AnyObject> = msg_send![class!(NSCursor), arrowCursor];
+            let _: () = msg_send![&*arrow, set];
+        }
+    }
+
+    /// The frames go on (`frame`) while something moves.
+    fn keep_ticking(&mut self) {
+        if !self.ticking {
+            super::start_timer(super::Timer::OverlayFrame, 0.015);
+            self.ticking = true;
+        }
+    }
+
+    /// A countdown has begun: its windows are made, and the overlay's own window starts to
+    /// fade away, lets the mouse through and gives the keyboard back: the screen is live.
+    fn count_open(&mut self) {
+        if self.ov.count.is_none() || self.count.is_some() {
+            return;
+        }
+        let k = self.screen.scale;
+        let panes = (0..5u8).map(|i| super::count::Pane::new(i, k, true)).collect();
+        self.count = Some(CountWin { panes, hidden: false });
+        self.pass_mouse(true);
+        self.give_keys_away();
+        self.surface.invalidate(None);
+        self.count_show();
+        self.keep_ticking();
+    }
+
+    /// The overlay's window is back, with the keyboard: over the new picture, or the old one
+    /// after a cancel.
+    fn count_restore(&mut self) {
+        self.set_alpha(self.ov.count_veil());
+        self.pass_mouse(false);
+        self.surface.allow_keys(true);
+        // (on the screen again if it was taken off, in front, and with the keyboard)
+        self.surface.show(true);
+        self.surface.invalidate(None);
+        if let Some(c) = self.count.as_mut() {
+            c.hidden = false;
+            if let Some(p) = c.panes.first_mut() {
+                p.pass(true);
+            }
+        }
+        self.set_cursor();
+    }
+
+    /// The countdown is over: its windows go, and the overlay's is as it always is.
+    fn count_close(&mut self) {
+        let Some(c) = self.count.take() else { return };
+        drop(c);
+        self.set_alpha(1.0);
+        self.pass_mouse(false);
+        self.surface.allow_keys(true);
+        self.surface.invalidate(None);
+    }
+
+    /// Shows this frame of the countdown: how far the overlay's window has faded, the shape
+    /// (which takes a click only while the pointer is on it) and the area's edges.
+    fn count_show(&mut self) {
+        let Host { ov, count, surface, screen, .. } = self;
+        let Some(c) = count.as_mut() else { return };
+        let (veil, live) = (ov.count_veil(), ov.count_live());
+        unsafe {
+            let _: () = msg_send![&*surface.win, setAlphaValue: veil.clamp(0.0, 1.0) as f64];
+            // (gone: off the screen altogether, rather than an invisible window over everything)
+            if live && veil <= 0.004 && !c.hidden {
+                c.hidden = true;
+                let _: () = msg_send![&*surface.win, orderOut: std::ptr::null::<AnyObject>()];
+            }
+        }
+        // (the countdown's window hears no movement while the mouse goes through it: where
+        // the pointer is is asked every frame)
+        let (mx, my) = capture::mouse();
+        let k = screen.scale;
+        let (px, py) = (((mx - screen.x) * k).round() as i32, ((my - screen.y) * k).round() as i32);
+        ov.count_point(px, py);
+        let hot = ov.count_hot().map(|r| r.has(px, py)).unwrap_or(false);
+        let Some((main, strips)) = c.panes.split_first_mut() else { return };
+        main.pass(!hot);
+        match ov.count_pane() {
+            Some(r) => main.show(screen, r, |buf| ov.count_paint(buf)),
+            None => main.hide(),
+        }
+        match ov.count_strips() {
+            Some(rs) => {
+                for (i, (r, p)) in rs.into_iter().zip(strips.iter_mut()).enumerate() {
+                    p.show(screen, r, |buf| ov.count_paint_strip(i, buf));
+                }
+            }
+            None => strips.iter_mut().for_each(|p| p.hide()),
+        }
+    }
+
+    /// The overlay's screen as it is now, without any of Skyshot's windows (the overlay's own
+    /// is named to the capture as one to leave out, for that moment), and the windows on it:
+    /// for an area taken again (at zero of a countdown, and by "now").
+    fn take_again(&self) -> Option<(Shot, (Vec<R>, Vec<(R, f32)>))> {
+        let own = self.surface.number();
+        capture::keep_out(own as u32, true);
+        let got = shoot_screen(&self.screen);
+        capture::keep_out(own as u32, false);
+        let (w, h, px) = got?;
+        let found = windows_on_screen(&self.screen, own, R { l: 0, t: 0, r: w, b: h });
+        let wins = found.iter().map(|w| w.0).collect();
+        WIN_NUMBERS.with(|n| *n.borrow_mut() = found.into_iter().filter_map(|(r, n)| Some((r, n?))).collect());
+        // (how round a picked window's corners are is asked of it again when it goes out:
+        // `round_picked`)
+        Some((Shot { x: 0, y: 0, w, h, px }, (wins, Vec::new())))
+    }
+
+    /// The new picture is in the overlay: drawn whole into its window.
+    fn show_retaken(&mut self) {
+        let bounds = self.ov.bounds();
+        self.ov.compose(&mut self.surface.buf, bounds);
+        self.ov.prev_ext = self.ov.extent();
+        self.surface.invalidate(None);
+        RETAKES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// One frame of a countdown. What it returns is done once the overlay is no longer held:
+    /// at zero of a delayed recording, the recording. At zero of a delayed capture the menu
+    /// grows back over the new picture, and nothing more happens by itself.
+    fn count_frame(&mut self) -> Action {
+        use crate::ui::overlay::count::Step;
+        if self.count.is_none() {
+            return Action::None;
+        }
+        // (Esc does not cancel, as on Windows: the screen is live and the keys are the other
+        // app's while it counts, and Esc there closes a menu opened for the picture; a click on
+        // the countdown cancels)
+        match self.ov.count_tick() {
+            Step::Run => self.count_show(),
+            Step::Idle | Step::Done => self.count_close(),
+            Step::Shoot => {
+                // Zero: nothing of Skyshot is on the screen, and the screen is taken again.
+                if let Some(c) = self.count.as_mut() {
+                    c.panes.iter_mut().for_each(|p| p.hide());
+                }
+                let (shot, wins) = match self.take_again() {
+                    Some((s, w)) => (Some(s), Some(w)),
+                    None => (None, None),
+                };
+                if !self.ov.count_shot_with(shot, wins) {
+                    // (no picture, or one of another size: the old picture, the area and the
+                    // marks are kept, the menu grows back over them, and a note says so)
+                    self.count_restore();
+                    self.count_show();
+                    let (t, l) = crate::ui::overlay::count::RETAKE_FAILED;
+                    crate::sound::play(crate::sound::Sound::Error);
+                    crate::notify(t, l);
+                    return Action::None;
+                }
+                self.show_retaken();
+                // The menu grows back over the new picture (`Phase::Back`), as after a cancel,
+                // and the shutter says it was taken: nothing is saved or copied, the user goes
+                // on from there.
+                self.count_restore();
+                self.count_show();
+                crate::sound::play(crate::sound::Sound::Shutter);
+            }
+            Step::Start(act) => {
+                let ov = &self.ov;
+                AGAIN.with(|a| a.set(ov.sel.map(|area| Again { area, screen: self.screen.id, kind: ov.ring_kind, video: ov.video })));
+                self.count = None;
+                return act;
+            }
+        }
+        Action::None
+    }
+
+    /// The capture was cancelled: the window fades away while the overlay folds its menu back
+    /// (`Overlay::leave`). From now on it lets the mouse through to what is under it, hears
+    /// nothing, and the app that had the keyboard before has it back. False: nothing moves
+    /// (less motion asked for, a countdown), and it closes at once.
+    fn leave(&mut self) -> bool {
+        if self.count.is_some() || !self.ov.leave() {
+            return false;
+        }
+        self.leaving = true;
+        keep(&self.ov);
+        self.pass_mouse(true);
+        self.give_keys_away();
+        self.keep_ticking();
+        true
+    }
+
+    /// One frame of leaving: how much of the window shows now. `Action::Close` once it has
+    /// left.
+    fn leave_frame(&mut self) -> Action {
+        self.pass_mouse(true);
+        let key: bool = unsafe { msg_send![&*self.surface.win, isKeyWindow] };
+        if key {
+            self.give_keys_away();
+        }
+        self.set_alpha(self.ov.leave_veil());
+        if self.ov.left() {
+            Action::Close
+        } else {
+            Action::None
+        }
+    }
+}
+
+/// A capture was cancelled (`Action::Close`): its window fades away while the menu folds back
+/// (`Overlay::leave`, `Host::leave`), and goes when that is done; at once where nothing moves
+/// (less motion asked for, a countdown).
+fn cancel() {
+    // (Some(false): it is on its way out, and the frames go on until it has left)
+    let staying = OV.with(|o| o.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(|h| if h.leaving { !h.ov.left() } else { h.leave() })));
+    if staying != Some(true) {
+        close();
+    }
+}
+
+/// Ends the fading away of a cancelled capture at once: its window goes, and the screen has
+/// had a moment to be drawn without it, so that a picture taken next has nothing of it (a new
+/// capture was asked for: every way to take one calls this first).
+pub fn end_leave() {
+    let leaving = OV.with(|o| o.try_borrow().map(|g| g.as_ref().is_some_and(|h| h.leaving)).unwrap_or(false));
+    if leaving {
+        close();
+        unsafe {
+            let _: () = msg_send![class!(CATransaction), flush];
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+}
+
+/// Keeps what the next capture starts from: the colour, the size and the area.
+fn keep(ov: &Overlay) {
+    // (the place of a picture marked up again is not an area the user chose: `open_picture`)
+    let (color, width, rect) = (ov.color, ov.width, ov.sel.filter(|_| ov.laid.is_none()).map(|s| [s.l, s.t, s.r, s.b]));
+    config::update(|c| {
+        c.arrow_color = color;
+        c.arrow_width = width;
+        if rect.is_some() {
+            c.last_rect = rect;
         }
     });
 }
@@ -500,25 +887,20 @@ pub fn event(ev: Ev) {
 
 /// Takes the overlay off the screen and remembers its settings. Returns what it held.
 fn close() -> Option<Host> {
-    let host = OV.with(|o| o.try_borrow_mut().ok().and_then(|mut g| g.take()))?;
+    let mut host = OV.with(|o| o.try_borrow_mut().ok().and_then(|mut g| g.take()))?;
     // (a text reading still under way belongs to this picture, not to the next)
     OCR_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     super::stop_timer(super::Timer::OverlayFrame);
-    // (the place of a picture marked up again is not an area the user chose: `open_picture`)
-    let (color, width, rect) = (host.ov.color, host.ov.width, host.ov.sel.filter(|_| host.ov.laid.is_none()).map(|s| [s.l, s.t, s.r, s.b]));
-    config::update(|c| {
-        c.arrow_color = color;
-        c.arrow_width = width;
-        if rect.is_some() {
-            c.last_rect = rect;
-        }
-    });
+    keep(&host.ov);
+    // (a countdown's windows go with it)
+    host.count = None;
     host.surface.close();
     unsafe {
         let arrow: Retained<AnyObject> = msg_send![class!(NSCursor), arrowCursor];
         let _: () = msg_send![&*arrow, set];
-        // The keyboard goes back to the app that had it.
-        if let Some(app) = &host.before {
+        // The keyboard goes back to the app that had it (one that left gave it back as it
+        // began to leave, and the user may have gone on elsewhere since).
+        if let Some(app) = host.before.as_ref().filter(|_| !host.leaving) {
             let _: bool = msg_send![&**app, activateWithOptions: 0usize];
         }
     }
@@ -528,8 +910,40 @@ fn close() -> Option<Host> {
 fn perform(act: Action) {
     match act {
         Action::None => {}
-        // (never asked for on a Mac until its window can count down: ui::overlay::DELAYS)
-        Action::Count | Action::Retake => {}
+        Action::Count => OV.with(|o| {
+            if let Ok(mut g) = o.try_borrow_mut() {
+                if let Some(h) = g.as_mut() {
+                    h.count_open();
+                }
+            }
+        }),
+        Action::Retake => {
+            // "Now" under Delay capture: the screen is taken again without the overlay's window;
+            // the area and the marks stay as they are, the menu is back over the new picture
+            // and the shutter is heard, as at zero of a countdown. Nothing is saved or copied.
+            let taken = OV.with(|o| {
+                let Ok(mut g) = o.try_borrow_mut() else { return None };
+                let h = g.as_mut()?;
+                let ok = match h.take_again() {
+                    Some((shot, wins)) => h.ov.retake_with(shot, Some(wins)),
+                    None => false,
+                };
+                if ok {
+                    h.show_retaken();
+                }
+                Some(ok)
+            });
+            match taken {
+                Some(true) => crate::sound::play(crate::sound::Sound::Shutter),
+                Some(false) => {
+                    // (the old picture, the area and the marks stay; a note says so)
+                    let (t, l) = crate::ui::overlay::count::RETAKE_FAILED;
+                    crate::sound::play(crate::sound::Sound::Error);
+                    crate::notify(t, l);
+                }
+                None => {}
+            }
+        }
         // (never asked for on a Mac until its text reading is wired to it: ui::private::FINDS)
         Action::Private => {
             // The text is read from the screen as it was (as for copying text), on the same
@@ -565,10 +979,10 @@ fn perform(act: Action) {
                 crate::notify("Skyshot", "The print window could not be opened.");
             }
         }
-        Action::Close => {
-            close();
-        }
+        Action::Close => cancel(),
         Action::Record | Action::Gif | Action::Scroll | Action::ScrollHand => {
+            // (begun by a countdown: once saved, the overlay comes back over the area)
+            let again = AGAIN.with(|a| a.take());
             let Some(host) = close() else { return };
             let Some(s) = host.ov.sel else { return };
             // The selection in points on the screen.
@@ -580,6 +994,9 @@ fn perform(act: Action) {
                 super::byhand::start(x, y, w, h, k);
             } else {
                 super::rec::start(x, y, w, h, k, act == Action::Gif);
+                if let Some(a) = again {
+                    super::rec::come_back(a);
+                }
             }
         }
         Action::Copy => {
@@ -1735,4 +2152,128 @@ pub fn test_save() {
 /// For the save test: saves the selection as a PDF, as Cmd+P does.
 pub fn test_save_pdf() {
     perform(Action::SavePdf);
+}
+
+/// The overlay's window as the live tests see it (counttest.rs).
+#[derive(Debug)]
+pub struct WinState {
+    /// How solid it is, 0 to 1.
+    pub alpha: f64,
+    pub ignores_mouse: bool,
+    pub key: bool,
+    pub visible: bool,
+    pub number: isize,
+    pub leaving: bool,
+}
+
+/// For the live tests: the overlay's window, open or leaving (None when there is none).
+pub fn test_win() -> Option<WinState> {
+    OV.with(|o| {
+        let g = o.try_borrow().ok()?;
+        let h = g.as_ref()?;
+        let w = &h.surface.win;
+        unsafe {
+            Some(WinState {
+                alpha: msg_send![&**w, alphaValue],
+                ignores_mouse: msg_send![&**w, ignoresMouseEvents],
+                key: msg_send![&**w, isKeyWindow],
+                visible: msg_send![&**w, isVisible],
+                number: h.surface.number(),
+                leaving: h.leaving,
+            })
+        }
+    })
+}
+
+/// For the live tests: whether one of Skyshot's windows, by its number, is still on the screen.
+pub fn test_window_shown(number: isize) -> bool {
+    unsafe {
+        let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
+        let w: Option<Retained<AnyObject>> = msg_send![&*app, windowWithWindowNumber: number];
+        w.map(|w| msg_send![&*w, isVisible]).unwrap_or(false)
+    }
+}
+
+/// For the countdown test: an area chosen in the middle of the screen, as a drag does, with an
+/// arrow drawn in it when `marks`; a few pixels of the picture under it are made a colour no screen shows
+/// in that corner, so that a picture taken again is known by their being gone. Gives the area
+/// and how many marks it has.
+pub fn test_count_area(marks: bool) -> Option<(R, usize)> {
+    OV.with(|o| {
+        let mut g = o.try_borrow_mut().ok()?;
+        let h = g.as_mut()?;
+        let (w, hh) = (h.ov.shot.w, h.ov.shot.h);
+        let s = R { l: w / 4, t: hh / 4, r: w * 3 / 4, b: hh * 5 / 8 };
+        h.ov.mouse_move(s.l, s.t);
+        h.ov.lbutton_down(s.l, s.t);
+        h.ov.mouse_move(s.r, s.b);
+        let _ = h.ov.lbutton_up(s.r, s.b);
+        if marks {
+            h.ov.marks.push(crate::draw::Mark::Arrow(crate::draw::Arrow::new((s.l + 80) as f32, (s.t + 80) as f32, (s.l + 400) as f32, (s.t + 220) as f32, 0xff3b30, 5.0 * h.ov.scale)));
+        }
+        for px in h.ov.shot.px.chunks_exact_mut(4).take(4) {
+            px.copy_from_slice(&TEST_MARK);
+        }
+        h.ov.inval = Some(h.ov.bounds());
+        h.invalidate();
+        Some((h.ov.sel?, h.ov.marks.len()))
+    })
+}
+
+/// The colour `test_count_area` leaves in the picture's first pixels (BGRA).
+const TEST_MARK: [u8; 4] = [1, 2, 3, 255];
+
+/// For the countdown test: the area, how many marks there are, the menu, and whether the
+/// picture is still the one `test_count_area` marked (false: it was taken again).
+pub fn test_area() -> Option<(Option<R>, usize, Option<crate::ui::overlay::radial::Kind>, bool)> {
+    OV.with(|o| {
+        let g = o.try_borrow().ok()?;
+        let h = g.as_ref()?;
+        let marked = h.ov.shot.px.chunks_exact(4).take(4).all(|p| p == TEST_MARK);
+        Some((h.ov.sel, h.ov.marks.len(), h.ov.ring_kind, marked))
+    })
+}
+
+/// For the countdown test: a countdown of `secs` for `src` (Delay capture, Record, GIF), as a
+/// click on its seconds chip asks for it; whether it began.
+pub fn test_count_start(src: crate::ui::overlay::Btn, secs: u8) -> bool {
+    let began = OV.with(|o| o.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(|h| h.ov.count_start(src, secs))).unwrap_or(false));
+    if began {
+        perform(Action::Count);
+    }
+    began
+}
+
+/// For the countdown test: the countdown's phase and the seconds it shows, the overlay's
+/// window, and each of its own windows (`count::Pane::state`). None while nothing counts.
+#[allow(clippy::type_complexity)]
+pub fn test_count() -> Option<(crate::ui::overlay::count::Phase, u8, Vec<Option<(usize, bool, bool, bool, bool)>>)> {
+    OV.with(|o| {
+        let g = o.try_borrow().ok()?;
+        let h = g.as_ref()?;
+        let c = h.ov.count.as_ref()?;
+        let left = (c.vals().rem * c.secs as f32).ceil() as u8;
+        let panes = h.count.as_ref().map(|w| w.panes.iter().map(|p| p.state()).collect()).unwrap_or_default();
+        Some((c.phase, left, panes))
+    })
+}
+
+/// For the countdown test: a click in the middle of the countdown's shape, through its
+/// window's own events (as the system sends it). False when it showed nowhere to click.
+pub fn test_count_click() -> bool {
+    let at = OV.with(|o| {
+        let g = o.try_borrow().ok()?;
+        let h = g.as_ref()?;
+        let hot = h.ov.count_hot()?;
+        let pane = h.count.as_ref()?.panes.first()?.at?;
+        Some(((hot.l + hot.r) / 2 - pane.l, (hot.t + hot.b) / 2 - pane.t))
+    });
+    let Some((x, y)) = at else { return false };
+    count_event(0, Ev::MouseUp(x, y));
+    true
+}
+
+/// For the countdown test: how many times an area was taken again so far.
+pub fn test_retakes() -> u32 {
+    RETAKES.load(std::sync::atomic::Ordering::SeqCst)
 }
