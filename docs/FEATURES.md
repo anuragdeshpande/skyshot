@@ -11,6 +11,7 @@ by hand.
 
 | Feature | Where the code is | Windows | Mac |
 |---|---|---|---|
+| Shutter: a modern phone's soft, short "tsk" (a small click with a soft breath and a smaller "k" 32 ms later, in a hint of room; 110 ms, as loud as the other sounds) | src/sound.rs (`samples`, `hiss`, `room`, `finish`) | yes | yes (shared code) |
 | Countdown sounds: a self-timer's tick, the last one higher and longer (a clean 2 kHz beep each second; the last at 2.38 kHz and twice as long), as loud as the other sounds | src/sound.rs (`beep`, `samples`) | yes | yes (shared code) |
 | The toolbar's row of seconds matches the rings: "now" under Delay capture, Record and GIF is the same solid red dot (it was a camera, a video camera, a GIF badge), and the dot and the seconds have the same soft red glow breathing about once a second when pointed at or reached by the keys; none with less motion asked for. Tooltips, sizes and hit areas as they were | src/ui/overlay.rs (`draw_item`, `row_beat`), src/ui/radial.rs (`beat_glow`) | yes | yes (shared code; no Delay capture there yet) |
 | On the rings the seconds (3 s, 5 s, 10 s) pointed at, or reached by the keys, have the same soft red glow that breathes round the "now" dot, anew for each; none with less motion asked for | src/ui/radial.rs (`beat_glow`, `Ring::beat_on`, `Ring::pulse`) | yes | yes (shared code; no Delay capture there yet) |
