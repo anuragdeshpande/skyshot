@@ -609,6 +609,51 @@ mod tests {
         assert_eq!(n("ui/count.rs", "crate::sound::Sound::LastTick } else { crate::sound::Sound::Tick }"), 2);
     }
 
+    /// Three other pairs for a recording's start and stop, to choose from by ear (none is in
+    /// the program): `SKYSHOT_SOUNDS_DIR=folder cargo test --release record_pairs_to_files -- --ignored`.
+    #[test]
+    #[ignore]
+    fn record_pairs_to_files() {
+        // (a struck note: overtones as (times the pitch, how loud, ms to fall to a third))
+        fn tone(v: &mut [f32], start: f32, pitch: f32, partials: &[(f32, f32, f32)], attack: f32, level: f32) {
+            let from = at(start);
+            for (i, x) in v.iter_mut().enumerate().skip(from) {
+                let t = (i - from) as f32 / RATE as f32;
+                let sum: f32 = partials.iter().map(|&(times, loud, fall)| loud * (-t * 1000.0 / fall).exp() * (std::f32::consts::TAU * pitch * times * t).sin()).sum();
+                *x += level * rise(t * 1000.0, attack) * sum;
+            }
+        }
+        const BAR: &[(f32, f32, f32)] = &[(1.0, 1.0, 42.0), (2.0, 0.35, 26.0), (3.01, 0.14, 14.0)];
+        const GLASS: &[(f32, f32, f32)] = &[(1.0, 1.0, 48.0), (2.76, 0.22, 22.0), (5.4, 0.06, 9.0)];
+        let (d5, a5) = (587.33, 880.0);
+        let make = |ms: f32, f: &dyn Fn(&mut [f32])| {
+            let mut v = vec![0.0f32; at(ms)];
+            f(&mut v);
+            finish(v, -15.0, 0.0)
+        };
+        let pairs: [(&str, Vec<i16>); 6] = [
+            // A: two notes of a small struck bar, a fifth apart, the second softer.
+            ("a-start", make(260.0, &|v| { tone(v, 0.0, d5, BAR, 4.0, 1.0); tone(v, 85.0, a5, BAR, 4.0, 0.7) })),
+            ("a-stop", make(260.0, &|v| { tone(v, 0.0, a5, BAR, 4.0, 1.0); tone(v, 85.0, d5, BAR, 4.0, 0.7) })),
+            // B: a button: pressed (a soft click, a low warm tone under it), let go (the tone,
+            // then a softer, higher click).
+            ("b-start", make(200.0, &|v| { click(v, 1.0, 1500.0, 3.0, 200.0, 0.3, 0x3E21); glide(v, 3.0, 208.0, 220.0, 38.0, 5.0, 1.0); glide(v, 3.0, 416.0, 440.0, 22.0, 5.0, 0.2) })),
+            ("b-stop", make(220.0, &|v| { glide(v, 0.0, 220.0, 196.0, 34.0, 5.0, 1.0); glide(v, 0.0, 440.0, 392.0, 20.0, 5.0, 0.2); click(v, 105.0, 1900.0, 2.5, 240.0, 0.2, 0x3E21) })),
+            // C: one small glass bell, higher to begin, lower to end.
+            ("c-start", make(240.0, &|v| tone(v, 0.0, 1318.5, GLASS, 3.0, 1.0))),
+            ("c-stop", make(240.0, &|v| tone(v, 0.0, 880.0, GLASS, 3.0, 1.0))),
+        ];
+        let dir = std::path::PathBuf::from(std::env::var("SKYSHOT_SOUNDS_DIR").expect("SKYSHOT_SOUNDS_DIR: the folder to write to"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, v) in pairs {
+            let peak = v.iter().map(|x| x.unsigned_abs()).max().unwrap() as f32;
+            let tail = v[v.len() * 4 / 5..].iter().map(|x| x.unsigned_abs()).max().unwrap() as f32;
+            println!("{name}: {:.0} ms, peak {:.1} dB, last fifth {:.0} dB under it", v.len() as f32 * 1000.0 / RATE as f32, db(peak), -20.0 * (tail.max(1.0) / peak).log10());
+            assert_eq!((v[0], *v.last().unwrap()), (0, 0));
+            std::fs::write(dir.join(format!("{name}.wav")), wav_of(&v)).unwrap();
+        }
+    }
+
     /// For listening: `SKYSHOT_SOUNDS_DIR=folder cargo test --release sounds_to_files -- --ignored`
     /// writes every sound there as a WAV file.
     #[test]
