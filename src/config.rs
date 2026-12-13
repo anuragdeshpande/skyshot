@@ -914,6 +914,7 @@ mod tests {
             ("config.rs", "APPDATA", "the settings folder of a copy that is not portable"),
             ("win/setup.rs", "ProgramFiles", "where the installer puts the program"),
             ("win/setup.rs", "LOCALAPPDATA", "where versions before 1.0 installed themselves"),
+            ("win/oneocr.rs", "LOCALAPPDATA", "the copy of the Snipping Tool's text recognition (a portable copy's is in its folder)"),
             ("win/setup.rs", "ProgramData", "the Start menu entry of an installed copy"),
             ("win/setup.rs", "APPDATA", "an older Start menu entry, and the settings an uninstall removes"),
             ("win/files.rs", "USERPROFILE", "Pictures and Videos, where a copy that is not portable saves"),

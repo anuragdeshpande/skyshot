@@ -2044,10 +2044,11 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                 Item::Sharper => {
                     line(&mut pm, y);
                     row_light(&mut pm);
-                    // (on, with no such engine here: it says so)
-                    #[cfg(windows)]
+                    // (on, with no such engine here: it says so; not in the unit tests, whose
+                    // frames must not depend on what this PC has)
+                    #[cfg(all(windows, not(test)))]
                     let missing = v.knobs[SHARPER_SW] > 0.5 && !crate::win::oneocr::found();
-                    #[cfg(not(windows))]
+                    #[cfg(any(not(windows), test))]
                     let missing = false;
                     labels.push((SHARPER_TEXT.0.into(), x + 12.0, y + 5.0, Font::Body, soft()));
                     labels.push((if missing { SHARPER_TEXT.2 } else { SHARPER_TEXT.1 }.into(), x + 12.0, y + 24.0, Font::Small, muted()));

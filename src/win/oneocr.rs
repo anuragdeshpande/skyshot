@@ -1,8 +1,10 @@
 //! The sharper text recognition (Settings > Capture, off by default): OneOCR, the engine that
-//! comes with Windows 11's Snipping Tool (and its Photos app). Nothing of it is in Skyshot:
-//! its three files are used where they already are, in the Snipping Tool's (or Photos')
-//! installed package, found through the package API, or in a folder "oneocr" beside
-//! skyshot.exe (a portable copy: also in "Skyshot data") where the user keeps them.
+//! comes with Windows 11's Snipping Tool (and its Photos app). Nothing of it is in Skyshot.
+//! Its three files are used from a folder "oneocr" beside skyshot.exe where the user keeps
+//! them; else Skyshot copies them once from the Snipping Tool's (or Photos') installed package,
+//! found through the package API, into a folder of its own on this PC (Windows does not let a
+//! program load them inside the package), and again when the package was updated. They go
+//! nowhere else.
 //!
 //! Its functions are not documented: each is looked up by name and every answer checked.
 //! Whatever is missing or fails, Windows' own recognition (ocr.rs) reads instead.
@@ -266,25 +268,105 @@ fn note(line: &str) {
     }
 }
 
-/// The folders to look in, in order: the user's own, then the packages'.
-fn places() -> Vec<PathBuf> {
+/// The folders where the user keeps the files: beside skyshot.exe (and a test's own).
+fn own_places() -> Vec<PathBuf> {
     let mut at = Vec::new();
-    // (a test's own folder of the files)
     if let Some(d) = crate::test_env("SKYSHOT_ONEOCR_DIR") {
         at.push(PathBuf::from(d));
-    }
-    if let Some(d) = crate::config::portable() {
-        at.push(d.join(FOLDER));
     }
     if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
         at.push(d.join(FOLDER));
     }
+    at
+}
+
+/// The packages' folders that hold the files.
+fn sources() -> Vec<PathBuf> {
+    let mut at = Vec::new();
     for (family, sub) in PACKAGES {
         for p in package_paths(family) {
             at.push(if sub.is_empty() { p } else { p.join(sub) });
         }
     }
     at
+}
+
+/// Where Skyshot keeps its copy: a portable copy's "Skyshot data\oneocr" (where its user may
+/// also keep the files: then they are used as they are), else Skyshot\oneocr in this PC's
+/// local app data (a Store copy's is its package's own, where Windows puts it). In tests only
+/// where a test says.
+fn copy_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    return std::env::var_os("SKYSHOT_ONEOCR_COPY").map(PathBuf::from);
+    #[cfg(not(test))]
+    {
+        if crate::test_mode() {
+            return crate::test_env("SKYSHOT_ONEOCR_COPY").map(PathBuf::from);
+        }
+        if let Some(d) = crate::config::portable() {
+            return Some(d.join(FOLDER));
+        }
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+        local.is_absolute().then(|| local.join("Skyshot").join(FOLDER))
+    }
+}
+
+/// The folder the engine is loaded from: the user's own; else Skyshot's copy, made or brought
+/// up to date first.
+fn folder() -> Result<PathBuf, &'static str> {
+    if let Some(d) = folder_in(&own_places()) {
+        return Ok(d);
+    }
+    let dest = copy_dir().ok_or("it is not on this PC")?;
+    refresh(&dest, folder_in(&sources()).as_deref())?;
+    Ok(dest)
+}
+
+/// The file in Skyshot's copy that says where it came from and which files they were.
+pub const MARK: &str = "copied-by-skyshot.txt";
+
+/// Where the files of `src` came from and which they are (size and time of each).
+fn stamp(src: &Path) -> Option<String> {
+    let mut s = src.to_string_lossy().into_owned();
+    for f in FILES {
+        use std::os::windows::fs::MetadataExt;
+        let m = std::fs::metadata(src.join(f)).ok()?;
+        s += &format!("\n{f} {} {}", m.len(), m.last_write_time());
+    }
+    Some(s)
+}
+
+/// Brings Skyshot's copy in `dest` up to date with the package's files in `src` (None: none
+/// on this PC): copied when it is missing or they differ, each file under a name of its own
+/// first, then put in place; true when it copied. Files the user put there (no `MARK`) are
+/// never touched, and a copy kept stays when the package is gone.
+pub fn refresh(dest: &Path, src: Option<&Path>) -> Result<bool, &'static str> {
+    let have = FILES.iter().all(|f| dest.join(f).is_file());
+    let mark = std::fs::read_to_string(dest.join(MARK)).ok();
+    if have && mark.is_none() {
+        return Ok(false);
+    }
+    let Some(src) = src else {
+        return if have { Ok(false) } else { Err("it is not on this PC") };
+    };
+    let stamp = stamp(src).ok_or("its files cannot be read")?;
+    if have && mark.as_deref() == Some(stamp.as_str()) {
+        return Ok(false);
+    }
+    let part = |f: &str| dest.join(format!("{f}.part"));
+    let copied = std::fs::create_dir_all(dest).is_ok()
+        // (the folder is Skyshot's, and its copy not whole, until the end)
+        && crate::config::write_safely(&dest.join(MARK), b"copying")
+        && FILES.iter().all(|f| std::fs::copy(src.join(f), part(f)).is_ok())
+        && FILES.iter().all(|f| std::fs::rename(part(f), dest.join(f)).is_ok())
+        && crate::config::write_safely(&dest.join(MARK), stamp.as_bytes());
+    if !copied {
+        for f in FILES {
+            let _ = std::fs::remove_file(part(f));
+        }
+        return Err("it could not be copied");
+    }
+    Ok(true)
 }
 
 /// The first of `places` that holds all three files.
@@ -456,7 +538,7 @@ fn start(img: Option<Image>, quiet: bool) -> Option<Answer> {
 /// The engine loaded, the first time it is asked for: found or gone for good.
 fn ensure(s: &mut Slot) {
     if matches!(*s, Slot::Untried) {
-        *s = match folder_in(&places()).ok_or("it is not on this PC").and_then(|d| load(&d)) {
+        *s = match folder().and_then(|d| load(&d)) {
             Ok(e) => Slot::Ready(e),
             Err(why) => {
                 note(why);
@@ -530,6 +612,54 @@ mod tests {
         assert_eq!(load(&fake).err(), Some("it could not be loaded"));
         let _ = std::fs::remove_dir_all(short);
         let _ = std::fs::remove_dir_all(fake);
+    }
+
+    /// Skyshot's copy of a package's files (made-up folders, never the real package): made
+    /// whole the first time, with a note of where from; left alone while the files are the
+    /// same; made again when they changed (an updated package); kept when the package is gone;
+    /// never made of a package short of a file; and files the user put there are never touched.
+    #[test]
+    fn the_copy_is_made_once_and_again_when_the_package_changes() {
+        let src = temp("src");
+        let dest = temp("copy").join("oneocr");
+        for f in FILES {
+            std::fs::write(src.join(f), format!("{f} one")).unwrap();
+        }
+        assert_eq!(refresh(&dest, None), Err("it is not on this PC"));
+        assert_eq!(refresh(&dest, Some(&src)), Ok(true));
+        for f in FILES {
+            assert_eq!(std::fs::read_to_string(dest.join(f)).unwrap(), format!("{f} one"));
+            assert!(!dest.join(format!("{f}.part")).exists());
+        }
+        assert!(std::fs::read_to_string(dest.join(MARK)).unwrap().contains("oneocr.onemodel 19 "));
+        assert_eq!(folder_in(&[dest.clone()]), Some(dest.clone()));
+        assert_eq!(refresh(&dest, Some(&src)), Ok(false));
+        // (the package updated: another size)
+        std::fs::write(src.join(FILES[1]), "oneocr.onemodel two, larger").unwrap();
+        assert_eq!(refresh(&dest, Some(&src)), Ok(true));
+        assert_eq!(std::fs::read_to_string(dest.join(FILES[1])).unwrap(), "oneocr.onemodel two, larger");
+        assert_eq!(refresh(&dest, Some(&src)), Ok(false));
+        // (the package gone: the copy stays and is used)
+        assert_eq!(refresh(&dest, None), Ok(false));
+        // (a package short of a file: no copy, and nothing half made is trusted)
+        let short = temp("short-src");
+        std::fs::write(short.join(FILES[0]), "x").unwrap();
+        let other = temp("copy2").join("oneocr");
+        assert_eq!(refresh(&other, Some(&short)), Err("its files cannot be read"));
+        assert!(folder_in(&[other.clone()]).is_none());
+        // (the user's own files, without the note: never touched)
+        let own = temp("own");
+        for f in FILES {
+            std::fs::write(own.join(f), "mine").unwrap();
+        }
+        assert_eq!(refresh(&own, Some(&src)), Ok(false));
+        assert!(FILES.iter().all(|f| std::fs::read_to_string(own.join(f)).unwrap() == "mine") && !own.join(MARK).exists());
+        // (a copy cut off halfway: its note does not match, so it is made again)
+        std::fs::write(dest.join(MARK), "copying").unwrap();
+        assert_eq!(refresh(&dest, Some(&src)), Ok(true));
+        for d in [src, dest.parent().unwrap().to_path_buf(), short, other.parent().unwrap().to_path_buf(), own] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 
     /// A library without one of the functions is refused; with all of them, each is found.
