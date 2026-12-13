@@ -302,6 +302,12 @@ pub struct Row {
 const POP: f32 = 0.24;
 const FADE: f32 = 0.16;
 const MENU_IN: f32 = 0.2;
+/// How long a cancelled capture takes to leave the screen (`Overlay::leave`), in seconds:
+/// shorter than its coming.
+pub const LEAVE: f32 = 0.2;
+/// Leaving, the toolbar goes back through this much of its coming (s of it): its buttons
+/// first, then the glass draws back to where it grew from.
+const BAR_BACK: f32 = 0.4;
 
 /// Draws with `f`, then lets only `alpha` of it show: what was in `r` before comes back by
 /// the rest. For things that fade in or out.
@@ -1120,10 +1126,15 @@ pub struct Overlay {
     /// How round the corners of each window in `wins` are, in pixels (the system's window
     /// says: none for a window that fills its screen, or on a system with square windows).
     pub win_round: Vec<(R, f32)>,
+    /// The capture was cancelled and is leaving the screen (`leave`): since when, and the
+    /// point along the toolbar it draws back to.
+    leaving: Option<(std::time::Instant, f32)>,
 }
 
 impl Drop for Overlay {
     fn drop(&mut self) {
+        // (the pictures kept for the ring's arcs while it was open)
+        crate::glass::forget_covers();
         radial::used_all(&self.uses);
     }
 }
@@ -1414,6 +1425,7 @@ impl Overlay {
             back_kept: std::cell::RefCell::new(None),
             win_pick: None,
             win_round: Vec::new(),
+            leaving: None,
         }
     }
 
@@ -1602,7 +1614,7 @@ impl Overlay {
 
     /// The middle button went down: an area dragged with it is copied at once.
     pub fn mbutton_down(&mut self, x: i32, y: i32) {
-        if self.quick.is_some() {
+        if self.quick.is_some() || self.leaving.is_some() {
             return;
         }
         self.mouse = (x, y);
@@ -1626,7 +1638,7 @@ impl Overlay {
     pub fn lbutton_down(&mut self, x: i32, y: i32) {
         // (an area is being dragged with the middle button: this button is not heard; nor is
         // any while a countdown runs)
-        if self.quick.is_some() || self.count.is_some() {
+        if self.quick.is_some() || self.count.is_some() || self.leaving.is_some() {
             return;
         }
         // (the hint that a right-click brings the ring back has been read)
@@ -1858,6 +1870,10 @@ impl Overlay {
     }
 
     pub fn mouse_move(&mut self, x: i32, y: i32) {
+        // (leaving, nothing is the overlay's any more: the pointer stays where it was)
+        if self.leaving.is_some() {
+            return;
+        }
         self.mouse = (x, y);
         // (while it counts, the screen is the other programs')
         if self.count.is_some() {
@@ -1901,7 +1917,7 @@ impl Overlay {
     }
 
     pub fn lbutton_up(&mut self, x: i32, y: i32) -> Action {
-        if self.count.is_some() {
+        if self.count.is_some() || self.leaving.is_some() {
             return Action::None;
         }
         match self.quick {
@@ -1981,7 +1997,7 @@ impl Overlay {
     /// any area is the quick way out, as Esc is (also over a window that is only lit up; a left
     /// click takes that one).
     pub fn rbutton_up(&mut self, x: i32, y: i32) -> Action {
-        if self.count.is_some() {
+        if self.count.is_some() || self.leaving.is_some() {
             return Action::None;
         }
         self.mouse = (x, y);
@@ -2039,7 +2055,7 @@ impl Overlay {
 
     /// The mouse wheel: one step up or down changes the size.
     pub fn wheel(&mut self, up: bool) {
-        if self.count.is_some() {
+        if self.count.is_some() || self.leaving.is_some() {
             return;
         }
         self.set_size(self.width + if up { 1.0 } else { -1.0 });
@@ -2050,7 +2066,8 @@ impl Overlay {
     pub fn key_down(&mut self, k: Key, cmd: bool, shift: bool) -> Action {
         // (while it counts no key is the overlay's: not Esc either, the screen and the
         // keyboard belong to the other program; a click on the countdown cancels)
-        if self.count.is_some() {
+        // (nor while it leaves)
+        if self.count.is_some() || self.leaving.is_some() {
             return Action::None;
         }
         if self.ring_hint.take().is_some() {
@@ -2243,6 +2260,9 @@ impl Overlay {
 
     /// A typed character for the text tool (8 is backspace).
     pub fn type_char(&mut self, c: u32) {
+        if self.leaving.is_some() {
+            return;
+        }
         if let Some((_, _, s)) = self.typing.as_mut() {
             if c == 8 {
                 s.pop();
@@ -4300,6 +4320,74 @@ impl Overlay {
         Some(Bar { rect, items, seps: Vec::new(), vertical: upright, grow })
     }
 
+    /// The capture was cancelled (Close, Esc, a right-click on nothing, Cancel in the menu):
+    /// it leaves the way it came, in `LEAVE` seconds. The menu goes back the way it opened (a
+    /// ring folds its arcs and its bands back in, the toolbar draws back to the point nearest
+    /// the pointer) in the overlay's own picture, and the system's window fades the whole of
+    /// it out meanwhile (`leave_veil`: the frame, the handles and the dimming go with it),
+    /// lets the mouse through to what is under it and hears nothing; once `left`, it closes.
+    /// False: nothing moves here (less motion was asked for, the window gives no frames, a
+    /// countdown runs), and the window closes at once, as it always did. Only for a capture
+    /// that was cancelled: whatever does something (Copy, Save, Pin, a recording) closes at once.
+    #[cfg_attr(not(windows), allow(dead_code))] // (the Mac's window does not ask yet)
+    pub fn leave(&mut self) -> bool {
+        if self.leaving.is_some() {
+            return true;
+        }
+        if !self.animate || crate::ui::anim::reduced() || self.count.is_some() {
+            return false;
+        }
+        // (what stood open over the menu goes at once, as a menu does when one of its rows is
+        // taken; the toolbar stands where it was going)
+        self.menu = None;
+        self.menu_more = false;
+        self.palette = false;
+        self.ring_hint = None;
+        self.bar_from = None;
+        self.bar_dwell = None;
+        self.cmd_dwell = None;
+        self.drag = Drag::None;
+        self.ring_leave();
+        let along = self.layout_target().map(|bar| if bar.vertical { (self.mouse.1 - bar.rect.t).clamp(0, bar.rect.h()) } else { (self.mouse.0 - bar.rect.l).clamp(0, bar.rect.w()) }).unwrap_or(0);
+        self.leaving = Some((crate::ui::anim::now(), along as f32));
+        self.inval = Some(self.bounds());
+        true
+    }
+
+    /// Whether it is leaving (`leave`).
+    #[cfg_attr(not(windows), allow(dead_code))] // (the Mac's window does not ask yet)
+    pub fn leaving(&self) -> bool {
+        self.leaving.is_some()
+    }
+
+    /// How far it has left, 0 to 1 (0 while it is not leaving).
+    fn leave_q(&self) -> f32 {
+        self.leaving.map(|(since, _)| (crate::ui::anim::since(since).as_secs_f32() / LEAVE).clamp(0.0, 1.0)).unwrap_or(0.0)
+    }
+
+    /// How much of the overlay's window shows while it leaves, 1 to 0: slowly at first, then
+    /// faster, as things do that go. (1 while it is not leaving.)
+    #[cfg_attr(not(windows), allow(dead_code))] // (the Mac's window does not ask yet)
+    pub fn leave_veil(&self) -> f32 {
+        let q = self.leave_q();
+        1.0 - q * q
+    }
+
+    /// It has left: the window closes now.
+    #[cfg_attr(not(windows), allow(dead_code))] // (the Mac's window does not ask yet)
+    pub fn left(&self) -> bool {
+        self.leaving.is_some() && self.leave_q() >= 1.0
+    }
+
+    /// While the toolbar comes into being or draws back: how far into its coming it is (s)
+    /// and the point along it that it grows from. Leaving runs the coming backwards.
+    fn bar_grows(&self, bar: &Bar) -> Option<(f32, f32, bool)> {
+        if let Some((_, o)) = self.leaving {
+            return Some((BAR_BACK * (1.0 - self.leave_q()), o, true));
+        }
+        self.bar_born.map(|(s, o)| (crate::ui::anim::since(s).as_secs_f32(), o, false)).filter(|(t, _, _)| *t < 0.45 && bar.grow.is_empty())
+    }
+
     /// True while something is moving (the toolbar gliding, its row opening, a mark settling
     /// or fading, the menu opening): the window then calls `tick` for every frame.
     pub fn animating(&self) -> bool {
@@ -4320,6 +4408,7 @@ impl Overlay {
             || self.bar_dwell.is_some()
             || self.cmd_dwell.is_some()
             || self.count.is_some()
+            || self.leaving.is_some()
     }
 
     /// One frame of whatever is moving.
@@ -4631,7 +4720,7 @@ impl Overlay {
     /// other side, towards the picture, so it never moves when the row slides out (it used to
     /// stand under the toolbar, and then under the place of the row, far from its button).
     pub fn bar_tip(&self) -> Option<(String, R)> {
-        let bar = self.layout().filter(|_| self.count.is_none())?;
+        let bar = self.layout().filter(|_| self.count.is_none() && self.leaving.is_none())?;
         let r = bar.rect;
         let sliding = matches!(self.drag, Drag::Slider);
         let hover = if sliding {
@@ -5479,7 +5568,10 @@ impl Overlay {
                 let r = bar.rect;
                 // It grows out from the point nearest the pointer: the glass first, the buttons
                 // popping in after it, the nearest first.
-                let born = self.bar_born.map(|(s, o)| (crate::ui::anim::since(s).as_secs_f32(), o)).filter(|(t, _)| *t < 0.45 && bar.grow.is_empty());
+                // (leaving, it goes back the same way: the buttons first, then the glass)
+                let grows = self.bar_grows(&bar);
+                let going = grows.map(|g| g.2).unwrap_or(false);
+                let born = grows.map(|(t, o, _)| (t, o));
                 let long = if bar.vertical { r.h() } else { r.w() } as f32;
                 let thick = if bar.vertical { r.w() } else { r.h() } as f32;
                 let (gl, gr) = match born {
@@ -5606,7 +5698,9 @@ impl Overlay {
                             if !inside(mid) {
                                 continue;
                             }
-                            radial_pop((t - 0.04 - (mid - o).abs() / long.max(1.0) * 0.16) / 0.2)
+                            // (going, each shrinks away evenly: a spring run backwards swells first)
+                            let x = (t - 0.04 - (mid - o).abs() / long.max(1.0) * 0.16) / 0.2;
+                            if going { crate::ui::anim::ease_in_out(x) } else { radial_pop(x) }
                         }
                         None => bar.grow.get(n).copied().unwrap_or(1.0),
                     };
@@ -5626,7 +5720,11 @@ impl Overlay {
                     radial::mix_back(&mut pm, &old, fade_box, |x, y| radial::focus_alpha((if vert { y } else { x } - at) / sc, hold, fall, far, s));
                 }
                 // The row beside it: the variants of the tool in use, the colours, the size.
-                let row = self.row_layout();
+                // (leaving, it closes as it opened, in the first half of the way)
+                let row = self.row_layout().map(|mut row| {
+                    row.open *= (1.0 - self.leave_q() * 2.0).clamp(0.0, 1.0);
+                    row
+                }).filter(|row| row.open > 0.01);
                 if let Some(row) = &row {
                     let rr = row.rect;
                     let m = self.ux(26.0);

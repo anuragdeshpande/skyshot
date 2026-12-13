@@ -34,6 +34,12 @@ struct Host {
     half: u32,
     /// The windows of a countdown while it runs (ui/count.rs).
     count: Option<CountWin>,
+    /// The capture was cancelled and its window fades away (`Host::leave`): nothing is open
+    /// any more as far as anyone else can tell (`is_open`).
+    leaving: bool,
+    /// The window that had the keyboard before the overlay took it: it has it back as soon
+    /// as the overlay leaves.
+    before: HWND,
 }
 
 /// A countdown's windows: the one with its shape, which alone takes a click, and the four
@@ -229,6 +235,42 @@ impl Host {
     }
 }
 
+impl Host {
+    /// The capture was cancelled: the window fades away while the overlay folds its menu back
+    /// (`Overlay::leave`). From now on it lets the mouse through to what is under it, hears
+    /// nothing, and the window that had the keyboard before has it back. False: nothing
+    /// moves, and it closes at once.
+    fn leave(&mut self) -> bool {
+        if crate::oneshot() || self.count.is_some() || !self.ov.leave() {
+            return false;
+        }
+        keep_of(&self.ov);
+        self.leaving = true;
+        unsafe {
+            ReleaseCapture();
+            veil_style(self.hwnd, true, true);
+            SetLayeredWindowAttributes(self.hwnd, 0, 255, LWA_ALPHA);
+            InvalidateRect(self.hwnd, null_mut(), 0);
+            if !self.before.is_null() && self.before != self.hwnd && IsWindow(self.before) != 0 && IsWindowVisible(self.before) != 0 {
+                SetForegroundWindow(self.before);
+            }
+        }
+        if !self.gliding {
+            self.gliding = true;
+            self.pacer = Some(Pacer::start(self.hwnd));
+        }
+        true
+    }
+
+    /// One frame of leaving: how much of the window shows now. `Action::Close` once it has left.
+    fn leave_frame(&mut self) -> Action {
+        unsafe {
+            SetLayeredWindowAttributes(self.hwnd, 0, (self.ov.leave_veil().clamp(0.0, 1.0) * 255.0) as u8, LWA_ALPHA);
+        }
+        if self.ov.left() { Action::Close } else { Action::None }
+    }
+}
+
 /// The message that asks for the next frame while something glides (`Pacer`).
 pub(super) const WM_FRAME: u32 = WM_APP + 0x11D;
 
@@ -369,7 +411,25 @@ thread_local! {
 }
 
 pub fn is_open() -> bool {
+    // (a cancelled capture that is still fading away is not open: whoever asks is about to
+    // start something, a new capture too, and it is off the screen before that begins)
+    end_leave();
     OV.with(|o| o.try_borrow().map(|g| g.is_some()).unwrap_or(true))
+}
+
+/// Ends the fading away of a cancelled capture at once (`Host::leave`): its window goes, and
+/// the screen has been put together without it before this returns, so that a picture taken
+/// next has nothing of it.
+fn end_leave() {
+    let hwnd = OV.with(|o| o.try_borrow().ok().and_then(|g| g.as_ref().filter(|h| h.leaving).map(|h| h.hwnd)));
+    if let Some(hwnd) = hwnd {
+        unsafe {
+            ShowWindow(hwnd, SW_HIDE);
+            DestroyWindow(hwnd);
+            windows_sys::Win32::Graphics::Dwm::DwmFlush();
+            windows_sys::Win32::Graphics::Dwm::DwmFlush();
+        }
+    }
 }
 
 /// One step of a test render's spec (`SKYSHOT_SELFTEST_MARKS`, and the film's script): the words
@@ -433,6 +493,29 @@ fn spec_step(ov: &mut Overlay, w: &[&str]) {
             crate::ui::anim::set_film_time(Some(SPEC_US.with(|t| t.get())));
         }
         Some("point") => ov.count_point(n(1) as i32, n(2) as i32),
+        // (`frames`: from here on things move, on a clock that stands still; `wait ms`: that
+        // much later, one frame; `exit ms`: the capture cancelled, `ms` into its leaving: the
+        // menu as far folded back, and the whole picture as far faded over the made-up
+        // screen, as it is then)
+        Some("frames") => {
+            ov.refresh();
+            SPEC_US.with(|t| t.set(0));
+            crate::ui::anim::set_film_time(Some(0));
+            ov.animate = true;
+        }
+        Some("wait") => {
+            SPEC_US.with(|t| t.set(t.get() + (n(1) * 1000.0) as u64));
+            crate::ui::anim::set_film_time(Some(SPEC_US.with(|t| t.get())));
+            ov.tick();
+        }
+        Some("exit") => {
+            ov.refresh();
+            crate::ui::anim::set_film_time(Some(0));
+            ov.animate = true;
+            ov.leave();
+            crate::ui::anim::set_film_time(Some((n(1) * 1000.0) as u64));
+            ov.tick();
+        }
         Some("move") => ov.mouse_move(n(1) as i32, n(2) as i32),
         Some("click") => {
             ov.mouse_move(n(1) as i32, n(2) as i32);
@@ -641,6 +724,13 @@ pub fn selftest(path: &str) {
             let mut full = Shot { x: 0, y: 0, w: ov.shot.w, h: ov.shot.h, px: frame.to_vec() };
             // (a countdown: the overlay's picture as far as it has faded over the made-up
             // screen, which stands for the live one, and the countdown's own pictures over it)
+            // (a capture that leaves: as far as its window has faded over that screen)
+            if ov.leaving() {
+                let veil = (ov.leave_veil().clamp(0.0, 1.0) * 256.0) as u32;
+                for (d, s) in full.px.iter_mut().zip(&ov.shot.px) {
+                    *d = ((*d as u32 * veil + *s as u32 * (256 - veil)) >> 8) as u8;
+                }
+            }
             let mut count_box: Option<R> = None;
             if ov.count.is_some() {
                 let veil = (ov.count_veil().clamp(0.0, 1.0) * 256.0) as u32;
@@ -1099,7 +1189,7 @@ fn open_with(video: bool, menu: bool, press: Option<Carried>, picture: Option<ou
             p.now = (p.now.0 - ov.shot.x, p.now.1 - ov.shot.y);
             (p.held, ov.carry(p))
         });
-        let mut host = Host { hwnd, memdc, dib, old_bmp, bits: bits as *mut u8, ov, gliding: false, pacer: None, half: 0, count: None };
+        let mut host = Host { hwnd, memdc, dib, old_bmp, bits: bits as *mut u8, ov, gliding: false, pacer: None, half: 0, count: None, leaving: false, before: GetForegroundWindow() };
         super::fade::sample_motion();
         host.ov.animate = true;
         {
@@ -1267,36 +1357,58 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
+/// Closes the overlay: what the next capture starts from is kept (`keep`), and the window goes.
 fn close(hwnd: HWND) {
-    let state = OV.with(|o| {
-        o.borrow().as_ref().map(|h| &h.ov).map(|ov| {
-            (
-                ov.color,
-                ov.width,
-                // (the place of a picture marked up again is not an area the user chose)
-                ov.sel.filter(|_| ov.laid.is_none()).map(|s| [s.l + ov.shot.x, s.t + ov.shot.y, s.r + ov.shot.x, s.b + ov.shot.y]),
-            )
-        })
-    });
-    if let Some((color, width, rect)) = state {
-        config::update(|c| {
-            c.arrow_color = color;
-            c.arrow_width = width;
-            if rect.is_some() {
-                c.last_rect = rect;
-            }
-        });
-    }
+    keep();
     unsafe {
         DestroyWindow(hwnd);
     }
+}
+
+/// A capture was cancelled (`Action::Close`): its window fades away while the menu folds back
+/// (`Overlay::leave`, `Host::leave`), and goes when that is done; at once where nothing moves
+/// (less motion asked for, a one-shot run, a countdown).
+fn cancel(hwnd: HWND) {
+    // (how it stands: not leaving and cannot, just begun or still on its way, or gone)
+    let state = OV.with(|o| o.borrow_mut().as_mut().filter(|h| h.hwnd == hwnd).map(|h| if h.leaving { Some(h.ov.left()) } else { h.leave().then_some(false) }));
+    match state {
+        // (leaving: the frames go on until it has left)
+        Some(Some(false)) => {}
+        // (left: what was to be kept was kept when it began to leave)
+        Some(Some(true)) => unsafe {
+            DestroyWindow(hwnd);
+        },
+        _ => close(hwnd),
+    }
+}
+
+/// Keeps what the next capture starts from: the colour, the size and the area.
+fn keep() {
+    OV.with(|o| {
+        if let Some(h) = o.borrow().as_ref() {
+            keep_of(&h.ov);
+        }
+    });
+}
+
+fn keep_of(ov: &Overlay) {
+    let (color, width) = (ov.color, ov.width);
+    // (the place of a picture marked up again is not an area the user chose)
+    let rect = ov.sel.filter(|_| ov.laid.is_none()).map(|s| [s.l + ov.shot.x, s.t + ov.shot.y, s.r + ov.shot.x, s.b + ov.shot.y]);
+    config::update(|c| {
+        c.arrow_color = color;
+        c.arrow_width = width;
+        if rect.is_some() {
+            c.last_rect = rect;
+        }
+    });
 }
 
 fn perform(hwnd: HWND, act: Action) {
     match act {
         Action::None => return,
         Action::Close => {
-            close(hwnd);
+            cancel(hwnd);
             return;
         }
         Action::Count => {
@@ -1663,6 +1775,10 @@ fn cursor_id(c: Cursor) -> *const u16 {
 
 impl Host {
     fn handle(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> (Option<LRESULT>, Action) {
+        // (leaving: it only paints its frames; the mouse goes through it, and no key is its own)
+        if self.leaving && !matches!(msg, WM_ERASEBKGND | WM_PAINT | WM_FRAME) {
+            return (None, Action::None);
+        }
         unsafe {
             let res = match msg {
                 WM_ERASEBKGND => (Some(1), Action::None),
@@ -1834,7 +1950,7 @@ impl Host {
                         p.pending.store(false, std::sync::atomic::Ordering::Release);
                     }
                     self.ov.tick();
-                    (Some(0), self.count_frame())
+                    (Some(0), if self.leaving { self.leave_frame() } else { self.count_frame() })
                 }
                 _ => (None, Action::None),
             };

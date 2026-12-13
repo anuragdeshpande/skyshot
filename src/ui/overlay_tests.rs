@@ -4574,7 +4574,8 @@ fn in_one_ring_the_commands_step_out_for_a_tools_options_and_still_work() {
 #[test]
 fn in_one_ring_the_commands_step_out_at_once_when_a_click_opens_the_options() {
     let mut o = ring_ov(radial::Kind::One);
-    let before = o.ring_extent().unwrap();
+    // (how far the ring itself reaches: its box only grows while it is open, `ring_extent`)
+    let before = o.ring_reach().unwrap();
     let a = o.ring.as_ref().unwrap().tool_angle(Tool::Pen.idx());
     let p = polar(&o, a, 69.0);
     glide_to(&mut o, p);
@@ -4582,11 +4583,11 @@ fn in_one_ring_the_commands_step_out_at_once_when_a_click_opens_the_options() {
     o.lbutton_down(p.0, p.1);
     o.lbutton_up(p.0, p.1);
     assert!(o.ring.as_ref().unwrap().opts.is_some());
-    let after = o.ring_extent().unwrap();
-    assert!(after.w() > before.w(), "the commands stood out: {:?} -> {:?}", before, after);
+    let after = o.ring_reach().unwrap();
+    assert!(after > before, "the commands stood out: {:?} -> {:?}", before, after);
     // and Esc, still without a move, brings them back
     o.key_down(Key::Esc, false, false);
-    assert_eq!(o.ring_extent().unwrap().w(), before.w());
+    assert_eq!(o.ring_reach().unwrap(), before);
 }
 
 #[test]
@@ -6606,7 +6607,9 @@ fn only_one_arc_of_choices_is_open_at_a_time() {
             assert!(o.ring.as_ref().unwrap().opts.as_ref().map(|x| x.cmd.is_none()).unwrap_or(false), "the Arrow's options are open");
         }
         // then the seconds of Record, by resting on it
-        let p = act_at(&o, Btn::Record);
+        // (where it stands now: with a tool's options open the commands are stepped out, and
+        // they stay so while the pointer crosses other tools on its way, `SWAP`)
+        let p = act_at_mid(&o, Btn::Record);
         glide_to(&mut o, p);
         rest(&mut o, 700);
         assert_eq!(o.ring.as_ref().unwrap().arc(), Arc::Chips(Btn::Record), "{kind:?}");
@@ -7485,4 +7488,365 @@ fn the_words_of_the_choices_fit_their_tiles_at_the_smallest_menu() {
         }
     }
     crate::draw::set_theme(was);
+}
+
+/// Each frame of the compact ring's fold (a tool's options and the arc of tools going at
+/// once) at 150 % menu size on a 4K screen at 200 %, with the far side fading and without:
+/// the quickest of eight runs for every frame, which leaves out what else the computer was
+/// doing. Each is to be under 8.3 ms. (`cargo test --release fold_frame_time -- --ignored --nocapture`)
+#[test]
+#[ignore]
+fn fold_frame_time() {
+    let (w, h) = (3840, 2160);
+    for (size, focus) in [(1.5f32, 1u8), (1.5, 0)] {
+        let shot = Shot { x: 0, y: 0, w, h, px: (0..w * h).flat_map(|i| [(i % 251) as u8, (i / w % 241) as u8, ((i * 7) % 239) as u8, 255]).collect() };
+        let mut o = Overlay::new(shot, 2.0, false, None, Vec::new(), vec![R { l: 0, t: 0, r: w, b: h }], COLORS[0], 5.0);
+        o.look.size = size;
+        o.look.focus = focus;
+        o.ring_kind = Some(radial::Kind::Two);
+        o.animate = true;
+        select(&mut o, R { l: 600, t: 400, r: 2000, b: 1300 });
+        let mut frame = vec![0u8; (w * h * 4) as usize];
+        let mut best = [f64::MAX; 20];
+        for _ in 0..8 {
+            o.ring = None;
+            o.tool = Tool::Shape;
+            o.rbutton_up(1800, 1100);
+            o.compose(&mut frame, o.bounds());
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            o.compose(&mut frame, o.bounds());
+            o.compose(&mut frame, o.bounds());
+            for k in 0..20 {
+                o.mouse_move(1800 + 300 + k * 3, 1100 - 100 + k);
+                let e = o.ring_extent().unwrap();
+                let t0 = std::time::Instant::now();
+                o.compose(&mut frame, e);
+                best[k as usize] = best[k as usize].min(t0.elapsed().as_secs_f64() * 1000.0);
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+        }
+        eprintln!("menu size {size}, see-through {focus}: worst {:.1} ms; {:?}", best.iter().cloned().fold(0.0, f64::max), best.map(|t| (t * 10.0).round() / 10.0));
+    }
+}
+
+// ---------------------------------------------------------------- a cancelled capture leaves
+
+/// An overlay that gives frames, with `SEL` selected and its menu (the toolbar, or the ring
+/// of `kind`) all the way open.
+fn open_with_frames(kind: Option<radial::Kind>) -> Overlay {
+    let mut o = overlay_at(1.0);
+    o.animate = true;
+    o.ring_kind = kind;
+    select(&mut o, SEL);
+    std::thread::sleep(std::time::Duration::from_millis(560));
+    o.tick();
+    assert_eq!(o.ring.is_some(), kind.is_some());
+    o
+}
+
+/// How many pixels of two frames differ.
+fn differing(a: &[u8], b: &[u8]) -> usize {
+    a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(p, q)| p != q).count()
+}
+
+/// Close, Esc, a right-click on nothing and Cancel all ask for the same thing, and that is
+/// what leaves: with every kind of menu the menu goes back the way it came (less and less of
+/// it is drawn, never more), the window shows less and less, and after about a fifth of a
+/// second it has left. Whatever does something (Copy) is no cancelling.
+#[test]
+fn a_cancelled_capture_leaves_the_way_it_came() {
+    for kind in [None, Some(radial::Kind::One), Some(radial::Kind::Two)] {
+        let mut o = open_with_frames(kind);
+        // (on the ring with tools, a tool's options stand open too: they fold away with it)
+        if kind == Some(radial::Kind::One) {
+            let p = polar(&o, o.ring.as_ref().unwrap().tool_angle(0), 69.0);
+            glide_to(&mut o, p);
+            for _ in 0..40 {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                o.tick();
+            }
+            assert!(o.ring.as_ref().unwrap().opts.is_some(), "the Arrow's options are open");
+        }
+        assert!(!o.leaving() && o.leave_veil() == 1.0 && !o.left());
+        // (the toolbar's Close and Esc ask for it; so does Close on a ring, with the ring open)
+        match kind {
+            None => {
+                assert_eq!(press(&mut o, Btn::Close), Action::Close);
+                assert_eq!(o.key_down(Key::Esc, false, false), Action::Close);
+            }
+            Some(_) => {
+                let p = act_at_mid(&o, Btn::Close);
+                glide_to(&mut o, p);
+                assert_eq!(click(&mut o, p.0, p.1), Action::Close);
+                assert!(o.ring.is_some());
+            }
+        }
+        let whole = frame(&o);
+        let t0 = std::time::Instant::now();
+        assert!(o.leave(), "{kind:?}: it leaves");
+        assert!(o.leaving() && o.animating());
+        let (mut veils, mut frames) = (vec![o.leave_veil()], Vec::new());
+        while !o.left() {
+            assert!(t0.elapsed().as_secs_f32() < 1.0, "{kind:?}: it never left");
+            std::thread::sleep(std::time::Duration::from_millis(12));
+            o.tick();
+            veils.push(o.leave_veil());
+            frames.push(frame(&o));
+        }
+        let took = t0.elapsed().as_secs_f32();
+        veils.push(o.leave_veil());
+        assert!((LEAVE..LEAVE + 0.1).contains(&took), "{kind:?}: it took {took} s");
+        assert!(veils[0] > 0.99 && *veils.last().unwrap() == 0.0 && veils.windows(2).all(|v| v[1] <= v[0]), "{kind:?}: the window shows less and less: {veils:?}");
+        // (how much of the menu is still drawn: what differs from the last frame, where it
+        // is gone; it only ever gets less, and at first all of it was there)
+        let last = frames.last().unwrap().clone();
+        let left: Vec<usize> = std::iter::once(&whole).chain(&frames).map(|f| differing(f, &last)).collect();
+        assert!(left[0] > 4000, "{kind:?}: the menu was there: {left:?}");
+        assert!(left.windows(2).all(|v| v[1] <= v[0] + v[0] / 12 + 40), "{kind:?}: it only goes: {left:?}");
+        assert!(left[left.len() / 2] < left[0], "{kind:?}: half of the way it is on its way: {left:?}");
+        assert!(o.animating(), "frames go on until the window is closed");
+    }
+    // Copy is no cancelling: nothing of the above is asked of it (the window closes at once).
+    let mut o = open_with_frames(None);
+    assert_eq!(o.key_down(Key::Enter, false, false), Action::Copy);
+    assert!(!o.leaving());
+}
+
+/// Leaving, the overlay hears nothing: no key, no button, no wheel, and the pointer stays
+/// where it was; asked to leave again, it goes on leaving from where it is.
+#[test]
+fn a_capture_that_leaves_hears_nothing() {
+    for kind in [None, Some(radial::Kind::One), Some(radial::Kind::Two)] {
+        let mut o = open_with_frames(kind);
+        let (sel, mouse, tool, marks) = (o.sel, o.mouse, o.tool, o.marks.len());
+        assert!(o.leave());
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        o.tick();
+        let veil = o.leave_veil();
+        assert!(veil < 1.0);
+        for k in [Key::Esc, Key::Enter, Key::Delete, Key::Left, Key::Letter(b'A')] {
+            assert_eq!(o.key_down(k, false, false), Action::None);
+            assert_eq!(o.key_down(k, true, false), Action::None);
+        }
+        o.mouse_move(300, 300);
+        o.lbutton_down(300, 300);
+        o.mouse_move(700, 500);
+        assert_eq!(o.lbutton_up(700, 500), Action::None);
+        assert_eq!(o.rbutton_up(400, 400), Action::None);
+        o.mbutton_down(250, 250);
+        assert_eq!(o.mbutton_up(400, 400), Action::None);
+        o.wheel(true);
+        o.type_char('x' as u32);
+        assert_eq!((o.sel, o.mouse, o.tool, o.marks.len()), (sel, mouse, tool, marks), "{kind:?}");
+        assert!(o.menu.is_none() && o.typing.is_none());
+        // (and a second asking starts nothing anew)
+        assert!(o.leave());
+        assert!(o.leave_veil() <= veil);
+    }
+}
+
+/// Where nothing moves, nothing leaves: a window that gives no frames (and so one that was
+/// asked for less motion) closes at once, as it always did; so does one in a countdown.
+#[test]
+fn without_frames_a_cancelled_capture_is_gone_at_once() {
+    for kind in [None, Some(radial::Kind::One), Some(radial::Kind::Two)] {
+        let mut o = overlay_at(1.0);
+        o.ring_kind = kind;
+        select(&mut o, SEL);
+        assert!(!o.animate);
+        assert!(!o.leave(), "{kind:?}");
+        assert!(!o.leaving() && !o.left() && o.leave_veil() == 1.0);
+        // (and it is as it was: the next key is heard)
+        assert_eq!(o.key_down(Key::Letter(b'C'), true, false), Action::Copy);
+    }
+    // (with no area chosen there is only the dimming to lift: it leaves all the same)
+    let mut o = overlay_at(1.0);
+    o.animate = true;
+    assert_eq!(o.key_down(Key::Esc, false, false), Action::Close);
+    assert!(o.leave() && o.leaving());
+}
+
+/// How long a frame of leaving takes on a 4K screen at 200 %, with each kind of menu at 100
+/// and 150 % menu size, drawn as the window draws it (only what changed): under 8.3 ms.
+/// (`cargo test --release exit_frame_time -- --ignored --nocapture`)
+#[test]
+#[ignore]
+fn exit_frame_time() {
+    let (w, h) = (3840, 2160);
+    for size in [1.0f32, 1.5] {
+        for kind in [None, Some(radial::Kind::One), Some(radial::Kind::Two)] {
+            let shot = Shot { x: 0, y: 0, w, h, px: (0..w * h).flat_map(|i| [(i % 251) as u8, (i / w % 241) as u8, ((i * 7) % 239) as u8, 255]).collect() };
+            let mut o = Overlay::new(shot, 2.0, false, None, Vec::new(), vec![R { l: 0, t: 0, r: w, b: h }], COLORS[0], 5.0);
+            o.look.size = size;
+            o.ring_kind = kind;
+            o.animate = true;
+            let mut frame = vec![0u8; (w * h * 4) as usize];
+            let mut best = vec![f64::MAX; 40];
+            for _ in 0..5 {
+                o.leaving = None;
+                o.ring = None;
+                o.sel = None;
+                select(&mut o, R { l: 600, t: 400, r: 2000, b: 1300 });
+                if kind.is_some() && o.ring.is_none() {
+                    o.rbutton_up(1800, 1100);
+                }
+                o.compose(&mut frame, o.bounds());
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                o.tick();
+                o.update_frame(&mut frame);
+                o.take_inval();
+                assert!(o.leave());
+                let mut k = 0;
+                while !o.left() {
+                    o.tick();
+                    let t0 = std::time::Instant::now();
+                    o.update_frame(&mut frame);
+                    let t = t0.elapsed().as_secs_f64() * 1000.0;
+                    if k < best.len() {
+                        best[k] = best[k].min(t);
+                    }
+                    k += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+            let seen: Vec<f64> = best.into_iter().filter(|t| *t < f64::MAX).collect();
+            eprintln!("{kind:?} at {size}: {} frames, worst {:.1} ms; {:?}", seen.len(), seen.iter().cloned().fold(0.0, f64::max), seen.iter().map(|t| (t * 10.0).round() / 10.0).collect::<Vec<_>>());
+        }
+    }
+}
+
+// ---------------------------------------------------------------- from one tool's options to the next
+
+/// On the ring with tools, the pointer going from one tool to the next with a tool's options
+/// open: the band of options stays open and the commands stay stepped out the whole way (the
+/// ring does not shrink and grow at every tool), the options become those of the tool
+/// pointed at, at once, and a command or the middle afterwards leaves them as they are.
+#[test]
+fn across_the_tools_the_band_of_options_stays_open() {
+    for kind in [radial::Kind::One, radial::Kind::Two] {
+        let mut o = open_with_frames(Some(kind));
+        let at = |o: &Overlay, k: usize| {
+            let r = o.ring.as_ref().unwrap();
+            polar(o, r.tool_angle(k), if kind == radial::Kind::One { 69.0 } else { 160.0 })
+        };
+        let rest = |o: &mut Overlay, ms: u64, mut each: Box<dyn FnMut(&Overlay)>| {
+            for _ in 0..ms / 10 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                o.tick();
+                each(o);
+            }
+        };
+        if kind == radial::Kind::Two {
+            // (the compact ring's tools stand on an arc beside "Mark up")
+            let p = act_at(&o, radial::MARKUP);
+            glide_to(&mut o, p);
+            rest(&mut o, 400, Box::new(|_| {}));
+        }
+        let p = at(&o, 0);
+        glide_to(&mut o, p);
+        rest(&mut o, 700, Box::new(|_| {}));
+        let r = o.ring.as_ref().unwrap();
+        assert_eq!(r.opts.as_ref().and_then(|x| x.parent), Some(0), "{kind:?}: the Arrow's options are open");
+        let reach = o.ring_reach().unwrap();
+        let (inner, _, _) = r.radii_now();
+        // across the tools, a moment on each: at every frame the band is open and the ring as wide
+        for k in [1usize, 2, 3, 4, 3, 1] {
+            let p = at(&o, k);
+            glide_to(&mut o, p);
+            let r = o.ring.as_ref().unwrap();
+            assert_eq!(r.hover, Some(radial::Slot::Tool(k)), "{kind:?}");
+            assert_eq!(r.opts.as_ref().and_then(|x| x.parent), Some(k), "{kind:?}: its options at once, tool {k}");
+            rest(
+                &mut o,
+                120,
+                Box::new(move |o| {
+                    let r = o.ring.as_ref().unwrap();
+                    assert!(r.opts.is_some(), "{kind:?}: the band stays open at tool {k}");
+                    assert_eq!(o.ring_reach().unwrap(), reach, "{kind:?}: the ring stays as wide at tool {k}");
+                    let (a0, open, folding) = r.radii_now();
+                    assert_eq!(a0, inner, "{kind:?}: the commands stay where they are at tool {k}");
+                    assert!(open.is_some() && folding.is_none(), "{kind:?}: one band, open, at tool {k}");
+                }),
+            );
+        }
+        // (a quick sweep, no rest at all between the tools)
+        for k in [2usize, 3, 4, 5, 6] {
+            let p = at(&o, k);
+            glide_to(&mut o, p);
+            o.tick();
+            assert!(o.ring.as_ref().unwrap().opts.is_some());
+            assert_eq!(o.ring_reach().unwrap(), reach, "{kind:?}");
+        }
+        rest(&mut o, 300, Box::new(|_| {}));
+        let r = o.ring.as_ref().unwrap();
+        assert_eq!(r.opts.as_ref().and_then(|x| x.parent), Some(6));
+        // the choices under the pointer are the new tool's: a click on its first one takes it
+        let seg = r.opts.as_ref().unwrap().segs[0];
+        assert_eq!(seg.0, Btn::Var(0));
+        let p = polar(&o, (seg.1 + seg.2) / 2.0, r.opts_mid().unwrap());
+        glide_to(&mut o, p);
+        assert_eq!(o.ring.as_ref().unwrap().hover, Some(radial::Slot::Opt(0)), "{kind:?}");
+    }
+}
+
+/// The lit tile is kept and put back while nothing about it changes: the frame with it put
+/// back is, to the last pixel, the frame with everything drawn afresh.
+#[test]
+fn a_lit_tile_put_back_is_the_tile_drawn() {
+    // (the theme is everyone's: no test changes it meanwhile)
+    let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for kind in [radial::Kind::One, radial::Kind::Two] {
+        let mut o = ring_ov(kind);
+        let p = act_at(&o, Btn::Save);
+        glide_to(&mut o, p);
+        assert!(matches!(o.ring.as_ref().unwrap().hover, Some(radial::Slot::Act(_))));
+        let mut f = vec![0u8; (SW * SH * 4) as usize];
+        o.compose(&mut f, SCREEN);
+        o.compose(&mut f, SCREEN);
+        o.compose(&mut f, SCREEN);
+        o.ring.as_ref().unwrap().forget_kept();
+        let fresh = frame(&o);
+        assert!(f == fresh, "{kind:?}");
+    }
+}
+
+/// The ring's box grows with what opens on it and stays so while the ring is open: once a
+/// tool's options have folded away again, the ring is drawn as it was before they opened, to
+/// within a trace of its glass (the blurred picture under it is that of the larger box), and
+/// nothing of the options is left behind.
+#[test]
+fn after_a_fold_the_ring_is_as_it_was_before() {
+    // (the theme is everyone's: no test changes it meanwhile)
+    let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // (the ring with tools: Esc shuts its options and leaves the ring open)
+    for kind in [radial::Kind::One] {
+        let mut o = ring_ov(kind);
+        let p = act_at(&o, Btn::Save);
+        glide_to(&mut o, p);
+        let (before, small) = (frame(&o), o.ring_extent().unwrap());
+        // a tool's options open (without frames: at once) and shut again
+        o.tool = Tool::Arrow;
+        let (x, y) = o.ring.as_ref().map(|r| (r.cx, r.cy)).unwrap();
+        o.ring = None;
+        o.reopen_ring(x, y);
+        assert!(o.ring.as_ref().unwrap().opts.is_some(), "{kind:?}");
+        o.mouse = (0, 0);
+        glide_to(&mut o, p);
+        let _ = frame(&o);
+        let large = o.ring_extent().unwrap();
+        assert!(large.w() > small.w());
+        o.key_down(Key::Esc, false, false);
+        o.tool = Tool::None;
+        glide_to(&mut o, (p.0 + 1, p.1));
+        glide_to(&mut o, p);
+        o.tick();
+        let r = o.ring.as_ref().expect("the ring is still open");
+        assert!(r.opts.is_none(), "{kind:?}");
+        assert_eq!(o.ring_extent().unwrap(), large, "{kind:?}: the box stays");
+        let after = frame(&o);
+        let worst = before.iter().zip(&after).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap();
+        let n = differing(&before, &after);
+        // (a few of 255 in each theme; some tests go through the themes meanwhile)
+        assert!(worst <= 12, "{kind:?}: {n} pixels differ, by {worst} at the most");
+    }
 }
