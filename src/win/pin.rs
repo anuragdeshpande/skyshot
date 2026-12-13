@@ -329,6 +329,7 @@ fn perform(hwnd: HWND, act: Act) {
             let Some(img) = copy() else { return };
             let img = if clear { output::on_white(&img) } else { img };
             if !super::print::open(img) {
+                crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The print window could not be opened.");
             }
         }
@@ -364,6 +365,7 @@ fn perform(hwnd: HWND, act: Act) {
                     crate::notify("Copied to the clipboard", "");
                 }
             } else {
+                crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The picture could not be copied. It is still pinned: try again.");
             }
         }
@@ -375,10 +377,12 @@ fn perform(hwnd: HWND, act: Act) {
                 if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
                     let _ = std::fs::remove_file(&path);
                 }
+                crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The picture could not be saved. It is still pinned: try again, or copy it.");
                 return;
             }
             config::count(config::Counted::Shot);
+            crate::sound::play(crate::sound::Sound::Shutter);
             if config::get().toasts {
                 crate::notify("Screenshot saved", &path.to_string_lossy());
             }

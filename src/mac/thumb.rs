@@ -356,6 +356,7 @@ fn perform(item: Item) {
             let Some(img) = THUMB.with(|c| c.borrow().as_ref().map(|t| if t.clear { output::on_white(&t.img) } else { t.img.clone() })) else { return };
             close();
             if !super::print::open(img) {
+                crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The print window could not be opened.");
             }
         }
@@ -380,8 +381,10 @@ fn perform(item: Item) {
             };
             close();
             if super::pin::count() >= crate::ui::pin::MAX {
+                crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "Pin limit reached. Close a pinned picture and try again.");
             } else if !super::pin::open_with(img, x, y, k, clear) {
+                crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The picture could not be pinned.");
             }
         }
@@ -402,6 +405,7 @@ fn perform(item: Item) {
                 let ok = output::encode_cut_at(&img, "png", clear, (k * 100.0).round() as u32).map(|d| super::overlay::write_beside(&path, &d)).unwrap_or(false);
                 if ok {
                     crate::config::count(crate::config::Counted::Shot);
+                    crate::sound::play(crate::sound::Sound::Shutter);
                     "Saved"
                 } else {
                     if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {

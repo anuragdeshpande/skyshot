@@ -202,12 +202,14 @@ impl Host {
                     windows_sys::Win32::Graphics::Dwm::DwmFlush();
                 }
                 let shot = capture::capture(config::get().capture_cursor);
-                if !self.ov.count_shot(shot) {
+                let wins = shot.as_ref().map(|s| wins_of(self.hwnd, s));
+                if !self.ov.count_shot_with(shot, wins) {
                     // (no picture, or one of other screens: the old picture, the area and the
                     // marks are kept, the menu grows back over them, and a note says so)
                     self.count_restore();
                     self.count_show();
                     let (t, l) = crate::ui::overlay::count::RETAKE_FAILED;
+                    crate::sound::play(crate::sound::Sound::Error);
                     crate::notify(t, l);
                     return Action::None;
                 }
@@ -995,6 +997,7 @@ fn open_with(video: bool, menu: bool, press: Option<Carried>, picture: Option<ou
         // where a made-up screen that cannot be read only means no picture; nor for a picture
         // marked up again, whose card or history says it)
         if crate::test_env("SKYSHOT_SELFTEST_SCREEN").is_none() && picture.is_none() {
+            crate::sound::play(crate::sound::Sound::Error);
             crate::notify("Skyshot", "The screen could not be captured.");
         }
         return Err((Refused::Screen, picture));
@@ -1066,10 +1069,7 @@ fn open_with(video: bool, menu: bool, press: Option<Carried>, picture: Option<ou
         }
 
         let t_window = t0.elapsed();
-        let (wins, win_round): (Vec<R>, Vec<(R, f32)>) = {
-            let all = windows_on_screen(hwnd, &shot);
-            (all.iter().map(|w| w.0).collect(), all)
-        };
+        let (wins, win_round) = wins_of(hwnd, &shot);
         let t_wins = t0.elapsed();
         let mons = monitors(&shot);
         let width = cfg.arrow_width.clamp(1.0, crate::ui::overlay::SIZE_MAX);
@@ -1150,6 +1150,13 @@ pub fn corner_radius(build: u32, zoomed: bool, preference: u32, dpi: u32) -> f32
         return 0.0;
     }
     (if preference == 3 { 4.0 } else { 8.0 }) * dpi.max(96) as f32 / 96.0
+}
+
+/// The windows on the screen, front to back (`Overlay::wins`), and how round each one's corners
+/// are (`Overlay::win_round`).
+fn wins_of(own: HWND, shot: &Shot) -> (Vec<R>, Vec<(R, f32)>) {
+    let all = windows_on_screen(own, shot);
+    (all.iter().map(|w| w.0).collect(), all)
 }
 
 /// The visible top-level windows, front to back, as rectangles in overlay coordinates, each
@@ -1319,18 +1326,22 @@ fn perform(hwnd: HWND, act: Action) {
             // (and a capture card that could not be kept out of captures steps aside: thumb.rs)
             let aside = super::thumb::step_aside();
             let shot = capture::capture(config::get().capture_cursor);
+            // (the windows as they are on it: a picked window that is still exactly there keeps
+            // its shadow and round corners)
+            let wins = shot.as_ref().map(|s| wins_of(hwnd, s));
             if aside {
                 super::thumb::step_back();
             }
             OV.with(|o| {
                 if let Some(h) = o.borrow_mut().as_mut() {
-                    if shot.map(|s| h.ov.retake(s)).unwrap_or(false) {
+                    if shot.map(|s| h.ov.retake_with(s, wins)).unwrap_or(false) {
                         let (ov, frame) = h.parts();
                         ov.compose(frame, ov.bounds());
                         ov.prev_ext = ov.extent();
                     } else {
                         // (the old picture, the area and the marks stay; a note says so)
                         let (t, l) = crate::ui::overlay::count::RETAKE_FAILED;
+                        crate::sound::play(crate::sound::Sound::Error);
                         crate::notify(t, l);
                     }
                 }
@@ -1400,6 +1411,7 @@ fn perform(hwnd: HWND, act: Action) {
     let not_made = || {
         if OV.with(|o| o.borrow().as_ref().is_some_and(|h| h.ov.backdrop.is_some() && h.ov.sel.is_some())) {
             let (t, l) = crate::ui::overlay::backdrop::TOO_LARGE;
+            crate::sound::play(crate::sound::Sound::Error);
             crate::notify(t, l);
         }
     };
@@ -1428,13 +1440,16 @@ fn perform(hwnd: HWND, act: Action) {
                             InvalidateRect(hwnd, null_mut(), 0);
                         }
                     } else {
+                        crate::sound::play(crate::sound::Sound::Error);
                         crate::notify("No text found", "Nothing in the selection could be read as text.");
                     }
                 }
                 crate::ocr::Read::Nothing => {
+                    crate::sound::play(crate::sound::Sound::Error);
                     crate::notify("No text found", "Nothing in the selection could be read as text.");
                 }
                 crate::ocr::Read::Unavailable => {
+                    crate::sound::play(crate::sound::Sound::Error);
                     crate::notify("Text cannot be read here", "Windows has no text recognition installed for your languages (Settings, Time & language, Language).");
                 }
             }
@@ -1461,6 +1476,7 @@ fn perform(hwnd: HWND, act: Action) {
                 }
                 crate::ocr::Read::Nothing => crate::notify("Nothing private found", "No text could be read in the selection."),
                 crate::ocr::Read::Unavailable => {
+                    crate::sound::play(crate::sound::Sound::Error);
                     crate::notify("Text cannot be read here", "Windows has no text recognition installed for your languages (Settings, Time & language, Language).");
                 }
             }
@@ -1475,10 +1491,12 @@ fn perform(hwnd: HWND, act: Action) {
                 return;
             }
             if !crate::clip::copy_again(&hex) {
+                crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The colour could not be copied. Try again.");
                 return;
             }
             close(hwnd);
+            crate::sound::play(crate::sound::Sound::TextCopied);
             crate::notify("Copied the colour", &hex);
             return;
         }
@@ -1492,10 +1510,12 @@ fn perform(hwnd: HWND, act: Action) {
             }
             // (the picture stays open until the text is on the clipboard)
             if !crate::clip::copy_again(&t) {
+                crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The text could not be copied. The screenshot is still open: try again.");
                 return;
             }
             close(hwnd);
+            crate::sound::play(crate::sound::Sound::TextCopied);
             // (the note shows how the text begins)
             let first: String = t.lines().next().unwrap_or("").chars().take(46).collect();
             let more = t.chars().count() > first.chars().count();
@@ -1505,17 +1525,20 @@ fn perform(hwnd: HWND, act: Action) {
         Action::Pin => {
             let Some(Made { img, clear, x, y, .. }) = made() else { return not_made() };
             if crate::pin::count() >= crate::ui::pin::MAX {
+                crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "Pin limit reached. Close a pinned picture and try again.");
                 return;
             }
             // (pinned first, then the overlay goes: a picture that could not be pinned is
             // still open) (a freeform area is pinned with its outside see-through)
             if !crate::pin::open_with(img, x, y, clear) {
+                crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The picture could not be pinned. It is still open.");
                 return;
             }
             completed();
             close(hwnd);
+            crate::sound::play(crate::sound::Sound::Shutter);
             return;
         }
         Action::Print => {
@@ -1527,7 +1550,9 @@ fn perform(hwnd: HWND, act: Action) {
             completed();
             close(hwnd);
             config::count(config::Counted::Shot);
+            crate::sound::play(crate::sound::Sound::Shutter);
             if !super::print::open(img) {
+                crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The print window could not be opened.");
             }
             return;
@@ -1549,11 +1574,13 @@ fn perform(hwnd: HWND, act: Action) {
                 (copy_out(img), card)
             };
             if !copied {
+                crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The screenshot could not be copied. It is still open: try again.");
             } else {
                 completed();
                 close(hwnd);
                 config::count(config::Counted::Shot);
+                crate::sound::play(crate::sound::Sound::Shutter);
                 super::thumb::fly_from(from.0, from.1, from.2, from.3);
                 match card {
                     Some(img) if clear => super::thumb::show_clear("Copied", img),
@@ -1576,12 +1603,14 @@ fn perform(hwnd: HWND, act: Action) {
                 if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
                     let _ = std::fs::remove_file(&path);
                 }
+                crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The screenshot could not be saved. It is still open: try again, or copy it.");
                 return;
             }
             completed();
             close(hwnd);
             config::count(config::Counted::Shot);
+            crate::sound::play(crate::sound::Sound::Shutter);
             super::thumb::fly_from(from.0, from.1, from.2, from.3);
             if notify && ext == "png" && clear {
                 super::thumb::show_clear("Saved", img);

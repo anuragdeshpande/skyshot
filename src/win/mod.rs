@@ -613,6 +613,7 @@ pub fn full_save() {
         // (a portable copy whose own folder cannot be made: said, and the picture stays on its
         // card, to copy or to save once a folder is chosen)
         Err(output::Unplaced::Unavailable(dir)) => {
+            crate::sound::play(crate::sound::Sound::Error);
             output::unavailable(&dir);
             thumb::show("Could not save", img);
             return;
@@ -624,9 +625,11 @@ pub fn full_save() {
     // Always shown, whatever the notification setting: nothing else shows that it happened.
     if ok {
         config::count(config::Counted::Shot);
+        crate::sound::play(crate::sound::Sound::Shutter);
         thumb::fly_from(shot.x, shot.y, shot.w, shot.h);
         thumb::show("Saved", img);
     } else {
+        crate::sound::play(crate::sound::Sound::Error);
         notify("Skyshot", "The screenshot could not be saved.");
     }
 }
@@ -1160,6 +1163,8 @@ End skyshot.exe in Task Manager, then start Skyshot again.").as_ptr(), wide("Sky
             // (read now: a history that is not kept forgets the earlier run from this moment)
             crate::history::start();
             clip::start(hwnd);
+            // (the sounds made now, while nothing waits: the first is heard on time)
+            crate::sound::warm();
             // (a settings file that could not be read was kept aside: the user is told)
             for name in config::take_set_aside() {
                 notify("Settings could not be read", &format!("{name} was kept as {name}.bad, and Skyshot started with the usual settings for it."));

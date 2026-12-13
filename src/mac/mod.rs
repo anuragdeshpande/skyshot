@@ -664,8 +664,10 @@ pub fn full_save() {
     // Always said, whatever the notification setting: nothing else shows that it happened.
     if ok {
         config::count(config::Counted::Shot);
+        crate::sound::play(crate::sound::Sound::Shutter);
         thumb::show(img, screen.scale, "Saved");
     } else {
+        crate::sound::play(crate::sound::Sound::Error);
         notify("Skyshot", "The screenshot could not be saved.");
     }
 }
@@ -1094,6 +1096,8 @@ pub fn start_in_place() {
     // (a history that is not kept starts its run here, not at its first use: only in the copy
     // that runs, so a copy whose installer is still open never takes the list over from it)
     crate::history::start();
+    // (the sounds made now, while nothing waits: the first is heard on time)
+    crate::sound::warm();
     // Skyshot's own folder (settings, the clipboard history and its pictures, the group's key)
     // is for this user only: nothing inside it can be read by another, whatever a file's own
     // permissions say.

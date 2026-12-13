@@ -307,6 +307,7 @@ pub fn start_from(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
             rec.render();
         }
         REC.with(|c| *c.borrow_mut() = Some(rec));
+        crate::sound::play(crate::sound::Sound::RecordStart);
         if !pill.is_null() {
             // (a control that is in captures and can only lie over the area waits for the
             // first frame: it is never in that one)
@@ -425,6 +426,7 @@ fn finish(ok: bool, quiet: bool) {
     if quiet {
         if ok {
             crate::config::count(crate::config::Counted::Recording);
+            crate::sound::play(crate::sound::Sound::RecordStop);
         } else {
             let _ = std::fs::remove_file(&rec.path);
         }
@@ -434,12 +436,14 @@ fn finish(ok: bool, quiet: bool) {
         match output::ask_where_recording(std::mem::take(&mut rec.path)) {
             Some(path) => {
                 crate::config::count(crate::config::Counted::Recording);
+                crate::sound::play(crate::sound::Sound::RecordStop);
                 saved(&path)
             }
             None => crate::notify("Recording discarded", ""),
         }
     } else {
         let _ = std::fs::remove_file(&rec.path);
+        crate::sound::play(crate::sound::Sound::Error);
         crate::notify("Skyshot", "The recording could not be saved. Try a smaller area.");
     }
 }

@@ -25,11 +25,13 @@ pub fn repeat_area() {
     // (on the screen it was taken on, wherever the pointer is now)
     let Some(screen) = capture::screens().into_iter().find(|s| Some(s.id) == cfg.last_shot_display) else {
         super::log("quick: the last area's screen is not there");
+        crate::sound::play(crate::sound::Sound::Error);
         crate::notify("That area is not on a screen now", "Capture an area again.");
         return;
     };
     let cursor = cfg.capture_cursor;
     let Some((w, h, px)) = whole_screen(&screen, cursor) else {
+        crate::sound::play(crate::sound::Sound::Error);
         crate::notify("Skyshot", "The screen could not be captured.");
         return;
     };
@@ -87,6 +89,7 @@ pub fn active_window() {
         capture::capture_points(x0, y0, x1 - x0, y1 - y0).map(|(w, h, px)| output::Image { w: w as u32, h: h as u32, px })
     };
     let Some(img) = img else {
+        crate::sound::play(crate::sound::Sound::Error);
         crate::notify("Skyshot", "The screen could not be captured.");
         return;
     };
@@ -109,10 +112,12 @@ fn whole_screen(screen: &capture::Screen, cursor: bool) -> Option<(i32, i32, Vec
 fn deliver(img: output::Image, k: f64) {
     let keep = img.clone();
     if !super::overlay::copy_out(img, k) {
+        crate::sound::play(crate::sound::Sound::Error);
         crate::notify("Skyshot", "The screenshot could not be copied. Try again.");
         return;
     }
     config::count(config::Counted::Shot);
+    crate::sound::play(crate::sound::Sound::Shutter);
     // (as after any copy: with "Show a note after copying and saving" on)
     if config::get().toasts {
         super::thumb::show(keep, k, "Copied");

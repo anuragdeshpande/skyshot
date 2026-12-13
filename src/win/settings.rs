@@ -535,6 +535,7 @@ fn perform(act: Act) {
                 Item::P(p) => flyout::click(p),
                 Item::Guides => config::update(|c| c.guides = !c.guides),
                 Item::WinShadow => crate::ui::settings::toggle_win_shadow(),
+                Item::Sounds => crate::ui::settings::toggle_sounds(),
                 Item::DesktopMenu => crate::toggle_desktop_menu(),
                 Item::HistoryKeep => crate::ui::settings::toggle_history_keep(),
                 Item::Menu(_) | Item::Look(_) | Item::Focus(_) | Item::Far(_) | Item::Count(_) | Item::Grad | Item::Preset(_) => crate::ui::settings::pick_menu(item),

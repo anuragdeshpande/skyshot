@@ -65,8 +65,9 @@ impl Sound {
 ///
 /// (The switch is read on the calling thread, and each thread reads the settings when it first
 /// asks: call this where the rest of the program reads them, on the main thread.)
-#[allow(dead_code)] // (until the capture, the countdown and the recorder call it)
 pub fn play(s: Sound) {
+    #[cfg(test)]
+    ASKED.with(|a| a.borrow_mut().push(s));
     if !allowed(|| crate::config::get().sounds, cfg!(test) || crate::test_mode(), selftest()) {
         return;
     }
@@ -77,7 +78,6 @@ pub fn play(s: Sound) {
 
 /// Makes every sound ahead of time, so that the first one is not late. For when Skyshot
 /// starts and when the switch goes on; does nothing while it is off.
-#[allow(dead_code)]
 pub fn warm() {
     if !allowed(|| crate::config::get().sounds, cfg!(test) || crate::test_mode(), selftest()) {
         return;
@@ -85,6 +85,18 @@ pub fn warm() {
     if let Some(tx) = worker() {
         let _ = tx.send(None);
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For the tests: every sound asked for on this thread, heard or not.
+    static ASKED: std::cell::RefCell<Vec<Sound>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// For the tests: the sounds asked for on this thread since the last look, and none kept.
+#[cfg(test)]
+pub fn asked() -> Vec<Sound> {
+    ASKED.with(|a| std::mem::take(&mut *a.borrow_mut()))
 }
 
 /// Whether anything may be heard: the switch is on, and this is neither a test nor a selftest.
@@ -496,6 +508,83 @@ mod tests {
         // (a test never plays, whatever the switch says: this returns without a thread)
         play(Sound::Shutter);
         warm();
+    }
+
+    /// A test asks for sounds as the program does, and every one is noted (none heard).
+    #[test]
+    fn a_sound_asked_for_is_noted_in_a_test() {
+        asked();
+        play(Sound::Tick);
+        play(Sound::Error);
+        assert_eq!(asked(), vec![Sound::Tick, Sound::Error]);
+        assert!(asked().is_empty());
+    }
+
+    /// Every place of both systems where a picture is taken, a recording starts or ends, text
+    /// is copied or something did not work asks for its sound: next to where it is counted
+    /// (`config::count`) or said (the note of the failure). (The countdown's ticks and the
+    /// switch in Settings have tests of their own, where they are.)
+    #[test]
+    fn every_trigger_asks_for_its_sound() {
+        let files: [(&str, &str); 16] = [
+            ("win/overlay.rs", include_str!("win/overlay.rs")),
+            ("win/mod.rs", include_str!("win/mod.rs")),
+            ("win/quick.rs", include_str!("win/quick.rs")),
+            ("win/pin.rs", include_str!("win/pin.rs")),
+            ("win/scroll.rs", include_str!("win/scroll.rs")),
+            ("win/rec.rs", include_str!("win/rec.rs")),
+            ("mac/overlay.rs", include_str!("mac/overlay.rs")),
+            ("mac/mod.rs", include_str!("mac/mod.rs")),
+            ("mac/quick.rs", include_str!("mac/quick.rs")),
+            ("mac/pin.rs", include_str!("mac/pin.rs")),
+            ("mac/thumb.rs", include_str!("mac/thumb.rs")),
+            ("mac/scroll.rs", include_str!("mac/scroll.rs")),
+            ("mac/rec.rs", include_str!("mac/rec.rs")),
+            ("win/settings.rs", include_str!("win/settings.rs")),
+            ("mac/settings.rs", include_str!("mac/settings.rs")),
+            ("ui/count.rs", include_str!("ui/count.rs")),
+        ];
+        // (what a failure's note says)
+        let failed = ["could not be copied", "could not be saved", "could not be pinned", "No text found", "could not be captured", "could not be started", "could not be written", "Pin limit reached", "not on a screen now", "Couldn't start By hand", "Text cannot be read here", "print window could not be opened"];
+        let n = |f: &str, what: &str| files.iter().find(|x| x.0 == f).unwrap().1.matches(what).count();
+        for (name, src) in files {
+            let lines: Vec<&str> = src.lines().collect();
+            let near = |i: usize, back: usize, ahead: usize, what: &str| lines[i.saturating_sub(back)..(i + ahead + 1).min(lines.len())].iter().any(|l| l.contains(what));
+            for (i, l) in lines.iter().enumerate() {
+                if l.contains("config::Counted::Shot") || (l.contains("config::Counted::Page") && !name.starts_with("win/scroll")) {
+                    assert!(near(i, 0, 2, "Sound::Shutter"), "{name}:{}: counted without the shutter", i + 1);
+                }
+                if l.contains("config::Counted::Recording") {
+                    assert!(near(i, 0, 2, "Sound::RecordStop"), "{name}:{}: a recording ended without its sound", i + 1);
+                }
+                if l.contains("notify(") && failed.iter().any(|f| l.contains(f)) && !l.contains("was copied, but") {
+                    assert!(near(i, 1, 0, "Sound::Error"), "{name}:{}: a failure without its sound", i + 1);
+                }
+            }
+        }
+        // (a whole page: heard when it was copied or saved, else the failure's)
+        assert_eq!(n("win/scroll.rs", "if copied || matches!(filed, Filed::Written) { crate::sound::Sound::Shutter } else { crate::sound::Sound::Error }"), 1);
+        assert_eq!(n("mac/scroll.rs", "Sound::Shutter"), 2);
+        // (a recording begins: once the recorder is there)
+        for f in ["win/rec.rs", "mac/rec.rs"] {
+            let lines: Vec<&str> = files.iter().find(|x| x.0 == f).unwrap().1.lines().collect();
+            let at = lines.iter().position(|l| l.contains("*c.borrow_mut() = Some(rec));")).expect(f);
+            assert!(lines[at + 1].contains("Sound::RecordStart"), "{f}");
+            assert_eq!(n(f, "Sound::RecordStart"), 1, "{f}");
+        }
+        // (the text picked, and a colour, are on the clipboard: the soft sound)
+        for f in ["win/overlay.rs", "mac/overlay.rs"] {
+            assert_eq!(n(f, "Sound::TextCopied"), 2, "{f}");
+        }
+        // (the sounds are made when Skyshot starts, and the switch is there on both systems)
+        for f in ["win/mod.rs", "mac/mod.rs"] {
+            assert_eq!(n(f, "crate::sound::warm();"), 1, "{f}");
+        }
+        for f in ["win/settings.rs", "mac/settings.rs"] {
+            assert_eq!(n(f, "Item::Sounds => crate::ui::settings::toggle_sounds()"), 1, "{f}");
+        }
+        // (and the countdown: its first number, and each one after)
+        assert_eq!(n("ui/count.rs", "crate::sound::Sound::LastTick } else { crate::sound::Sound::Tick }"), 2);
     }
 
     /// For listening: `SKYSHOT_SOUNDS_DIR=folder cargo test --release sounds_to_files -- --ignored`

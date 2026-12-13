@@ -92,6 +92,7 @@ struct Done {
 pub fn finished(ptr: usize) {
     ACTIVE.store(false, Ordering::SeqCst);
     if ptr == 0 {
+        crate::sound::play(crate::sound::Sound::Error);
         crate::notify("Skyshot", "The page could not be captured.");
         return;
     }
@@ -102,6 +103,7 @@ pub fn finished(ptr: usize) {
     super::log(&format!("scroll: {} MB on the clipboard ({copied}) in {:.0} ms", png.len() / 1_000_000, t0.elapsed().as_secs_f64() * 1000.0));
     if copied {
         crate::config::count(crate::config::Counted::Page);
+        crate::sound::play(crate::sound::Sound::Shutter);
         // (the switch as it is now, not as it was when the capture began)
         let share = super::clip::sharing_pictures();
         if history {
@@ -122,6 +124,7 @@ pub fn finished(ptr: usize) {
             // (the card in the corner, as after any capture)
             super::thumb::show(page, scale, "Page copied");
         } else {
+            crate::sound::play(crate::sound::Sound::Error);
             crate::notify("Skyshot", "The page could not be copied, and was not saved.");
         }
         return;
@@ -129,6 +132,7 @@ pub fn finished(ptr: usize) {
     let written = crate::config::write_safely(&path, &png);
     super::log(&format!("scroll: file written {:.0} ms after the capture ended", t0.elapsed().as_secs_f64() * 1000.0));
     if written {
+        if !copied { crate::sound::play(crate::sound::Sound::Shutter); }
         // (a page cut at the height limit, or stopped early, says so: else it looks like a
         // fault. Short, to fit the card's strip; the card's own button copies it again.)
         let part = PART.swap(false, Ordering::SeqCst);
@@ -140,6 +144,7 @@ pub fn finished(ptr: usize) {
     } else if copied {
         crate::notify("Skyshot", "The page was copied, but could not be saved.");
     } else {
+        crate::sound::play(crate::sound::Sound::Error);
         crate::notify("Skyshot", "The page could not be copied or saved.");
     }
 }

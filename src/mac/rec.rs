@@ -314,6 +314,7 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool) {
         return;
     };
     let Some((display, own)) = shareable(&screen) else {
+        crate::sound::play(crate::sound::Sound::Error);
         crate::notify("Skyshot", "The recording could not be started.");
         return;
     };
@@ -323,6 +324,7 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool) {
     if gif {
         let enc = std::fs::File::create(&path).ok().and_then(|f| gif::Encoder::new(std::io::BufWriter::new(f), fw as u16, fh as u16, &[]).ok());
         let Some(mut enc) = enc else {
+            crate::sound::play(crate::sound::Sound::Error);
             crate::notify("Skyshot", "The recording could not be saved.");
             return;
         };
@@ -333,6 +335,7 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool) {
         // that kept the name goes just before)
         let _ = std::fs::remove_file(&path);
         let Some((writer, input, adaptor)) = (unsafe { mp4_writer(&path, fw, fh) }) else {
+            crate::sound::play(crate::sound::Sound::Error);
             crate::notify("Skyshot", "The recording could not be saved.");
             return;
         };
@@ -376,6 +379,7 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool) {
             dispatch_release(queue);
         }
         if !added {
+            crate::sound::play(crate::sound::Sound::Error);
             crate::notify("Skyshot", "The recording could not be started.");
             let _ = std::fs::remove_file(&path);
             return;
@@ -426,6 +430,7 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool) {
             f.close();
         }
         let _ = std::fs::remove_file(&path);
+        crate::sound::play(crate::sound::Sound::Error);
         crate::notify("Skyshot", "The recording could not be started.");
         return;
     };
@@ -434,6 +439,7 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool) {
     rec.render();
     rec.pill.show(false);
     REC.with(|c| *c.borrow_mut() = Some(rec));
+    crate::sound::play(crate::sound::Sound::RecordStart);
     super::start_timer(super::Timer::Rec, 0.25);
 }
 
@@ -492,6 +498,7 @@ pub fn finished(ok: bool) {
         match output::ask_where_recording(std::mem::take(&mut rec.path)) {
             Some(path) => {
                 crate::config::count(crate::config::Counted::Recording);
+                crate::sound::play(crate::sound::Sound::RecordStop);
                 // (its card in the corner: its first picture, Trim, its folder)
                 super::thumb::show_film("Recording saved", &path)
             }
@@ -499,6 +506,7 @@ pub fn finished(ok: bool) {
         }
     } else {
         let _ = std::fs::remove_file(&rec.path);
+        crate::sound::play(crate::sound::Sound::Error);
         crate::notify("Recording stopped", "It could not be written. Try a smaller area, or free some disk space.");
     }
 }

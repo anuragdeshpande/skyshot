@@ -129,6 +129,8 @@ pub struct Count {
     rem0: f32,
     dim0: f32,
     reduced: bool,
+    /// The number the countdown shows now, as last heard: a new one ticks (`count_tick`).
+    heard: u8,
 }
 
 /// One frame's numbers, as the mockup's `frameVals`.
@@ -984,7 +986,9 @@ impl Overlay {
             rem0: 0.0,
             dim0: 0.0,
             reduced: crate::ui::anim::reduced() || !self.animate,
+            heard: secs,
         });
+        crate::sound::play(if secs <= 1 { crate::sound::Sound::LastTick } else { crate::sound::Sound::Tick });
         self.inval = Some(self.bounds());
         true
     }
@@ -1050,7 +1054,15 @@ impl Overlay {
                 Btn::Gif => Step::Start(Action::Gif),
                 _ => Step::Shoot,
             },
-            Phase::Go => Step::Run,
+            Phase::Go => {
+                // (each new number is heard as it comes, the last a little brighter)
+                let n = (((c.total() - t) / 1000.0).ceil() as u8).clamp(1, c.secs.max(1));
+                if n != c.heard {
+                    c.heard = n;
+                    crate::sound::play(if n == 1 { crate::sound::Sound::LastTick } else { crate::sound::Sound::Tick });
+                }
+                Step::Run
+            }
             _ if t >= c.back_len() => {
                 self.count = None;
                 self.mouse_back();
@@ -1110,6 +1122,7 @@ impl Overlay {
     /// desktop (the area and the marks are places on it). Else nothing changes.
     /// The windows that were on the old picture are not known to be on the new one: the area
     /// is no longer a picked window's (`retake_with` when the system has looked again).
+    #[cfg_attr(not(test), allow(dead_code))] // (each system now looks again: `retake_with`)
     pub fn retake(&mut self, shot: Shot) -> bool {
         self.retake_with(shot, None)
     }
@@ -2097,5 +2110,50 @@ mod tests {
         assert!(!o.count_shot(None));
         assert_eq!((o.sel, o.win_shadow(), o.count.as_ref().map(|c| c.phase)), (Some(win), Some(8.0), Some(Phase::Cancel)));
         crate::config::update(|c| c.window_shadow = before);
+    }
+
+    /// Each second of a countdown is heard once, as its number comes: the first at once, the
+    /// last a little brighter; nothing more until zero, nor while the menu grows back. The same
+    /// in every style, for a capture and a recording, and with less motion.
+    #[test]
+    fn each_number_of_a_countdown_ticks_once() {
+        use crate::sound::{asked, Sound::*};
+        for style in [Style::Bang, Style::Follow, Style::Edge] {
+            for (src, secs) in [(Btn::Delay, 3u8), (Btn::Record, 5), (Btn::Gif, 1)] {
+                for animate in [true, false] {
+                    let what = format!("{style:?}, {src:?} for {secs} s, motion {animate}");
+                    let mut o = fresh(1.0, None);
+                    o.animate = animate;
+                    asked();
+                    assert!(o.count_start(src, secs), "{what}");
+                    o.count.as_mut().unwrap().style = style;
+                    assert_eq!(asked(), vec![if secs == 1 { LastTick } else { Tick }], "{what}: at the start");
+                    let mut heard = Vec::new();
+                    // (a frame every 16 ms, and the frames of one number ask for nothing more)
+                    let mut ms = 0.0;
+                    while ms < secs as f32 * 1000.0 {
+                        o.count_age(ms);
+                        assert_eq!(o.count_tick(), Step::Run, "{what} at {ms}");
+                        heard.extend(asked());
+                        ms += 16.0;
+                    }
+                    let mut want = vec![Tick; secs.saturating_sub(2) as usize];
+                    if secs > 1 {
+                        want.push(LastTick);
+                    }
+                    assert_eq!(heard, want, "{what}");
+                    o.count_age(secs as f32 * 1000.0 + 1.0);
+                    assert_ne!(o.count_tick(), Step::Run, "{what}: zero");
+                    if src == Btn::Delay {
+                        assert!(o.count_shot(Some(again(&o))));
+                        for ms in [10.0, 200.0, 900.0] {
+                            o.count_age(ms);
+                            o.count_tick();
+                        }
+                    }
+                    assert!(asked().is_empty(), "{what}: heard after zero");
+                }
+            }
+        }
     }
 }

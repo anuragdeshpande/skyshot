@@ -78,6 +78,7 @@ pub fn open(video: bool) {
     crate::ui::anim::set_reduced(super::settings::reduce_motion());
     let t0 = std::time::Instant::now();
     let Some((shot, screen)) = grab_screen() else {
+        crate::sound::play(crate::sound::Sound::Error);
         crate::notify("Skyshot", "The screen could not be captured.");
         return;
     };
@@ -451,7 +452,9 @@ fn perform(act: Action) {
             remember_shot();
             close();
             config::count(config::Counted::Shot);
+            crate::sound::play(crate::sound::Sound::Shutter);
             if !super::print::open(img) {
+                crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The print window could not be opened.");
             }
         }
@@ -482,12 +485,14 @@ fn perform(act: Action) {
                 None => copy_out(img, k),
             };
             if !copied {
+                crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The screenshot could not be copied. It is still open: try again.");
                 return;
             }
             remember_shot();
             close();
             config::count(config::Counted::Shot);
+            crate::sound::play(crate::sound::Sound::Shutter);
             // (the thumbnail of what was copied, in place of a note)
             match keep {
                 Some(img) if is_clear => super::thumb::show_clear(img, k, "Copied"),
@@ -506,10 +511,12 @@ fn perform(act: Action) {
                 return;
             }
             if !super::clip::copy_again(&hex) {
+                crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The colour could not be copied. Try again.");
                 return;
             }
             close();
+            crate::sound::play(crate::sound::Sound::TextCopied);
             crate::notify("Copied the colour", &hex);
         }
         Action::Ocr => {
@@ -551,6 +558,7 @@ fn perform(act: Action) {
                 return;
             };
             if super::pin::count() >= crate::ui::pin::MAX {
+                crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "Pin limit reached. Close a pinned picture and try again.");
                 return;
             }
@@ -558,11 +566,13 @@ fn perform(act: Action) {
             // still open)
             let clear = OV.with(|o| o.try_borrow().ok().and_then(|g| g.as_ref().map(|h| h.ov.shaped()))).unwrap_or(false);
             if !super::pin::open_with(img, x, y, k, clear) {
+                crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The picture could not be pinned. It is still open.");
                 return;
             }
             remember_shot();
             close();
+            crate::sound::play(crate::sound::Sound::Shutter);
         }
         Action::Save | Action::SavePdf => {
             if !OV.with(|o| o.try_borrow().map(|g| g.as_ref().map(|h| h.ov.sel.is_some()).unwrap_or(false)).unwrap_or(false)) {
@@ -605,12 +615,14 @@ fn perform(act: Action) {
                         }
                     }
                 });
+                crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The screenshot could not be saved. It is still open: try again or copy it.");
             } else {
                 let k = scale_now();
                 remember_shot();
                 close();
                 config::count(config::Counted::Shot);
+                crate::sound::play(crate::sound::Sound::Shutter);
                 if config::get().toasts && ext == "png" && clear.is_some() {
                     super::thumb::show_clear(clear.unwrap_or(img), k, "Saved");
                 } else if config::get().toasts && ext == "png" {
@@ -662,7 +674,7 @@ fn hid_private(read: super::ocr::Read) {
             }
         }
         super::ocr::Read::Nothing => crate::notify("Nothing private found", "No text could be read in the selection."),
-        super::ocr::Read::Unavailable => crate::notify("Text cannot be read here", "The text recognition of macOS did not answer. Try again."),
+        super::ocr::Read::Unavailable => { crate::sound::play(crate::sound::Sound::Error); crate::notify("Text cannot be read here", "The text recognition of macOS did not answer. Try again.") }
     }
 }
 
@@ -719,11 +731,12 @@ fn ocr_wait(gen: u64) {
                 ok
             });
             if !shown {
+                crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("No text found", "Nothing in the selection could be read as text.");
             }
         }
-        super::ocr::Read::Nothing => crate::notify("No text found", "Nothing in the selection could be read as text."),
-        super::ocr::Read::Unavailable => crate::notify("Text cannot be read here", "The text recognition of macOS did not answer. Try again."),
+        super::ocr::Read::Nothing => { crate::sound::play(crate::sound::Sound::Error); crate::notify("No text found", "Nothing in the selection could be read as text.") }
+        super::ocr::Read::Unavailable => { crate::sound::play(crate::sound::Sound::Error); crate::notify("Text cannot be read here", "The text recognition of macOS did not answer. Try again.") }
     }
 }
 
@@ -739,11 +752,13 @@ fn copy_picked() {
     }
     // (the picture stays open until the text is on the clipboard)
     if !super::clip::copy_again(&t) {
+        crate::sound::play(crate::sound::Sound::Error);
         crate::notify("Skyshot", "The text could not be copied. The screenshot is still open: try again.");
         return;
     }
     remember_shot();
     close();
+    crate::sound::play(crate::sound::Sound::TextCopied);
     let first: String = t.lines().next().unwrap_or("").chars().take(46).collect();
     let more = t.chars().count() > first.chars().count();
     crate::notify("Copied the text", &format!("{}{}", first, if more { "…" } else { "" }));

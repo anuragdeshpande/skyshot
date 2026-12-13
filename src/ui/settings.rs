@@ -87,11 +87,15 @@ pub const HISTORY_KEEP: usize = 9;
 pub const SHARE_PINS: usize = 10;
 /// The four switches of the menu on the Appearance tab (`MENU_SWITCHES`), after the rest.
 pub const MENU_SW: usize = 11;
-pub const SWITCHES: usize = 18;
+pub const SWITCHES: usize = 19;
 /// "Window captures with shadow", on the Capture tab.
 pub const WIN_SHADOW_SW: usize = 17;
 /// What that switch says.
 pub const WIN_SHADOW: (&str, &str) = ("Window captures with shadow", "Add a shadow to windows you pick by clicking");
+/// "Sounds", on the General tab.
+pub const SOUNDS_SW: usize = 18;
+/// What that switch says (short enough to stand beside the switch at 200 %).
+pub const SOUNDS: (&str, &str) = ("Sounds", "When a picture is taken, a countdown ticks and a recording starts or stops");
 /// How many rows of switches the Capture tab's first card has before the desktop's entry:
 /// guide lines and the panel's three, and the window's shadow where this system gives one.
 pub const CAPTURE_ROWS: f32 = if crate::ui::overlay::backdrop::WIN_SHADOW { 5.0 } else { 4.0 };
@@ -168,11 +172,23 @@ pub enum Item {
     DesktopMenu,
     /// "Window captures with shadow" on the Capture tab (`config.window_shadow`).
     WinShadow,
+    /// "Sounds" on the General tab (`config.sounds`).
+    Sounds,
 }
 
 /// The switch of the window's shadow is clicked.
 pub fn toggle_win_shadow() {
     crate::config::update(|c| c.window_shadow = !c.window_shadow);
+}
+
+/// The switch of the sounds is clicked. Switched on, the sounds are made ready and the shutter
+/// is heard at once: what will be heard.
+pub fn toggle_sounds() {
+    crate::config::update(|c| c.sounds = !c.sounds);
+    if crate::config::get().sounds {
+        crate::sound::warm();
+        crate::sound::play(crate::sound::Sound::Shutter);
+    }
 }
 
 /// Which of the panel's switches is "Start with Windows".
@@ -794,7 +810,7 @@ pub fn switches() -> [bool; SWITCHES] {
     let desk = crate::desktop_menu_on();
     #[cfg(not(windows))]
     let desk = c.desktop_menu;
-    [t[0], t[1], t[2], t[3], t[4], t[5], c.guides, c.share_clip, c.share_pictures, c.history_keep, c.share_pins, c.menu_labels, c.menu_keys, c.menu_fav, c.menu_order, desk, c.menu_grad, c.window_shadow]
+    [t[0], t[1], t[2], t[3], t[4], t[5], c.guides, c.share_clip, c.share_pictures, c.history_keep, c.share_pins, c.menu_labels, c.menu_keys, c.menu_fav, c.menu_order, desk, c.menu_grad, c.window_shadow, c.sounds]
 }
 
 /// A switch of the Menu tab is clicked.
@@ -912,13 +928,14 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
     let chip = |label: &str| text::measure(label, Font::Small, s).0 as f32 / s + 16.0;
     match v.tab {
         0 => {
-            // Start with the system, the note. (The theme is on the Appearance tab, the updates
-            // on the About tab.)
-            cards.push([TOP, 2.0 * ROW]);
+            // Start with the system, the note, the sounds. (The theme is on the Appearance tab,
+            // the updates on the About tab.)
+            cards.push([TOP, 3.0 * ROW]);
             it.push((Item::P(PItem::Toggle(5)), [cx, TOP, cw, ROW]));
             it.push((Item::P(PItem::Toggle(1)), [cx, TOP + ROW, cw, ROW]));
+            it.push((Item::Sounds, [cx, TOP + 2.0 * ROW, cw, ROW]));
             // The clipboard history: kept or not, and how many entries.
-            let y = TOP + 2.0 * ROW + GAP;
+            let y = TOP + 3.0 * ROW + GAP;
             cards.push([y, 2.0 * ROW]);
             it.push((Item::HistoryKeep, [cx, y, cw, ROW]));
             it.push((Item::HistoryMax, [cx + cw - 12.0 - 190.0, y + ROW, 190.0, ROW]));
@@ -1840,6 +1857,13 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                     labels.push((WIN_SHADOW.1.into(), x + 12.0, y + 24.0, Font::Small, muted()));
                     switch(&mut pm, x, y, w, h, v.knobs[WIN_SHADOW_SW]);
                 }
+                Item::Sounds => {
+                    line(&mut pm, y);
+                    row_light(&mut pm);
+                    labels.push((SOUNDS.0.into(), x + 12.0, y + 5.0, Font::Body, soft()));
+                    labels.push((SOUNDS.1.into(), x + 12.0, y + 24.0, Font::Small, muted()));
+                    switch(&mut pm, x, y, w, h, v.knobs[SOUNDS_SW]);
+                }
                 Item::DesktopMenu => {
                     line(&mut pm, y);
                     row_light(&mut pm);
@@ -2094,7 +2118,7 @@ mod tests {
                     assert!(has(1, i), "{i:?} is gone from the Capture tab");
                 }
                 // (and the rest of the window: General, Shortcuts, About as they were)
-                for i in [Item::P(PItem::Toggle(5)), Item::P(PItem::Toggle(1)), Item::HistoryKeep, Item::HistoryMax] {
+                for i in [Item::P(PItem::Toggle(5)), Item::P(PItem::Toggle(1)), Item::Sounds, Item::HistoryKeep, Item::HistoryMax] {
                     assert!(has(0, i), "{i:?}");
                 }
                 assert!(has(KEYS_TAB, Item::ResetKeys) && has(KEYS_TAB, Item::P(PItem::Key(0))));
@@ -2543,6 +2567,41 @@ mod tests {
                 None => assert!(!offers_desktop_menu() && cards[0] == [TOP, CAPTURE_ROWS * ROW]),
             }
         }
+    }
+
+    /// "Sounds" is a switch of its own on the General tab, under the note, its words beside
+    /// the switch at every scaling; off at first. Switched on, the shutter is heard at once;
+    /// switched off, nothing.
+    #[test]
+    fn the_sounds_switch_is_on_the_general_tab_and_plays_the_shutter() {
+        use crate::sound::{asked, Sound};
+        let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!crate::config::Config::default().sounds);
+        let v = View { tab: 0, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
+        let its = items(&v, 1.0);
+        let at = |i: Item| its.iter().find(|(x, _)| *x == i).map(|(_, r)| *r);
+        let (note, sounds, keep) = (at(Item::P(PItem::Toggle(1))).unwrap(), at(Item::Sounds).expect("the switch"), at(Item::HistoryKeep).unwrap());
+        assert!(sounds[1] >= note[1] + note[3] - 0.5 && keep[1] >= sounds[1] + sounds[3] + GAP - 0.5, "{note:?} {sounds:?} {keep:?}");
+        for tab in 1..TABS.len() {
+            assert!(!items(&View { tab, ..v.clone() }, 1.0).iter().any(|(i, _)| *i == Item::Sounds), "tab {tab}");
+        }
+        // (both lines beside the switch, with 12 on both its sides)
+        let room = content().1 - 12.0 - (12.0 + 36.0 + 12.0);
+        for s in [1.0f32, 1.25, 1.5, 2.0] {
+            for (t, f) in [(SOUNDS.0, Font::Body), (SOUNDS.1, Font::Small)] {
+                assert!(text::measure(t, f, s).0 as f32 / s <= room, "{t:?} at {s}");
+            }
+        }
+        let before = crate::config::get().sounds;
+        crate::config::update(|c| c.sounds = false);
+        asked();
+        toggle_sounds();
+        assert!(crate::config::get().sounds && switches()[SOUNDS_SW]);
+        assert_eq!(asked(), vec![Sound::Shutter]);
+        toggle_sounds();
+        assert!(!crate::config::get().sounds && !switches()[SOUNDS_SW]);
+        assert!(asked().is_empty());
+        crate::config::update(|c| c.sounds = before);
     }
 
     #[test]

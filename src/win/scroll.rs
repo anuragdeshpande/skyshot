@@ -106,6 +106,7 @@ pub fn finished() {
         return;
     }
     let Some(Done { img, png }) = done else {
+        crate::sound::play(crate::sound::Sound::Error);
         crate::notify("Skyshot", "The page could not be captured.");
         return;
     };
@@ -139,6 +140,7 @@ pub fn finished() {
     };
     // (a page cut at the height limit, or stopped early, says so: else it looks like a fault)
     let part = [&PART, &CUT, &STOPPED].map(|f| f.swap(false, Ordering::SeqCst)).contains(&true);
+    crate::sound::play(if copied || matches!(filed, Filed::Written) { crate::sound::Sound::Shutter } else { crate::sound::Sound::Error });
     let (card, note) = told(copied, filed, part);
     if let Some(note) = note {
         crate::notify("Skyshot", note);
@@ -562,6 +564,7 @@ pub fn start_hand(l: i32, t: i32, r: i32, b: i32) {
     // no way to end it: then it does not begin, and says so)
     if let Some(Err(need)) = start_with(&mut parts) {
         log(&format!("scroll by hand: not begun, {} could not be had", ["the window", "its picture", "the clock", "the watch on the mouse", "the watch on the keys"][need as usize]));
+        crate::sound::play(crate::sound::Sound::Error);
         crate::notify("Couldn't start By hand", "Nothing was captured. Please try again.");
     }
 }
