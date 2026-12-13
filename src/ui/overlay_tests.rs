@@ -6150,7 +6150,8 @@ fn every_countdown_look_draws_its_frames() {
                 assert!(o.count_shot(Some(other_shot())));
                 o.count_age(300.0);
                 let (back, buf) = pane_of(&o);
-                assert!(back.w() == big.w() && shown_and_red(&buf).0 > 1000, "{what}: the menu grows back");
+                // (Big bang's picture has room for its shock line, which runs out past the menu)
+                assert!(if style == count::Style::Bang { back.w() >= big.w() } else { back.w() == big.w() } && shown_and_red(&buf).0 > 1000, "{what}: the menu grows back");
                 assert!(o.count_veil() > 0.99);
             }
         }
@@ -6376,7 +6377,13 @@ fn countdown_frame_time() {
                 };
                 let (m1, w1) = time(&mut o, 0.0, 760.0);
                 let (m2, w2) = time(&mut o, 800.0, 2600.0);
-                eprintln!("{style:?} over {kind:?} at {size}: shrinking median {m1:.1} ms, worst {w1:.1} ms; counting median {m2:.1} ms, worst {w2:.1} ms");
+                // (the last second, with its beats, its tremble and the number punched in)
+                let (m3, w3) = time(&mut o, 1960.0, 2860.0);
+                // (and the return over the new picture: Big bang's flash, shock line and sparks)
+                o.count_age(3001.0);
+                assert!(o.count_shot(Some(Shot { x: 0, y: 0, w, h, px: o.shot.px.clone() })));
+                let (m4, w4) = time(&mut o, 0.0, 690.0);
+                eprintln!("{style:?} over {kind:?} at {size}: shrinking median {m1:.1} ms, worst {w1:.1} ms; counting median {m2:.1} ms, worst {w2:.1} ms; last second median {m3:.1} ms, worst {w3:.1} ms; return median {m4:.1} ms, worst {w4:.1} ms");
             }
         }
     }

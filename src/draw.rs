@@ -1771,18 +1771,26 @@ pub fn draw_icon_turned(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: 
             pb.line_to(10.4, 13.4);
         }
         Icon::Scroll => {
-            // a page with an arrow running down past its lower edge
-            pb.move_to(5.0, 12.5);
-            pb.line_to(5.0, 4.5);
-            pb.quad_to(5.0, 3.0, 6.5, 3.0);
-            pb.line_to(13.5, 3.0);
-            pb.quad_to(15.0, 3.0, 15.0, 4.5);
-            pb.line_to(15.0, 12.5);
-            pb.move_to(10.0, 7.0);
-            pb.line_to(10.0, 17.0);
-            pb.move_to(7.0, 14.0);
-            pb.line_to(10.0, 17.0);
-            pb.line_to(13.0, 14.0);
+            // A small page, and under it two chevrons: it goes on downwards. (It was a box
+            // with an arrow down through its open foot, which read as Save beside Save: now
+            // nothing of it is a square, a tray or an arrow.)
+            if let Some(p) = rrect(5.0, 2.6, 10.0, 6.6, 1.7) {
+                pb.push_path(&p);
+            }
+            pb.move_to(6.2, 11.0);
+            pb.line_to(10.0, 13.7);
+            pb.line_to(13.8, 11.0);
+            pb.move_to(6.2, 14.7);
+            pb.line_to(10.0, 17.4);
+            pb.line_to(13.8, 14.7);
+            // (a line of text on the page, finer)
+            let mut w = PathBuilder::new();
+            w.move_to(7.7, 5.9);
+            w.line_to(12.3, 5.9);
+            if let Some(p) = w.finish() {
+                let stroke = Stroke { width: 1.3, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
+                pm.stroke_path(&p, &paint(rgb, 255), &stroke, t, None);
+            }
         }
         Icon::Pdf => {
             // The page, in the same line as the other icons...
@@ -1842,30 +1850,18 @@ pub fn draw_icon_turned(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: 
             pb.line_to(13.0, 11.8);
         }
         Icon::Ocr => {
-            // The four corners of a frame...
-            pb.move_to(3.0, 6.5);
-            pb.line_to(3.0, 4.5);
-            pb.cubic_to(3.0, 3.7, 3.7, 3.0, 4.5, 3.0);
-            pb.line_to(6.5, 3.0);
-            pb.move_to(13.5, 3.0);
-            pb.line_to(15.5, 3.0);
-            pb.cubic_to(16.3, 3.0, 17.0, 3.7, 17.0, 4.5);
-            pb.line_to(17.0, 6.5);
-            pb.move_to(17.0, 13.5);
-            pb.line_to(17.0, 15.5);
-            pb.cubic_to(17.0, 16.3, 16.3, 17.0, 15.5, 17.0);
-            pb.line_to(13.5, 17.0);
-            pb.move_to(6.5, 17.0);
-            pb.line_to(4.5, 17.0);
-            pb.cubic_to(3.7, 17.0, 3.0, 16.3, 3.0, 15.5);
-            pb.line_to(3.0, 13.5);
-            // ...and three lines of text in it.
-            pb.move_to(6.5, 7.2);
-            pb.line_to(13.5, 7.2);
-            pb.move_to(6.5, 10.0);
-            pb.line_to(13.5, 10.0);
-            pb.move_to(6.5, 12.8);
-            pb.line_to(10.8, 12.8);
+            // The four corners of a frame, as far out as Copy and Save reach...
+            for (x, y, dx, dy) in [(3.5, 3.5, 1.0, 1.0), (16.5, 3.5, -1.0, 1.0), (16.5, 16.5, -1.0, -1.0), (3.5, 16.5, 1.0, -1.0)] {
+                pb.move_to(x, y + 3.2 * dy);
+                pb.line_to(x, y + 1.5 * dy);
+                pb.cubic_to(x, y + 0.7 * dy, x + 0.7 * dx, y, x + 1.5 * dx, y);
+                pb.line_to(x + 3.2 * dx, y);
+            }
+            // ...and a letter in it: the text that is read.
+            pb.move_to(7.0, 7.3);
+            pb.line_to(13.0, 7.3);
+            pb.move_to(10.0, 7.3);
+            pb.line_to(10.0, 13.2);
         }
         Icon::Pin => {
             pb.move_to(6.8, 3.4);
@@ -1894,34 +1890,47 @@ pub fn draw_icon_turned(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: 
             pb.line_to(12.2, 8.6);
         }
         Icon::Backdrop => {
-            if let Some(p) = rrect(2.5, 3.5, 15.0, 13.0, 3.2) {
+            // The ground, a frame with soft corners as large as Copy and Save, and the picture
+            // that lies on it: solid, with its shadow, so that the two are never two frames
+            // one in the other.
+            if let Some(p) = rrect(3.5, 3.5, 13.0, 13.0, 3.4) {
                 pb.push_path(&p);
             }
-            if let Some(p) = rrect(6.0, 7.0, 8.0, 6.0, 1.4) {
-                pb.push_path(&p);
+            if let Some(p) = rrect(7.5, 7.8, 6.4, 5.8, 1.5) {
+                pm.fill_path(&p, &paint(rgb, 105), FillRule::Winding, t, None);
+            }
+            if let Some(p) = rrect(6.3, 6.4, 6.4, 5.8, 1.4) {
+                pm.fill_path(&p, &paint(rgb, 255), FillRule::Winding, t, None);
             }
         }
         Icon::Margin => {
-            if let Some(p) = rrect(7.0, 7.0, 6.0, 6.0, 1.2) {
+            // The picture, and round it the corners of the room it is given.
+            if let Some(p) = rrect(7.2, 7.2, 5.6, 5.6, 1.3) {
                 pb.push_path(&p);
             }
-            for (x, y, dx, dy) in [(3.0, 3.0, 1.0, 1.0), (17.0, 3.0, -1.0, 1.0), (3.0, 17.0, 1.0, -1.0), (17.0, 17.0, -1.0, -1.0)] {
-                pb.move_to(x + 3.0 * dx, y);
-                pb.line_to(x, y);
-                pb.line_to(x, y + 3.0 * dy);
+            for (x, y, dx, dy) in [(3.5, 3.5, 1.0, 1.0), (16.5, 3.5, -1.0, 1.0), (16.5, 16.5, -1.0, -1.0), (3.5, 16.5, 1.0, -1.0)] {
+                pb.move_to(x, y + 2.6 * dy);
+                pb.line_to(x, y + 1.5 * dy);
+                pb.cubic_to(x, y + 0.7 * dy, x + 0.7 * dx, y, x + 1.5 * dx, y);
+                pb.line_to(x + 2.6 * dx, y);
             }
         }
         Icon::Wheel => {
-            // the body, round at both ends, and the wheel in its upper half
-            pb.move_to(5.5, 8.0);
-            pb.cubic_to(5.5, 5.0, 7.5, 3.0, 10.0, 3.0);
-            pb.cubic_to(12.5, 3.0, 14.5, 5.0, 14.5, 8.0);
-            pb.line_to(14.5, 12.0);
-            pb.cubic_to(14.5, 15.0, 12.5, 17.0, 10.0, 17.0);
-            pb.cubic_to(7.5, 17.0, 5.5, 15.0, 5.5, 12.0);
+            // A mouse with its wheel, and beside it the way the page is moved: down.
+            pb.move_to(4.0, 7.3);
+            pb.cubic_to(4.0, 5.2, 5.7, 3.5, 7.75, 3.5);
+            pb.cubic_to(9.8, 3.5, 11.5, 5.2, 11.5, 7.3);
+            pb.line_to(11.5, 12.7);
+            pb.cubic_to(11.5, 14.8, 9.8, 16.5, 7.75, 16.5);
+            pb.cubic_to(5.7, 16.5, 4.0, 14.8, 4.0, 12.7);
             pb.close();
-            pb.move_to(10.0, 6.0);
-            pb.line_to(10.0, 9.0);
+            pb.move_to(7.75, 6.3);
+            pb.line_to(7.75, 8.7);
+            pb.move_to(15.2, 6.2);
+            pb.line_to(15.2, 13.6);
+            pb.move_to(13.2, 11.6);
+            pb.line_to(15.2, 13.6);
+            pb.line_to(17.2, 11.6);
         }
         Icon::Camera => {
             pb.move_to(3.5, 7.2);

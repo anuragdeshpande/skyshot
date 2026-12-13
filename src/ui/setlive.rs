@@ -8,15 +8,20 @@
 //! opens as in a capture. Nothing there is ever run: a click does nothing, nothing is
 //! captured, and nothing is written to the settings.
 //!
-//! The menu is shown smaller than it is, by one measure for each kind of menu, so that it fits
-//! the panel at its largest size too (the toolbar is long); the size chosen still shows, as
-//! the menu growing and shrinking on its page. Where the picture would be very small it is
-//! drawn at twice the size and averaged down.
+//! The menu fills the picture: it is shown at its real size where the panel has room for it,
+//! and no smaller than it must be to fit (`zoom_of`: the toolbar is long). The size chosen
+//! still shows, as the menu growing and shrinking on its page. Where the picture would be very
+//! small it is drawn at twice the size and averaged down. Every pixel of the picture is solid:
+//! nothing of the screen behind the panel's window shows through it.
 //!
 //! Each system shows the panel in a window of its own (src/win/settings.rs): it slides out
 //! from the Settings window's edge while the Appearance tab is open (`shown`), is drawn again
 //! only while something in it moves (`animating`), and tells where the pointer is (`pointer`).
 //! With less motion asked for nothing slides and nothing plays: the pictures are stills.
+//!
+//! The made-up screen is as high as the panel ever gets, and the panel shows the middle of it:
+//! while the Settings window's height glides (options opening and shutting) the picture is cut
+//! anew and not built anew, and the panel's glass is filled once and kept (`glass`).
 
 use crate::draw::*;
 use crate::glass;
@@ -37,24 +42,52 @@ pub const LIVE_HERE: bool = cfg!(windows);
 
 // Design units (multiplied by the display scaling).
 /// How wide the panel is at most and at least, and how far it stands from the Settings window.
-pub const WIDE: f32 = 560.0;
+/// (At most a little wider than the Settings window itself: on a screen 1920 units wide the
+/// room beside the window in the middle of it is about 600, on a larger one all of this.)
+pub const WIDE: f32 = 720.0;
 pub const NARROW: f32 = 300.0;
 pub const GAP: f32 = 8.0;
 /// Its head, with its title and what it is for; the room round the picture.
-const HEAD: f32 = 50.0;
-const PAD: f32 = 10.0;
+const HEAD: f32 = 48.0;
+const PAD: f32 = 8.0;
 pub const TITLE: &str = "Live preview";
 pub const HINT: &str = "Point at an option, or try the menu here";
 /// How long the panel takes to slide out or back (s).
 const SLIDE: f32 = 0.26;
 
-/// How wide the made-up screen is, in the overlay's units, for each kind of menu: room for the
-/// menu at 150 % with everything open on it.
-const STAGE: [f32; 3] = [1060.0, 790.0, 830.0];
+/// How much room each kind of menu needs at its own size (100 %), in the overlay's units: the
+/// toolbar's length, a ring's reach to either side with what opens on it. And the room round
+/// that, whatever the size.
+const REACH: [f32; 3] = [724.0, 380.0, 456.0];
+const ROUND: [f32; 3] = [32.0, 48.0, 48.0];
+/// The largest size a menu is set to (`settings::MENU_SIZE_MAX`).
+const MOST: f32 = 1.5;
 /// Under this scale the picture is drawn at twice the size and averaged down, while that is
 /// no more than this many pixels.
 const FINE: f32 = 0.75;
-const FINE_MOST: i64 = 1_400_000;
+const FINE_MOST: i64 = 2_000_000;
+
+/// How much smaller than it is the menu of `spec` is shown in a picture `uw` units wide of
+/// which `uh` units of height always show: 1 (its real size) where that fits, never larger.
+/// The room it is given lies half-way between what it needs at its size and what it needs at
+/// the largest: so it fits at every size, fills the picture at the usual ones, and a larger
+/// size still shows larger (a measure that followed the size alone would show every size
+/// alike; one for the largest size alone left the menu small in a lot of page).
+fn zoom_of(spec: &Spec, uw: f32, uh: f32) -> f32 {
+    let k = spec.menu.min(2) as usize;
+    let need = REACH[k] * (spec.look.size.clamp(0.5, MOST) + MOST) / 2.0 + ROUND[k];
+    // (the toolbar is long and low: only its length counts)
+    let high = if k == 0 { f32::MAX } else { uh / need };
+    (uw / need).min(high).min(1.0)
+}
+
+/// Whether the menu of `spec`, shown `zoom` of its size, is all in a picture `uw` units wide
+/// of which `uh` units of height show.
+fn fits(spec: &Spec, zoom: f32, uw: f32, uh: f32) -> bool {
+    let k = spec.menu.min(2) as usize;
+    let need = (REACH[k] * spec.look.size.clamp(0.5, MOST) + ROUND[k]) * zoom;
+    need <= uw + 0.01 && (k == 0 || need <= uh + 0.01)
+}
 
 /// How wide the panel is with `room` units free beside the Settings window (None: no room).
 pub fn width(room: f32) -> Option<f32> {
@@ -125,10 +158,14 @@ impl Spec {
 /// The made-up screen with the real overlay on it.
 struct Scene {
     spec: Spec,
-    /// The picture's size in the panel (pixels), and how many times larger the overlay draws.
+    /// The picture's size in the panel at its highest (pixels), how many of its rows show at
+    /// least (the menu keeps to those), and how many times larger the overlay draws.
     w: i32,
     h: i32,
+    least: i32,
     over: i32,
+    /// How much smaller than it is the menu is shown (`zoom_of`).
+    zoom: f32,
     ov: Overlay,
     /// The made-up page alone, and the overlay's own frame (both at the overlay's size).
     page: std::rc::Rc<Vec<u8>>,
@@ -176,8 +213,19 @@ struct State {
     stage: Option<R>,
     /// The made-up page, kept by its size.
     page: Option<((i32, i32), std::rc::Rc<Vec<u8>>)>,
-    /// The buffer the panel was last drawn into, and what panel that was (`draw`).
-    last: Option<((usize, usize), u64)>,
+    /// The frame of a scene that has gone, for the next one to draw into; its made-up
+    /// screen, for the next one's; and the picture of a fade that is over, for the next fade.
+    spare: Option<Vec<u8>>,
+    spare_px: Option<Vec<u8>>,
+    spare_fade: Vec<u8>,
+    /// The panel's glass, filled for the highest the panel is and kept by what it is filled
+    /// from (`draw`).
+    glass: Option<(u64, Vec<u8>)>,
+    /// How many rows of the made-up screen lie above what the panel shows (pixels).
+    crop: i32,
+    /// The buffer the panel was last drawn into, what panel that was, and a sum over what was
+    /// left in it (`draw`): a buffer that holds something else is drawn whole.
+    last: Option<((usize, usize), u64, u64)>,
     dirty: bool,
 }
 
@@ -199,25 +247,61 @@ fn page(st: &mut State, w: i32, h: i32) -> std::rc::Rc<Vec<u8>> {
 }
 
 impl Scene {
-    /// The overlay for `spec` in a picture of w x h pixels on a screen of scaling `s`.
-    fn build(st: &mut State, spec: Spec, w: i32, h: i32, s: f32, animate: bool) -> Scene {
-        let zoom = w as f32 / s / STAGE[spec.menu.min(2) as usize];
+    /// The overlay for `spec` in a picture of w x h pixels on a screen of scaling `s`; the
+    /// middle `least` rows of it always show, and the menu keeps to them.
+    fn build(st: &mut State, spec: Spec, w: i32, h: i32, least: i32, s: f32, animate: bool) -> Scene {
+        let least = least.clamp(1, h);
+        let zoom = zoom_of(&spec, w as f32 / s, least as f32 / s);
         let over = if s * zoom < FINE && (w as i64 * 2) * (h as i64 * 2) <= FINE_MOST { 2 } else { 1 };
         let (fw, fh) = (w * over, h * over);
         let scale = s * zoom * over as f32;
-        // (in the overlay's units from here on)
+        // (in the overlay's units from here on: the picture, and the part of it that always shows)
         let (uw, uh) = (fw as f32 / scale, fh as f32 / scale);
+        let seen = (least * over) as f32 / scale;
+        let top = (uh - seen) / 2.0;
         let (l, t, r, b) = match spec.menu {
-            0 => (uw / 2.0 - 260.0, uh * 0.14, uw / 2.0 + 260.0, uh * 0.14 + (uh * 0.4).min(340.0)),
-            _ => ((uw * 0.5 - 330.0).max(36.0), (uh * 0.55 - 250.0).max(36.0), uw * 0.5, uh * 0.55),
+            // (the area over the toolbar, the two in the middle of what shows)
+            0 => {
+                let high = (seen * 0.42).min(300.0);
+                let t = top + ((seen - high - 110.0 * spec.look.size) * 0.45).max(12.0);
+                (uw / 2.0 - (uw * 0.36).min(260.0), t, uw / 2.0 + (uw * 0.36).min(260.0), t + high)
+            }
+            // (a ring opens round the corner where the area was let go: the middle)
+            _ => ((uw * 0.5 - 330.0).max(uw * 0.06), (uh * 0.5 - 250.0).max(top + seen * 0.06), uw * 0.5, uh * 0.5),
         };
         let p = |v: f32| (v * scale).round() as i32;
         let sel = R { l: p(l), t: p(t), r: p(r), b: p(b) };
         let at = (sel.r, sel.b);
         let page = page(st, fw, fh);
-        let shot = Shot { x: 0, y: 0, w: fw, h: fh, px: page.as_ref().clone() };
+        // (the made-up screen of the scene before is this one's, where it is as large: making
+        // room for another six megabytes and filling them was a quarter of a change's frame)
+        let px = match st.spare_px.take().filter(|px| px.len() == page.len()) {
+            Some(mut px) => {
+                if px != *page {
+                    px.copy_from_slice(&page);
+                }
+                px
+            }
+            None => page.as_ref().clone(),
+        };
+        let shot = Shot { x: 0, y: 0, w: fw, h: fh, px };
         let ov = Overlay::preview(shot, scale, sel, at, spec.menu, spec.look, animate);
-        Scene { spec, w, h, over, ov, page, frame: vec![0u8; (fw * fh * 4) as usize], full: Vec::new(), at, arrow: None, drawn: false, moving: false }
+        // (the frame is kept from the scene before, where it is as large: it is drawn over whole)
+        let mut frame = st.spare.take().unwrap_or_default();
+        frame.resize((fw * fh * 4) as usize, 0);
+        Scene { spec, w, h, least, over, zoom, ov, page, frame, full: Vec::new(), at, arrow: None, drawn: false, moving: false }
+    }
+
+    /// This scene has gone: what it was drawn in is kept for the next.
+    fn retire(mut self, st: &mut State) {
+        st.spare = Some(std::mem::take(&mut self.frame));
+        st.spare_px = Some(std::mem::take(&mut self.ov.shot.px));
+    }
+
+    /// The same picture for `spec`, in place of this one.
+    fn again(st: &mut State, spec: Spec, s: f32, animate: bool) -> Option<Scene> {
+        let (w, h, least) = st.scene.as_ref().map(|sc| (sc.w, sc.h, sc.least))?;
+        Some(Scene::build(st, spec, w, h, least, s, animate))
     }
 
     fn whole(&self) -> R {
@@ -271,6 +355,17 @@ impl Scene {
             self.ov.take_inval();
             self.ov.compose(&mut self.frame, clip);
             self.ov.prev_ext = self.ov.extent();
+            // (the picture is solid: the overlay dims its screen in all four of a pixel's
+            // numbers, and what that leaves of the fourth would let the screen behind the
+            // panel's window show through the made-up page)
+            let (fw, fh) = (self.ov.shot.w, self.ov.shot.h);
+            let (l, r) = (clip.l.clamp(0, fw) as usize, clip.r.clamp(0, fw) as usize);
+            for y in clip.t.clamp(0, fh)..clip.b.clamp(0, fh) {
+                let row = (y * fw) as usize * 4;
+                for p in self.frame[row + l * 4..row + r.max(l) * 4].chunks_exact_mut(4) {
+                    p[3] = 255;
+                }
+            }
             changed = true;
         }
         self.drawn = true;
@@ -335,40 +430,71 @@ impl Scene {
 
 /// Brings the scene up to date with what the settings are and what the window is, plays what
 /// is asked for, and moves everything on by one frame. True when the picture changed.
-fn advance(st: &mut State, spec: Spec, w: i32, h: i32, s: f32) -> bool {
+fn advance(st: &mut State, spec: Spec, w: i32, h: i32, least: i32, s: f32) -> bool {
     let reduced = anim::reduced();
     let mut changed = false;
-    let same_size = st.scene.as_ref().map(|sc| sc.w == w && sc.h == h).unwrap_or(false);
+    let same_size = st.scene.as_ref().map(|sc| sc.w == w && sc.h == h && sc.least == least.clamp(1, h)).unwrap_or(false);
     let was = st.scene.as_ref().map(|sc| sc.spec);
-    if !same_size || was != Some(spec) {
+    // (how much smaller the menu should be shown at the size it has now, and whether it is)
+    let (uw, uh) = (w as f32 / s, least.clamp(1, h) as f32 / s);
+    let zoom = zoom_of(&spec, uw, uh);
+    let off = st.scene.as_ref().map(|sc| (sc.zoom - zoom).abs() > 0.0005).unwrap_or(false);
+    let held = crate::ui::settings::menu_size_held();
+    if !same_size || was != Some(spec) || (off && !held) {
         let size_only = same_size && was.map(|b| Spec { look: radial::Look { size: spec.look.size, ..b.look }, ..b } == spec).unwrap_or(false);
         if size_only {
-            // (its slider is dragged: the menu follows at once, as it is)
-            if let Some(sc) = st.scene.as_mut() {
+            // Its slider is dragged: the menu follows at once, as it is, on the page as it is
+            // (a frame of the menu and no more), for as long as it fits. Let go, or moved a
+            // step by the keys, the menu is framed anew for its size, as large as the picture
+            // has room for: after a drag one picture fades into the other.
+            let fits = st.scene.as_ref().map(|sc| fits(&spec, sc.zoom, uw, uh)).unwrap_or(false);
+            if off && !(held && fits) {
+                let mut px = std::mem::take(&mut st.spare_fade);
+                if let Some(old) = st.scene.as_mut().filter(|sc| was == Some(spec) && !reduced && sc.drawn) {
+                    let (ow, oh, oo) = (old.w, old.h, old.over);
+                    shrink(old.picture(), ow, oh, oo, &mut px);
+                    st.fade = Some((px, anim::now(), 0.0, 0.25));
+                }
+                if let Some(old) = st.scene.take() {
+                    old.retire(st);
+                }
+                let mut sc = Scene::build(st, spec, w, h, least, s, false);
+                sc.ov.animate = !reduced;
+                if let Some(at) = st.hand {
+                    sc.ov.mouse_move(at.0, at.1);
+                }
+                st.scene = Some(sc);
+                changed = true;
+            } else if let Some(sc) = st.scene.as_mut().filter(|_| was != Some(spec)) {
                 sc.spec = spec;
                 sc.ov.look.size = spec.look.size;
                 sc.ov.refresh();
+                changed = true;
             }
-            if matches!(st.play, Some((_, _, Play::Grow(_)))) {
+            if changed && matches!(st.play, Some((_, _, Play::Grow(_)))) {
                 st.play = None;
             }
         } else {
             // What it showed fades into what it shows now; then what was changed plays.
             let what = was.filter(|_| same_size).and_then(|b| spec.changed(&b));
             if same_size && !reduced {
+                let mut px = std::mem::take(&mut st.spare_fade);
                 if let Some(old) = st.scene.as_mut().filter(|sc| sc.drawn) {
-                    let (mut px, ow, oh, oo) = (Vec::new(), old.w, old.h, old.over);
+                    let (ow, oh, oo) = (old.w, old.h, old.over);
                     shrink(old.picture(), ow, oh, oo, &mut px);
                     st.fade = Some((px, anim::now(), 0.0, 0.2));
                 }
             }
             st.play = None;
-            st.scene = Some(Scene::build(st, spec, w, h, s, !reduced));
+            if let Some(old) = st.scene.take() {
+                old.retire(st);
+            }
+            st.scene = Some(Scene::build(st, spec, w, h, least, s, !reduced));
             if let Some(o) = what {
                 start(st, o, false, s);
             }
+            changed = true;
         }
-        changed = true;
     }
     let State { scene, play, hand, .. } = st;
     let Some(sc) = scene.as_mut() else { return changed };
@@ -432,11 +558,17 @@ fn start_as(st: &mut State, o: Opt, again: bool, s: f32, reduced: bool) {
     if reduced {
         return;
     }
-    let Some((spec, w, h)) = st.scene.as_ref().map(|sc| (sc.spec, sc.w, sc.h)) else { return };
-    let rebuild = |st: &mut State, animate: bool| st.scene = Some(Scene::build(st, spec, w, h, s, animate));
+    let Some(spec) = st.scene.as_ref().map(|sc| sc.spec) else { return };
+    let rebuild = |st: &mut State, animate: bool| {
+        if let Some(sc) = Scene::again(st, spec, s, animate) {
+            if let Some(old) = st.scene.replace(sc) {
+                old.retire(st);
+            }
+        }
+    };
     // (a switch pointed at: the picture of the other way first, which then fades into this)
     let flip = |st: &mut State, rest_on: Option<Btn>| {
-        let mut other = Scene::build(st, spec.flipped(o), w, h, s, false);
+        let Some(mut other) = Scene::again(st, spec.flipped(o), s, false) else { return };
         if let Some(b) = rest_on {
             let p = other.spot(b);
             other.ov.mouse_move(p.0, p.1);
@@ -562,9 +694,10 @@ pub fn pointer(at: Option<(i32, i32)>) {
     STATE.with(|st| {
         let mut st = st.borrow_mut();
         let stage = st.stage;
+        let crop = st.crop;
         let State { scene, hand, play, dirty, .. } = &mut *st;
         let Some(sc) = scene.as_mut() else { return };
-        let on = at.zip(stage).filter(|((x, y), r)| r.has(*x, *y)).map(|((x, y), r)| ((x - r.l) * sc.over, (y - r.t) * sc.over));
+        let on = at.zip(stage).filter(|((x, y), r)| r.has(*x, *y)).map(|((x, y), r)| ((x - r.l) * sc.over, (y - r.t + crop) * sc.over));
         if on == *hand {
             return;
         }
@@ -612,6 +745,24 @@ pub fn animating() -> bool {
     })
 }
 
+/// The panel is not there (another tab, no room beside the Settings window, no window for
+/// it): nothing in it plays, is pointed at or fades any more, it is slid in all the way once
+/// it is not asked for, and it asks for no frames (`animating`) until it is drawn again.
+pub fn rest() {
+    STATE.with(|st| {
+        let Ok(mut st) = st.try_borrow_mut() else { return };
+        (st.play, st.fade, st.pointed, st.hand, st.dirty) = (None, None, None, None, false);
+        if let Some(g) = st.slide.as_mut() {
+            *g = Glide::at(0.0);
+        }
+        // (what it showed is built anew when it is back: a menu half open would stay so)
+        if let Some(sc) = st.scene.take() {
+            sc.retire(&mut st);
+        }
+        st.last = None;
+    });
+}
+
 /// The Settings window is gone: nothing is kept.
 pub fn reset() {
     STATE.with(|st| {
@@ -629,91 +780,158 @@ fn stage_rect(w: f32, hh: f32, s: f32, right: bool) -> (f32, R) {
     (x0, R { l: x0.round() as i32 + u(PAD), t: u(M + HEAD), r: x0.round() as i32 + u(w - PAD), b: u(M + hh - PAD) })
 }
 
+/// A quick sum of the blurred screen behind a panel, to tell one from another.
+fn sum_of(bd: Option<&Pixmap>) -> u64 {
+    bd.map(|b| b.data().iter().step_by(61).fold(b.data().len() as u64, |a, &x| a.wrapping_mul(31).wrapping_add(x as u64))).unwrap_or(0)
+}
+
+/// A sum over some of a buffer's bytes: tells a buffer that still holds the frame before from
+/// one that holds something else at the same place.
+fn sample(buf: &[u8]) -> u64 {
+    buf.iter().step_by(1021).fold(buf.len() as u64, |a, &x| a.wrapping_mul(0x100000001b3).wrapping_add(x as u64))
+}
+
 /// Draws the panel into a premultiplied BGRA buffer of lw x lh pixels (`window`): `w` units
 /// wide, `hh` units high (as high as the Settings window is now), at the right or the left of
 /// the Settings window. `bd` is the blurred screen behind it. Moves everything in it on by one
-/// frame first.
+/// frame first. True when the buffer was changed: false means that it holds what it held, and
+/// there is nothing new to show.
 #[allow(clippy::too_many_arguments)]
-pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, right: bool, w: f32, hh: f32, bd: Option<&Pixmap>) {
+pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, right: bool, w: f32, hh: f32, bd: Option<&Pixmap>) -> bool {
     STATE.with(|st| {
         let mut st = st.borrow_mut();
         st.dirty = false;
+        let high = crate::ui::settings::H;
+        let hh = hh.min(high);
         let (x0, stage) = stage_rect(w, hh, s, right);
+        // (the made-up screen is as high as the picture ever is; the middle of it shows)
+        let whole = stage_rect(w, high, s, right).1;
         st.stage = Some(stage);
         // The panel itself: kept while nothing of it changes.
-        let key = {
-            use std::hash::{Hash, Hasher};
+        let hash = |v: &dyn Fn(&mut std::collections::hash_map::DefaultHasher)| {
+            use std::hash::Hasher;
             let mut hs = std::collections::hash_map::DefaultHasher::new();
-            (lw, lh, s.to_bits(), right, w.to_bits(), hh.to_bits(), theme()).hash(&mut hs);
-            bd.map(|b| b.data().iter().step_by(61).fold(b.data().len() as u64, |a, &x| a.wrapping_mul(31).wrapping_add(x as u64))).hash(&mut hs);
+            v(&mut hs);
             hs.finish()
         };
+        use std::hash::Hash;
+        let behind = sum_of(bd);
+        let glass_key = hash(&|hs| (lw, lh, s.to_bits(), right, w.to_bits(), theme(), behind).hash(hs));
+        let key = hash(&|hs| (glass_key, hh.to_bits()).hash(hs));
         // (the same buffer as at the last frame, with the same panel in it: only the picture's
         // bed is put back, since the picture is laid over it again)
         let at = (buf.as_ptr() as usize, buf.len());
-        let same = st.last == Some((at, key));
-        st.last = Some((at, key));
+        let same = matches!(st.last, Some((a, k, sum)) if a == at && k == key && sum == sample(buf));
+        st.last = None;
         let rad = 9.0 * s;
         let corner = (rad.ceil() as i32 + 2).min(stage.w() / 2).min(stage.h() / 2);
-        match &st.chrome {
-            Some((k, px)) if *k == key && px.len() == buf.len() => {
-                if same {
-                    // (its four corners, where the picture is blended into the panel)
-                    for y in (stage.t..stage.t + corner).chain(stage.b - corner..stage.b) {
-                        for (x0, x1) in [(stage.l, stage.l + corner), (stage.r - corner, stage.r)] {
-                            let (i, j) = (((y * lw + x0) * 4) as usize, ((y * lw + x1) * 4) as usize);
-                            buf[i..j].copy_from_slice(&px[i..j]);
-                        }
-                    }
-                } else {
-                    buf.copy_from_slice(px);
-                }
+        if !matches!(&st.chrome, Some((k, px)) if *k == key && px.len() == buf.len()) {
+            // (its glass is filled once, for the highest it is: `glass::panel_kept` cuts it to
+            // the height it has now, which glides with the Settings window's)
+            let (y0, pw) = (M * s, w * s);
+            if !matches!(&st.glass, Some((k, px)) if *k == glass_key && px.len() == buf.len()) {
+                st.glass = Some((glass_key, glass::panel_glass(lw, lh, bd, x0, y0, pw, high * s, 14.0 * s, s, 132)));
             }
-            _ => {
-                buf.fill(0);
-                if let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) {
-                    let (y0, pw, ph) = (M * s, w * s, hh * s);
-                    glass::panel(&mut pm, bd, x0, y0, pw, ph, 14.0 * s, s, 132);
-                    // (the picture's bed: a shade darker, with a hairline)
-                    fill_rrect(&mut pm, stage.l as f32 - 1.0, stage.t as f32 - 1.0, stage.w() as f32 + 2.0, stage.h() as f32 + 2.0, 9.0 * s + 1.0, 0x000000, la(60));
-                }
-                let tx = (x0 + 16.0 * s).round() as i32;
-                text::draw(buf, lw, lh, tx, ((M + 12.0) * s).round() as i32, TITLE, Font::Body, ink(), 255, s);
-                let room = w - 32.0;
-                text::draw(buf, lw, lh, tx, ((M + 30.0) * s).round() as i32, &crate::ui::panel::fit_end(HINT, room, Font::Small, s), Font::Small, muted(), 255, s);
-                st.chrome = Some((key, buf.to_vec()));
+            let mut px = st.chrome.take().map(|(_, px)| px).unwrap_or_default();
+            px.clear();
+            px.resize(buf.len(), 0);
+            if let (Some(mut pm), Some((_, kept))) = (PixmapMut::from_bytes(&mut px, lw as u32, lh as u32), st.glass.as_ref()) {
+                glass::panel_kept(&mut pm, kept, x0, y0, pw, hh * s, 14.0 * s, s);
+                // (the picture's bed: a shade darker, with a hairline)
+                fill_rrect(&mut pm, stage.l as f32 - 1.0, stage.t as f32 - 1.0, stage.w() as f32 + 2.0, stage.h() as f32 + 2.0, 9.0 * s + 1.0, 0x000000, la(60));
             }
+            let tx = (x0 + 16.0 * s).round() as i32;
+            text::draw(&mut px, lw, lh, tx, ((M + 11.0) * s).round() as i32, TITLE, Font::Body, ink(), 255, s);
+            let room = w - 32.0;
+            text::draw(&mut px, lw, lh, tx, ((M + 29.0) * s).round() as i32, &crate::ui::panel::fit_end(HINT, room, Font::Small, s), Font::Small, muted(), 255, s);
+            st.chrome = Some((key, px));
         }
         if stage.w() < 40 || stage.h() < 40 {
-            return;
+            if let Some((_, px)) = st.chrome.as_ref().filter(|_| !same) {
+                buf.copy_from_slice(px);
+            }
+            st.last = Some((at, key, sample(buf)));
+            return !same;
         }
         // The picture: moved on, and laid in with the corners of its bed.
         let spec = Spec::now();
-        advance(&mut *st, spec, stage.w(), stage.h(), s);
-        let State { scene, view, fade, .. } = &mut *st;
-        let Some(sc) = scene.as_mut() else { return };
-        if fade.as_ref().map(|(old, since, hold, time)| old.len() != (stage.w() * stage.h() * 4) as usize || anim::since(since).as_secs_f32() >= hold + time).unwrap_or(false) {
-            *fade = None;
+        let least = stage_rect(w, crate::ui::settings::look_height(spec.menu), s, right).1.h();
+        let crop = ((whole.h() - stage.h()) / 2).max(0);
+        let moved = advance(&mut st, spec, stage.w(), whole.h().max(stage.h()), least, s) || st.crop != crop;
+        st.crop = crop;
+        let State { scene, view, fade, chrome, last, spare_fade, .. } = &mut *st;
+        let Some(sc) = scene.as_mut() else { return !same };
+        let fading = fade.is_some();
+        if fade.as_ref().map(|(old, since, hold, time)| old.len() != (sc.w * sc.h * 4) as usize || anim::since(since).as_secs_f32() >= hold + time).unwrap_or(false) {
+            if let Some((old, ..)) = fade.take() {
+                *spare_fade = old;
+            }
+        }
+        // (nothing of it moved, and it is all there: the buffer is left as it is)
+        if same && !moved && !fading {
+            *last = Some((at, key, sample(buf)));
+            return false;
+        }
+        if let Some((_, px)) = chrome.as_ref() {
+            if same {
+                // (round its bed, where the hairline of the picture lies half outside it, and
+                // its four corners, where the picture is blended into the panel)
+                let put = |buf: &mut [u8], y: i32, x0: i32, x1: i32| {
+                    if y >= 0 && y < lh {
+                        let (i, j) = (((y * lw + x0.clamp(0, lw)) * 4) as usize, ((y * lw + x1.clamp(0, lw)) * 4) as usize);
+                        buf[i..j].copy_from_slice(&px[i..j]);
+                    }
+                };
+                for y in stage.t - 2..stage.b + 2 {
+                    if y < stage.t || y >= stage.b {
+                        put(buf, y, stage.l - 2, stage.r + 2);
+                    } else {
+                        let c = if y < stage.t + corner || y >= stage.b - corner { corner } else { 0 };
+                        put(buf, y, stage.l - 2, stage.l + c);
+                        put(buf, y, stage.r - c, stage.r + 2);
+                    }
+                }
+            } else {
+                buf.copy_from_slice(px);
+            }
         }
         // (the overlay's own frame as it is, where it is the panel's size and nothing fades
         // over it; else brought down and blended first)
         let (pw, ph, over) = (sc.w, sc.h, sc.over);
         let src: &[u8] = if over > 1 || fade.is_some() {
-            shrink(sc.picture(), pw, ph, over, view);
-            if let Some((old, since, hold, time)) = fade.as_ref() {
-                let t = (anim::since(since).as_secs_f32() - hold) / time.max(0.001);
-                anim::blend_from(view, old, ease_out(t.max(0.0)));
+            let k = fade.as_ref().map(|(_, since, hold, time)| (ease_out(((anim::since(since).as_secs_f32() - hold) / time.max(0.001)).max(0.0)).clamp(0.0, 1.0) * 256.0) as u32);
+            match (fade.as_ref(), k) {
+                // (one picture on its way into the next, both the panel's size: each row is
+                // so much of the one and the rest of the other, the rows shared out over the
+                // cores; all of the picture a frame, on one core, was a third of the frame)
+                (Some((old, ..)), Some(k)) if over == 1 && k < 256 => {
+                    view.resize((pw * ph * 4) as usize, 0);
+                    let (new, row) = (sc.picture(), pw as usize * 4);
+                    glass::rows_par(view, pw, [0, 0, pw, ph], |i, line| {
+                        for ((d, n), o) in line.iter_mut().zip(&new[i * row..(i + 1) * row]).zip(&old[i * row..(i + 1) * row]) {
+                            *d = ((*n as u32 * k + *o as u32 * (256 - k)) >> 8) as u8;
+                        }
+                    });
+                }
+                _ => {
+                    shrink(sc.picture(), pw, ph, over, view);
+                    if let (Some((old, ..)), Some(k)) = (fade.as_ref(), k) {
+                        anim::blend_from(view, old, k as f32 / 256.0);
+                    }
+                }
             }
             view
         } else {
             sc.picture()
         };
-        for y in 0..stage.h() {
-            let (from, dst) = ((y * stage.w() * 4) as usize, (((stage.t + y) * lw + stage.l) * 4) as usize);
+        let crop = crop.min((ph - stage.h()).max(0));
+        for y in 0..stage.h().min(ph) {
+            let (from, dst) = (((y + crop) * pw * 4) as usize, (((stage.t + y) * lw + stage.l) * 4) as usize);
             // (how far the bed's rounded corner cuts into this row)
             let dy = (rad - 0.5 - y as f32).max(y as f32 - (stage.h() as f32 - rad - 0.5)).max(0.0);
             let cut = if dy > 0.0 { ((rad - (rad * rad - dy * dy).max(0.0).sqrt()).ceil() as i32 + 1).min(corner) } else { 0 };
             let (a, n) = (cut as usize * 4, (stage.w() - 2 * cut) as usize * 4);
+            // (every pixel of the picture is solid already: `Scene::step`, `shrink`)
             buf[dst + a..dst + a + n].copy_from_slice(&src[from + a..from + a + n]);
             // (the corners themselves: each pixel as much of the picture as lies in the bed)
             for x in (0..cut).chain((stage.w() - cut)..stage.w()) {
@@ -723,16 +941,17 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, right: bool, w: f32, hh: f
                     continue;
                 }
                 let (i, j) = (dst + x as usize * 4, from + x as usize * 4);
-                for c in 0..4 {
+                for c in 0..3 {
                     buf[i + c] = ((src[j + c] as u32 * k + buf[i + c] as u32 * (256 - k)) >> 8) as u8;
                 }
+                buf[i + 3] = ((255 * k + buf[i + 3] as u32 * (256 - k)) >> 8) as u8;
             }
         }
         // The made-up pointer of a play: an arrow with a dark outline, its tip where the
         // overlay's mouse is.
         if let (Some((ax, ay)), Some(mut pm)) = (sc.arrow, PixmapMut::from_bytes(buf, lw as u32, lh as u32)) {
-            let (x, y, k) = (stage.l as f32 + ax as f32 / sc.over as f32, stage.t as f32 + ay as f32 / sc.over as f32, s);
-            if x < stage.r as f32 - 12.0 * k && y < stage.b as f32 - 16.0 * k {
+            let (x, y, k) = (stage.l as f32 + ax as f32 / sc.over as f32, (stage.t - crop) as f32 + ay as f32 / sc.over as f32, s);
+            if x < stage.r as f32 - 12.0 * k && y < stage.b as f32 - 16.0 * k && y >= stage.t as f32 {
                 let mut pb = PathBuilder::new();
                 pb.move_to(x, y);
                 pb.line_to(x, y + 15.0 * k);
@@ -748,8 +967,9 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, right: bool, w: f32, hh: f
         if let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) {
             stroke_rrect(&mut pm, stage.l as f32, stage.t as f32, stage.w() as f32, stage.h() as f32, rad, 1.0, layer(), la(34));
         }
-        let _ = view;
-    });
+        *last = Some((at, key, sample(buf)));
+        true
+    })
 }
 
 #[cfg(test)]
@@ -782,14 +1002,40 @@ mod tests {
 
     #[test]
     fn the_panel_has_room_only_where_the_screen_has() {
-        assert_eq!(width(600.0), Some(WIDE));
+        assert_eq!(width(WIDE + 40.0), Some(WIDE));
+        assert_eq!(width(600.0), Some(600.0 - GAP - 4.0));
         assert_eq!(width(400.0), Some(400.0 - GAP - 4.0));
         assert_eq!(width(NARROW + GAP + 3.0), None);
         let (lw, lh) = window(420.0, 632.0, 2.0);
         assert_eq!((lw, lh), (((GAP + 420.0 + M) * 2.0) as i32, ((632.0 + 2.0 * M) * 2.0) as i32));
-        // (the menu at 150 % with everything open fits its made-up screen: the toolbar's
-        // length, a ring's reach with its options)
-        assert!(STAGE[0] >= 700.0 * 1.5 && STAGE[1] >= 2.0 * 190.0 * 1.5 + 48.0 && STAGE[2] >= 2.0 * 228.0 * 1.5 + 48.0);
+    }
+
+    /// The menu fills the picture: at its real size where the panel has the room, never
+    /// larger, at every size within the picture, and a larger size shows larger.
+    #[test]
+    fn the_menu_is_shown_as_large_as_the_picture_has_room_for() {
+        let spec = |menu: u8, size: f32| Spec { menu, look: radial::Look { size, ..radial::Look::default() }, theme: 0, count: 0 };
+        for menu in 0..3u8 {
+            let k = menu as usize;
+            for (uw, uh) in [(704.0f32, 520.0f32), (572.0, 520.0), (284.0, 420.0)] {
+                let mut last = 0.0;
+                for size in [0.5f32, 0.75, 1.0, 1.25, 1.5] {
+                    let z = zoom_of(&spec(menu, size), uw, uh);
+                    assert!(z > 0.0 && z <= 1.0, "never larger than it is");
+                    // (all of it in the picture, with the room round it)
+                    let need = REACH[k] * size + ROUND[k];
+                    assert!(need * z <= uw + 0.01 && (menu == 0 || need * z <= uh + 0.01), "menu {menu} at {size} in {uw} x {uh}");
+                    assert!(size * z > last, "menu {menu}: {size} does not show larger than the size before");
+                    last = size * z;
+                }
+            }
+            // (and much larger than it was shown: one measure for the largest size, in a
+            // panel 560 wide, was 0.51 for the toolbar and 0.68 and 0.65 for the rings)
+            let was = [540.0 / 1060.0, 540.0 / 790.0, 540.0 / 830.0][k];
+            let now = zoom_of(&spec(menu, 1.0), WIDE - 2.0 * PAD, 520.0);
+            assert!(now >= was * 1.25, "menu {menu}: {now} against {was}");
+        }
+        assert_eq!(zoom_of(&spec(1, 1.0), 704.0, 532.0), 1.0, "a ring at 100 % is shown as large as it is");
     }
 
     /// What the panel shows is the capture overlay itself: the toolbar, or the ring of the
@@ -816,25 +1062,176 @@ mod tests {
                         assert_eq!(sc.ov.ring.as_ref().map(|r| r.kind), [None, Some(radial::Kind::One), Some(radial::Kind::Two)][menu as usize]);
                         assert_eq!(sc.ov.layout().is_some(), menu == 0);
                         assert_eq!((sc.ov.look.size, sc.ov.look.halo, sc.ov.look.grad), (size as f32 / 100.0, menu % 2 == 1, menu == 1));
-                        // (all of the menu is in the picture, at its largest too)
+                        // (all of the menu is in the part of the picture that always shows,
+                        // at its largest too)
                         let whole = sc.whole();
+                        let top = (sc.h - sc.least) / 2 * sc.over;
+                        let seen = R { l: 0, t: top, r: whole.r, b: top + sc.least * sc.over };
                         let ext = match &sc.ov.ring {
                             Some(_) => sc.ov.ring_extent().unwrap(),
                             None => sc.ov.layout().unwrap().rect,
                         };
-                        assert!(ext.l >= whole.l && ext.t >= whole.t && ext.r <= whole.r && ext.b <= whole.b, "menu {menu} at {size} %: {ext:?} in {whole:?}");
-                        // (the panel's picture is that overlay's own frame)
+                        assert!(ext.l >= seen.l && ext.t >= seen.t && ext.r <= seen.r && ext.b <= seen.b, "menu {menu} at {size} %: {ext:?} in {seen:?}");
+                        // (the toolbar lies under its area, as in a capture with room for it)
+                        assert!(menu != 0 || ext.w() > ext.h() * 4, "the toolbar at {size} % stands on end: {ext:?}");
+                        // (and it fills it: more than half of its width, or of its height)
+                        if size >= 100 {
+                            assert!(ext.w() * 2 > seen.w() || ext.h() * 2 > seen.h(), "menu {menu} at {size} %: small in its picture, {ext:?} in {seen:?}");
+                        }
+                        // (the panel's picture is that overlay's own frame, solid)
                         let mut frame = vec![0u8; sc.ov.shot.px.len()];
                         sc.ov.compose(&mut frame, whole);
                         let mut small = Vec::new();
                         shrink(&frame, sc.w, sc.h, sc.over, &mut small);
+                        small.chunks_exact_mut(4).for_each(|p| p[3] = 255);
                         let mid = R { l: stage.l + 12, t: stage.t + 12, r: stage.r - 12, b: stage.b - 12 };
-                        let own = part(&small, sc.w, R { l: 12, t: 12, r: sc.w - 12, b: sc.h - 12 });
+                        let own = part(&small, sc.w, R { l: 12, t: st.crop + 12, r: sc.w - 12, b: st.crop + stage.h() - 12 });
                         assert!(part(&buf, lw, mid) == own, "menu {menu}: the panel shows something else than the overlay drew");
                     });
                 },
             );
         }
+        reset();
+    }
+
+    /// The picture is solid: no pixel of it lets the screen behind the panel's window show
+    /// through (the overlay's own frame is dimmed in all four numbers of a pixel, and was
+    /// laid in as it was). In every kind of menu, at a scale where it is drawn as it is and
+    /// one where it is averaged down, at rest, while one picture fades into the next, while
+    /// the pointer plays and while the countdown does; and its corners are still rounded.
+    #[test]
+    fn every_pixel_of_the_picture_is_solid() {
+        let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let solid = |when: &str, s: f32| {
+            let (buf, lw, stage) = drawn(s);
+            let rad = (9.0 * s).ceil() as i32 + 3;
+            for y in stage.t..stage.b {
+                for x in stage.l..stage.r {
+                    let corner = (x < stage.l + rad || x >= stage.r - rad) && (y < stage.t + rad || y >= stage.b - rad);
+                    let a = buf[((y * lw + x) * 4 + 3) as usize];
+                    assert!(corner || a == 255, "{when}, at scale {s}: the pixel at {x}, {y} of the picture lets {} of 255 through", 255 - a);
+                }
+            }
+            // (the corners: rounded into the panel, whose own pixel shows at the very corner)
+            let i = ((stage.t * lw + stage.l) * 4) as usize;
+            let own = STATE.with(|st| st.borrow().chrome.as_ref().map(|(_, px)| px[i..i + 3].to_vec()).unwrap());
+            assert!(own.iter().zip(&buf[i..i + 3]).all(|(a, b)| a.abs_diff(*b) <= 48), "{when}: the corner of the picture is not rounded");
+        };
+        for s in [1.0f32, 2.0] {
+            for menu in 0..3u8 {
+                with(
+                    |c| (c.capture_menu, c.menu_size, c.menu_focus, c.countdown) = (menu, 100, 1, 0),
+                    || {
+                        reset();
+                        solid("as it opens", s);
+                        std::thread::sleep(std::time::Duration::from_millis(60));
+                        solid("on its way", s);
+                        // (one picture fades into the next)
+                        crate::config::update(|c| c.menu_look = 1 - c.menu_look.min(1));
+                        solid("fading into another look", s);
+                        assert!(STATE.with(|st| st.borrow().fade.is_some() || anim::reduced()));
+                        std::thread::sleep(std::time::Duration::from_millis(40));
+                        solid("half faded", s);
+                        // (a play: the pointer goes round, the size grows, the countdown counts)
+                        for o in [Opt::See, Opt::Size, Opt::Grad, Opt::Count] {
+                            point(None, s);
+                            point(Some(o), s);
+                            for _ in 0..3 {
+                                solid(&format!("menu {menu}, while {o:?} plays"), s);
+                                std::thread::sleep(std::time::Duration::from_millis(30));
+                            }
+                        }
+                        if crate::ui::overlay::DELAYS {
+                            point(None, s);
+                            point(Some(Opt::Count), s);
+                            drawn(s);
+                            // (as the picture is "taken again" and the menu fades back in)
+                            STATE.with(|st| st.borrow_mut().scene.as_mut().unwrap().ov.count_age(3001.0));
+                            for _ in 0..4 {
+                                solid(&format!("menu {menu}, as the countdown ends"), s);
+                                std::thread::sleep(std::time::Duration::from_millis(40));
+                            }
+                        }
+                    },
+                );
+            }
+        }
+        reset();
+    }
+
+    /// While the size's slider is dragged the menu follows on the page as it is: nothing is
+    /// built anew for a step, as long as the menu still fits. Let go, the menu is framed anew
+    /// for its size, and one picture fades into the other.
+    #[test]
+    fn a_drag_of_the_size_builds_nothing_anew_until_it_is_let_go() {
+        use crate::ui::settings::MENU_SLIDING_FOR_TESTS as held;
+        let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // (whatever happens, no drag is left on show for the tests after this one)
+        struct LetGo;
+        impl Drop for LetGo {
+            fn drop(&mut self) {
+                crate::ui::settings::MENU_SLIDING_FOR_TESTS.store(0, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _let_go = LetGo;
+        let hold = |n: usize| held.store(n, std::sync::atomic::Ordering::SeqCst);
+        with(
+            |c| (c.capture_menu, c.menu_size) = (1, 100),
+            || {
+                // (other tests change the theme for a moment, and a picture in another theme
+                // is built anew: what is seen is taken again then)
+                let mut last = Ok(());
+                for _ in 0..12 {
+                    let th = theme();
+                    last = (|| {
+                        hold(0);
+                        crate::config::update(|c| c.menu_size = 100);
+                        reset();
+                        drawn(S);
+                        let zoom = || STATE.with(|st| st.borrow().scene.as_ref().map(|sc| (sc.zoom, sc.spec.look.size)).unwrap());
+                        let (z0, _) = zoom();
+                        // (smaller: it fits as it is shown, so the page stays)
+                        for n in [95usize, 80, 60, 50] {
+                            hold(n);
+                            drawn(S);
+                            if zoom() != (z0, n as f32 / 100.0) {
+                                return Err(format!("a step of the drag to {n} % built the picture anew, or was not followed: {:?}", zoom()));
+                            }
+                        }
+                        // (let go at 50 %: framed anew, larger, one picture fading into the other)
+                        hold(0);
+                        crate::config::update(|c| c.menu_size = 50);
+                        drawn(S);
+                        let (z1, size) = zoom();
+                        if !(z1 >= z0 && size == 0.5) {
+                            return Err(format!("let go at 50 %, the menu is shown {z1} of its size (it was {z0})"));
+                        }
+                        // (larger, up to the largest: followed at once, and always all in the picture)
+                        for n in [70usize, 100, 125, 150] {
+                            hold(n);
+                            drawn(S);
+                            let ok = STATE.with(|st| {
+                                let st = st.borrow();
+                                let sc = st.scene.as_ref().unwrap();
+                                sc.spec.look.size == n as f32 / 100.0 && fits(&sc.spec, sc.zoom, sc.w as f32 / S, sc.least as f32 / S)
+                            });
+                            if !ok {
+                                return Err(format!("at {n} % the menu is not followed, or not all in the picture"));
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if last.is_ok() && theme() == th {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                }
+                hold(0);
+                if let Err(what) = last {
+                    panic!("{what}");
+                }
+            },
+        );
         reset();
     }
 
@@ -979,13 +1376,22 @@ mod tests {
             || {
                 reset();
                 let (_, _, stage) = drawn(S);
+                // (the menu has opened and rests: until then what the pointer is on depends on
+                // how far open it is, which is a matter of the clock; with room for a machine
+                // busy with other tests)
+                let t0 = Instant::now();
+                while animating() && t0.elapsed().as_secs_f32() < 20.0 {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    drawn(S);
+                }
+                assert!(!animating(), "the menu never came to rest");
                 let before = serde_json::to_string(&crate::config::get()).unwrap();
                 let spot = |b: Btn| {
                     STATE.with(|st| {
                         let st = st.borrow();
                         let sc = st.scene.as_ref().unwrap();
                         let p = sc.spot(b);
-                        (stage.l + p.0 / sc.over, stage.t + p.1 / sc.over)
+                        (stage.l + p.0 / sc.over, stage.t - st.crop + p.1 / sc.over)
                     })
                 };
                 let p = spot(Btn::Save);
@@ -1011,7 +1417,7 @@ mod tests {
                     // tests: the rest before they open is a quarter of a second)
                     let open = || STATE.with(|st| st.borrow().scene.as_ref().unwrap().ov.chips_of() == Some(Btn::Record));
                     let t0 = Instant::now();
-                    while !open() && t0.elapsed().as_secs_f32() < 5.0 {
+                    while !open() && t0.elapsed().as_secs_f32() < 30.0 {
                         std::thread::sleep(std::time::Duration::from_millis(15));
                         drawn(S);
                     }

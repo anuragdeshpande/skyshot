@@ -91,7 +91,7 @@ pub const SWITCHES: usize = 18;
 /// "Window captures with shadow", on the Capture tab.
 pub const WIN_SHADOW_SW: usize = 17;
 /// What that switch says.
-pub const WIN_SHADOW: (&str, &str) = ("Window captures with shadow", "Rounded corners and a soft shadow, on a transparent background");
+pub const WIN_SHADOW: (&str, &str) = ("Window captures with shadow", "Add a shadow to windows you pick by clicking");
 /// How many rows of switches the Capture tab's first card has before the desktop's entry:
 /// guide lines and the panel's three, and the window's shadow where this system gives one.
 pub const CAPTURE_ROWS: f32 = if crate::ui::overlay::backdrop::WIN_SHADOW { 5.0 } else { 4.0 };
@@ -357,8 +357,25 @@ thread_local! {
     /// filled from (the picture's size, the scaling, the theme, the screen behind).
     #[allow(clippy::type_complexity)]
     static GLASS: std::cell::RefCell<Option<((i32, i32, u32, u8, u64), std::rc::Rc<Vec<u8>>)>> = const { std::cell::RefCell::new(None) };
+    /// The window's ground for the height it has now (`ground`): (what it is filled from,
+    /// the height, the picture).
+    #[allow(clippy::type_complexity)]
+    static GROUND: std::cell::RefCell<Option<((i32, i32, u32, u8, u64), u32, std::rc::Rc<Vec<u8>>)>> = const { std::cell::RefCell::new(None) };
     /// The picture a group of options on its way is drawn into before it is laid in (`draw`).
     static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The picture a strip of the window is drawn in before its rows are taken (`draw`).
+    static SPARE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The frame last drawn (`draw`).
+    static LAST: std::cell::RefCell<Option<Last>> = const { std::cell::RefCell::new(None) };
+    /// How many rows of the window the last `draw` drew again (all of them: its height).
+    static DREW: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+    /// The lines of text drawn so far, each as how much of its pixels it covers (`lay_text`).
+    #[allow(clippy::type_complexity)]
+    static MASKS: std::cell::RefCell<std::collections::HashMap<(String, u8, u32, u32, u32), Mask>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    /// The height the ground was last drawn for without being kept (`play`).
+    static SEEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Counts the frames of a preset's picture that plays.
+    static TICK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static REVEAL: std::cell::RefCell<Option<Reveal>> = const { std::cell::RefCell::new(None) };
     /// For a test or a test render: this far open, whatever the settings.
     static REVEAL_FORCED: std::cell::Cell<Option<(f32, f32)>> = const { std::cell::Cell::new(None) };
@@ -402,6 +419,10 @@ pub fn closed() {
     REVEAL.with(|r| *r.borrow_mut() = None);
     GLASS.with(|g| *g.borrow_mut() = None);
     SCRATCH.with(|t| *t.borrow_mut() = Vec::new());
+    GROUND.with(|g| *g.borrow_mut() = None);
+    SPARE.with(|t| *t.borrow_mut() = Vec::new());
+    LAST.with(|l| *l.borrow_mut() = None);
+    MASKS.with(|m| *m.borrow_mut() = std::collections::HashMap::new());
     crate::ui::preview::presets_leave();
     crate::ui::setlive::reset();
 }
@@ -544,6 +565,9 @@ pub fn commit_history_max() {
 /// The size of the toolbar and the round menu shown while its slider is dragged (0: it is
 /// not), in per cent; written once, when it is let go.
 static MENU_SLIDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// (for the live preview's tests: the size a drag shows)
+#[cfg(test)]
+pub static MENU_SLIDING_FOR_TESTS: &std::sync::atomic::AtomicUsize = &MENU_SLIDING;
 /// Which slider the button went down on: 0 none, 1 the history's, 2 the menu's size.
 static HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -558,6 +582,12 @@ pub fn menu_size_shown() -> u16 {
         0 => crate::config::get().menu_size.clamp(MENU_SIZE_MIN, MENU_SIZE_MAX),
         n => n as u16,
     }
+}
+
+/// Whether the size's slider is held and dragged just now (the live preview follows it as it
+/// is, and frames its menu anew once it is let go).
+pub fn menu_size_held() -> bool {
+    MENU_SLIDING.load(std::sync::atomic::Ordering::SeqCst) != 0
 }
 
 /// The size at `x` on its slider (design units); `track` is the rectangle of `Item::MenuSize`.
@@ -735,6 +765,15 @@ pub fn tab_height(v: &View, s: f32) -> f32 {
     let low = cards.iter().map(|c| c[0] + c[1]).chain(its.iter().map(|(_, r)| r[1] + r[3])).fold(0.0f32, f32::max);
     let least = TOP + TABS.len() as f32 * 40.0 + 74.0;
     (low + 26.0).max(least).min(H).round()
+}
+
+/// The least height the Appearance tab has with the kind of menu `menu` chosen (the options
+/// that open and shut all shut): the live preview keeps its menu to what shows of it then.
+pub fn look_height(menu: u8) -> f32 {
+    let (cx, cw) = content();
+    let (cards, _, _) = look_tab(cx, cw, 0.0, (menu != 0) as u8 as f32);
+    let low = cards.iter().map(|c| c[0] + c[1]).fold(0.0f32, f32::max);
+    (low + 26.0).max(TOP + TABS.len() as f32 * 40.0 + 74.0).min(H).round()
 }
 
 /// How high the panel is drawn now.
@@ -1052,38 +1091,449 @@ pub fn items(v: &View, s: f32) -> Vec<(Item, [f32; 4])> {
     out
 }
 
+/// One thing the window's picture is made of, as it is drawn: a shape, an icon, a line of
+/// text, with everything it is drawn from (in pixels). The picture is the list of them, drawn
+/// in order (`record` makes the list, `play` draws it). Two frames are told apart by their
+/// lists, so only the rows of the window where they differ are drawn again (`draw`).
+#[derive(Clone, PartialEq)]
+enum Op {
+    /// The window's glass with its shadow, the darker column of tabs, and the logo: the
+    /// ground everything else lies on, for a panel so high (design units).
+    Ground(f32),
+    RRect([f32; 5], u32, u8),
+    Stroke([f32; 6], u32, u8),
+    Rect([f32; 4], u32, u8),
+    Circle([f32; 3], u32, u8),
+    Tile([f32; 6], bool, bool),
+    Icon(Icon, [f32; 4], u32),
+    Logo([f32; 3]),
+    Spinner([f32; 5], u32),
+    /// A preset's picture (ui/preview.rs); `tick` differs from frame to frame while it plays.
+    Preset(u8, crate::ui::overlay::radial::Look, [i32; 4], f32, u64),
+    /// A line of text in a font of the interface (`FONTS`), or in a size of its own.
+    Text(String, i32, i32, u8, u32),
+    Big(String, i32, i32, f32, u32),
+}
+
+const FONTS: [Font; 4] = [Font::Body, Font::Strong, Font::Small, Font::Title];
+
+/// An `Op` and the rows of the window it may touch (from, to).
+#[derive(Clone, PartialEq)]
+struct Laid {
+    op: Op,
+    y0: i32,
+    y1: i32,
+}
+
+/// What `record` draws into: it takes the shapes as the drawing code names them (the
+/// functions below stand for those of draw.rs) and keeps them as a list.
+struct Rec {
+    ops: Vec<Laid>,
+    lh: i32,
+    /// How high a line of each font is (pixels), measured once.
+    line: [i32; 4],
+}
+
+impl Rec {
+    fn new(lh: i32, s: f32) -> Rec {
+        Rec { ops: Vec::with_capacity(256), lh, line: FONTS.map(|f| text::measure("Ag", f, s).1) }
+    }
+
+    /// `op`, which touches no row outside y0..y1 (a little room is added).
+    fn push(&mut self, op: Op, y0: f32, y1: f32) {
+        self.ops.push(Laid { op, y0: (y0.floor() as i32 - 2).clamp(0, self.lh), y1: (y1.ceil() as i32 + 2).clamp(0, self.lh) });
+    }
+}
+
+fn fill_rrect(pm: &mut Rec, x: f32, y: f32, w: f32, h: f32, r: f32, rgb: u32, a: u8) {
+    pm.push(Op::RRect([x, y, w, h, r], rgb, a), y, y + h);
+}
+
+fn stroke_rrect(pm: &mut Rec, x: f32, y: f32, w: f32, h: f32, r: f32, sw: f32, rgb: u32, a: u8) {
+    pm.push(Op::Stroke([x, y, w, h, r, sw], rgb, a), y - sw, y + h + sw);
+}
+
+fn fill_rect(pm: &mut Rec, x: f32, y: f32, w: f32, h: f32, rgb: u32, a: u8) {
+    pm.push(Op::Rect([x, y, w, h], rgb, a), y, y + h);
+}
+
+fn fill_circle(pm: &mut Rec, cx: f32, cy: f32, r: f32, rgb: u32, a: u8) {
+    pm.push(Op::Circle([cx, cy, r], rgb, a), cy - r, cy + r);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hover_tile(pm: &mut Rec, x: f32, y: f32, w: f32, h: f32, r: f32, on: f32, danger: bool, strong: bool, sc: f32) {
+    // (as draw.rs has it: nothing where it does not show; its glow reaches a little outside)
+    if on <= 0.01 || w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    pm.push(Op::Tile([x, y, w, h, r, on], danger, strong), y - 6.0 * sc, y + h + 6.0 * sc);
+}
+
+fn draw_icon(pm: &mut Rec, icon: Icon, cx: f32, cy: f32, size: f32, rgb: u32) {
+    draw_icon_turned(pm, icon, cx, cy, size, rgb, 0.0);
+}
+
+fn draw_icon_turned(pm: &mut Rec, icon: Icon, cx: f32, cy: f32, size: f32, rgb: u32, deg: f32) {
+    pm.push(Op::Icon(icon, [cx, cy, size, deg], rgb), cy - size, cy + size);
+}
+
+fn draw_logo(pm: &mut Rec, x: f32, y: f32, size: f32) {
+    pm.push(Op::Logo([x, y, size]), y, y + size);
+}
+
+fn draw_spinner(pm: &mut Rec, cx: f32, cy: f32, r: f32, a0: f32, w: f32, rgb: u32) {
+    pm.push(Op::Spinner([cx, cy, r, a0, w], rgb), cy - r - w, cy + r + w);
+}
+
+/// What a list is drawn for: the picture's size, the scaling, the blurred screen behind.
+struct Ctx<'a> {
+    lw: i32,
+    lh: i32,
+    s: f32,
+    bd: Option<&'a Pixmap>,
+}
+
+/// A quick sum of the blurred screen behind the window, to tell one from another.
+fn sum_of(bd: Option<&Pixmap>) -> u64 {
+    bd.map(|b| b.data().iter().step_by(61).fold(b.data().len() as u64, |a, &x| a.wrapping_mul(31).wrapping_add(x as u64))).unwrap_or(0)
+}
+
+/// What the window's ground is filled from, besides its height.
+fn ground_key(c: &Ctx) -> (i32, i32, u32, u8, u64) {
+    (c.lw, c.lh, c.s.to_bits(), theme(), sum_of(c.bd))
+}
+
+/// The ground kept for a panel `hh` units high, if that is the one kept.
+fn ground_kept(c: &Ctx, hh: f32) -> Option<std::rc::Rc<Vec<u8>>> {
+    let key = ground_key(c);
+    GROUND.with(|g| g.borrow().as_ref().filter(|(k, h, _)| *k == key && *h == hh.to_bits()).map(|(_, _, px)| px.clone()))
+}
+
+/// Draws the ground of the window for a panel `hh` units high into `px`, a picture of the
+/// window's size that holds nothing: its shadow and glass, the darker column of tabs that
+/// follows its left corners, and the logo. The glass itself is filled once, for the tallest
+/// the window is, and kept (`GLASS`).
+fn ground_into(px: &mut [u8], c: &Ctx, hh: f32) {
+    let (lw, lh, s, bd) = (c.lw, c.lh, c.s, c.bd);
+    let key = ground_key(c);
+    let o = M * s;
+    let u = |x: f32| o + x * s;
+    let bottom = u(hh).round();
+    let kept = GLASS.with(|g| {
+        let mut g = g.borrow_mut();
+        match g.as_ref() {
+            Some((k, px)) if *k == key => px.clone(),
+            _ => {
+                let px = std::rc::Rc::new(glass::panel_glass(lw, lh, bd, o, o, W * s, (u(H).round() - o).max(bottom - o), 14.0 * s, s, 132));
+                *g = Some((key, px.clone()));
+                px
+            }
+        }
+    });
+    let Some(mut pm) = PixmapMut::from_bytes(px, lw as u32, lh as u32) else { return };
+    glass::panel_kept(&mut pm, &kept, o, o, W * s, bottom - o, 14.0 * s, s);
+    // The column of tabs: a darker strip that follows the window's left corners.
+    let (x0, y0, x1, y1, r) = (u(0.0) + 1.0, u(0.0) + 1.0, u(SIDE).round(), bottom - 1.0, 13.0 * s);
+    let k = r * 0.5523;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x0 + r, y0);
+    pb.line_to(x1, y0);
+    pb.line_to(x1, y1);
+    pb.line_to(x0 + r, y1);
+    pb.cubic_to(x0 + r - k, y1, x0, y1 - r + k, x0, y1 - r);
+    pb.line_to(x0, y0 + r);
+    pb.cubic_to(x0, y0 + r - k, x0 + r - k, y0, x0 + r, y0);
+    pb.close();
+    if let Some(p) = pb.finish() {
+        pm.fill_path(&p, &paint(0x000000, la(30)), FillRule::Winding, Transform::identity(), None);
+    }
+    crate::draw::fill_rect(&mut pm, u(SIDE).round(), u(0.0) + 1.0, 1.0, hh * s - 2.0, layer(), la(20));
+    crate::draw::draw_logo(&mut pm, u(18.0), u(16.0), 30.0 * s);
+}
+
+/// The ground of the window for a panel `hh` units high, kept while the height stays: a
+/// strip of the window that is drawn again begins as a copy of its rows.
+fn ground(c: &Ctx, hh: f32) -> std::rc::Rc<Vec<u8>> {
+    if let Some(px) = ground_kept(c, hh) {
+        return px;
+    }
+    // (the picture of the height before is drawn over, where nobody else holds it)
+    let mut px = GROUND.with(|g| g.borrow_mut().take()).and_then(|(_, _, px)| std::rc::Rc::try_unwrap(px).ok()).unwrap_or_default();
+    px.clear();
+    px.resize((c.lw * c.lh) as usize * 4, 0);
+    ground_into(&mut px, c, hh);
+    let px = std::rc::Rc::new(px);
+    GROUND.with(|g| *g.borrow_mut() = Some((ground_key(c), hh.to_bits(), px.clone())));
+    px
+}
+
+/// A line of text as it was drawn once: how much of each pixel of its box it covers.
+struct Mask {
+    w: i32,
+    h: i32,
+    a: Vec<u8>,
+}
+
+/// Lays a line of text into `buf` at (x, y): `big` is its height in pixels where it is not in
+/// a font of the interface (`font`). The same pixels as `text::draw` leaves, which is asked
+/// once for each line and colour: it draws through the system each time, and the window's
+/// many lines were most of a frame. (Kept only where `text::draw` lays its ink on the way
+/// this does: Windows. Elsewhere it is asked every time.)
+#[allow(clippy::too_many_arguments)]
+fn lay_text(buf: &mut [u8], lw: i32, lh: i32, x: i32, y: i32, t: &str, font: u8, big: Option<f32>, rgb: u32, s: f32) {
+    let direct = |buf: &mut [u8]| match big {
+        Some(px) => text::draw_px(buf, lw, lh, x, y, t, px, rgb),
+        None => text::draw(buf, lw, lh, x, y, t, FONTS[font as usize], rgb, 255, s),
+    };
+    if !cfg!(windows) || t.is_empty() {
+        return direct(buf);
+    }
+    let key = (t.to_string(), font, big.map(|p| p.to_bits()).unwrap_or(0), rgb, s.to_bits());
+    MASKS.with(|m| {
+        let mut m = m.borrow_mut();
+        if !m.contains_key(&key) {
+            let (w, h) = match big {
+                Some(px) => text::measure_px(t, px),
+                None => text::measure(t, FONTS[font as usize], s),
+            };
+            // (a line too long for one go is drawn in pieces by `text::draw`: left to it)
+            if w <= 0 || h <= 0 || w > 1200 || h > 200 {
+                drop(m);
+                return direct(buf);
+            }
+            // (drawn on nothing: what is left of each pixel's fourth number is how much of it
+            // the ink covers)
+            let mut px = vec![0u8; (w * h * 4) as usize];
+            match big {
+                Some(p) => text::draw_px(&mut px, w, h, 0, 0, t, p, rgb),
+                None => text::draw(&mut px, w, h, 0, 0, t, FONTS[font as usize], rgb, 255, s),
+            }
+            if m.len() > 1500 {
+                m.clear();
+            }
+            m.insert(key.clone(), Mask { w, h, a: px.chunks_exact(4).map(|p| p[3]).collect() });
+        }
+        let mask = &m[&key];
+        let (r, g, b) = ((rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff);
+        let (x0, x1) = ((-x).clamp(0, mask.w), (lw - x).clamp(0, mask.w));
+        if x1 <= x0 {
+            return;
+        }
+        for j in (-y).clamp(0, mask.h)..(lh - y).clamp(0, mask.h) {
+            let row = &mask.a[(j * mask.w + x0) as usize..(j * mask.w + x1.max(x0)) as usize];
+            let dst = &mut buf[(((y + j) * lw + x + x0) * 4) as usize..(((y + j) * lw + x + x1.max(x0)) * 4) as usize];
+            for (d, a) in dst.chunks_exact_mut(4).zip(row) {
+                let a = *a as u32;
+                if a == 0 {
+                    continue;
+                }
+                let inv = 255 - a;
+                d[0] = ((b * a + d[0] as u32 * inv) / 255) as u8;
+                d[1] = ((g * a + d[1] as u32 * inv) / 255) as u8;
+                d[2] = ((r * a + d[2] as u32 * inv) / 255) as u8;
+                d[3] = (a + d[3] as u32 * inv / 255).min(255) as u8;
+            }
+        }
+    })
+}
+
+/// Draws the list `ops` into `buf`: all of it, or with `rows` only what touches one of those
+/// strips of rows (from, to). Then every row of `rows` holds what a drawing of the whole list
+/// would leave there; other rows may hold anything (the caller draws into a spare picture and
+/// takes the rows it asked for).
+fn play(buf: &mut [u8], c: &Ctx, ops: &[Laid], rows: Option<&[(i32, i32)]>) {
+    let (lw, lh, s) = (c.lw, c.lh, c.s);
+    for l in ops {
+        if rows.map(|r| !r.iter().any(|(a, b)| l.y1 > *a && l.y0 < *b)).unwrap_or(false) {
+            continue;
+        }
+        match &l.op {
+            Op::Ground(hh) => match rows {
+                Some(rows) => {
+                    let px = ground(c, *hh);
+                    for (a, b) in rows {
+                        let (a, b) = ((a * lw) as usize * 4, (b * lw) as usize * 4);
+                        buf[a..b].copy_from_slice(&px[a..b]);
+                    }
+                }
+                // (all of the window: from the one kept for this height, or, while the height
+                // glides and each frame has another, drawn straight into the picture)
+                // (a height asked for a second time running is kept: it has stopped gliding)
+                None => match ground_kept(c, *hh).or_else(|| (SEEN.with(|h| h.replace(hh.to_bits())) == hh.to_bits()).then(|| ground(c, *hh))) {
+                    Some(px) => buf.copy_from_slice(&px),
+                    None => {
+                        buf.fill(0);
+                        ground_into(buf, c, *hh);
+                    }
+                },
+            },
+            Op::Text(t, x, y, font, rgb) => lay_text(buf, lw, lh, *x, *y, t, *font, None, *rgb, s),
+            Op::Big(t, x, y, px, rgb) => lay_text(buf, lw, lh, *x, *y, t, 0, Some(*px), *rgb, s),
+            op => {
+                let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
+                let pm = &mut pm;
+                match *op {
+                    Op::RRect([x, y, w, h, r], rgb, a) => crate::draw::fill_rrect(pm, x, y, w, h, r, rgb, a),
+                    Op::Stroke([x, y, w, h, r, sw], rgb, a) => crate::draw::stroke_rrect(pm, x, y, w, h, r, sw, rgb, a),
+                    Op::Rect([x, y, w, h], rgb, a) => crate::draw::fill_rect(pm, x, y, w, h, rgb, a),
+                    Op::Circle([x, y, r], rgb, a) => crate::draw::fill_circle(pm, x, y, r, rgb, a),
+                    Op::Tile([x, y, w, h, r, on], danger, strong) => crate::draw::hover_tile(pm, x, y, w, h, r, on, danger, strong, s),
+                    Op::Icon(icon, [x, y, size, deg], rgb) => crate::draw::draw_icon_turned(pm, icon, x, y, size, rgb, deg),
+                    Op::Logo([x, y, size]) => crate::draw::draw_logo(pm, x, y, size),
+                    Op::Spinner([x, y, r, a0, w], rgb) => crate::draw::draw_spinner(pm, x, y, r, a0, w, rgb),
+                    Op::Preset(which, look, [x, y, w, h], r, _) => crate::ui::preview::show_preset(pm, which, look, x, y, w, h, r, s),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// A group of options of the Appearance tab on its way open or shut: its own list, drawn
+/// apart and laid into the window's columns x0..x1 of the rows y0..y1, `k` of 256 of it.
+struct Lay {
+    ops: Vec<Laid>,
+    at: [i32; 4],
+    k: u32,
+    rows: i32,
+}
+
+/// The frame last drawn: into which picture, for what, and from which lists.
+struct Last {
+    key: (i32, i32, u32, u8, u64, usize),
+    ops: Vec<Laid>,
+    /// The rows a group on its way was laid into.
+    lays: Vec<(i32, i32)>,
+    /// A sum over the picture as it was left (`sample`): were it changed by somebody else
+    /// since (one picture faded into another, a new picture at the same place), all of it is
+    /// drawn again.
+    sum: u64,
+}
+
+/// A sum over some of the picture's bytes.
+fn sample(buf: &[u8]) -> u64 {
+    buf.iter().step_by(1021).fold(buf.len() as u64, |a, &x| a.wrapping_mul(0x100000001b3).wrapping_add(x as u64))
+}
+
+/// The rows where the picture of the list `new` differs from that of `old`, as (from, to):
+/// every op that is in one and not in the other makes its rows differ. (Most frames change
+/// an op or two: a knob on its way, a highlight fading in.)
+fn differ(old: &[Laid], new: &[Laid], lh: i32, out: &mut Vec<(i32, i32)>) {
+    let (mut i, mut j) = (0, 0);
+    // (a ground for another height: all of the window. Its shadow is laid from a picture of
+    // its own in pieces that fall elsewhere for every height, so no row is sure to stay.)
+    let ground = |a: &Laid, b: &Laid| matches!((&a.op, &b.op), (Op::Ground(_), Op::Ground(_))).then_some((0, lh));
+    while i < old.len() && j < new.len() {
+        if old[i] == new[j] {
+            (i, j) = (i + 1, j + 1);
+            continue;
+        }
+        if let Some(rows) = ground(&old[i], &new[j]) {
+            out.push(rows);
+            (i, j) = (i + 1, j + 1);
+            continue;
+        }
+        // (one or a few more in one list than in the other: they are found again further on)
+        const FAR: usize = 12;
+        if let Some(n) = (1..=FAR).find(|n| j + n < new.len() && old[i] == new[j + n]) {
+            out.extend(new[j..j + n].iter().map(|l| (l.y0, l.y1)));
+            j += n;
+        } else if let Some(n) = (1..=FAR).find(|n| i + n < old.len() && old[i + n] == new[j]) {
+            out.extend(old[i..i + n].iter().map(|l| (l.y0, l.y1)));
+            i += n;
+        } else {
+            out.push((old[i].y0, old[i].y1));
+            out.push((new[j].y0, new[j].y1));
+            (i, j) = (i + 1, j + 1);
+        }
+    }
+    out.extend(old[i..].iter().chain(&new[j..]).map(|l| (l.y0, l.y1)));
+}
+
 /// Draws the window into a premultiplied BGRA buffer of lw x lh pixels (the window and the
 /// room for its shadow). `bd` is the blurred screen behind it.
+///
+/// A buffer that still holds the frame before (the window's own, from frame to frame) is
+/// drawn again only in the rows where this frame differs from that one: a knob gliding or a
+/// highlight fading in is a strip of the window, not all of it (all of it at 200 % was 3 to
+/// 8 ms a frame). What is left there is, pixel for pixel, what drawing all of it leaves.
 pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixmap>) {
+    let c = Ctx { lw, lh, s, bd };
     let (cards, its) = build(v, s);
-    if v.tab != LOOK_TAB {
-        return draw_all(buf, lw, lh, s, v, bd, &cards, &its, true);
+    let mut lays: Vec<Lay> = Vec::new();
+    let ops = if v.tab != LOOK_TAB {
+        record(lw, lh, s, v, &cards, &its, true)
+    } else {
+        // The Appearance tab: a group of options that is on its way open or shut is drawn
+        // apart, as it is when open, and laid in as far as it has come: its card grows from
+        // its top, what is in it shows down to the card's foot and fades in with it.
+        let (cx, cw) = content();
+        let (far, ring) = reveal();
+        let (all_cards, parts, groups) = look_tab(cx, cw, far, ring);
+        let on_way = |g: usize| groups[g].open > 0.001 && groups[g].open < 0.999;
+        let plain: Vec<(Item, [f32; 4])> = parts.iter().copied().filter(|(i, _)| group_of(*i).map(|g| groups[g].open >= 0.999).unwrap_or(true)).collect();
+        for (g, grp) in groups.iter().enumerate().filter(|(g, _)| on_way(*g)) {
+            let mine: Vec<(Item, [f32; 4])> = parts.iter().copied().filter(|(i, _)| group_of(*i) == Some(g)).collect();
+            let px = |d: f32| ((M + d) * s).round() as i32;
+            let foot = all_cards[grp.card][0] + all_cards[grp.card][1];
+            let (x0, x1) = (px(cx + v.slide).clamp(0, lw), px(cx + v.slide + cw).clamp(0, lw));
+            let (y0, y1) = (px(grp.top).clamp(0, lh), px(foot.min(grp.top + grp.full)).clamp(0, lh));
+            // (drawn without the window, in a card as high as the group is when open: the
+            // lines between its rows fall where they will. Only as far down as it shows.)
+            let mut whole = all_cards.clone();
+            whole[grp.card][1] += (1.0 - grp.open) * grp.full;
+            let rows = (y1 + 2).min(lh);
+            lays.push(Lay { ops: record(lw, rows, s, v, &whole, &mine, false), at: [x0, y0, x1, y1], k: (crate::ui::anim::ease_out(grp.open) * 256.0) as u32, rows });
+        }
+        record(lw, lh, s, v, &cards, &plain, true)
+    };
+    // What differs from the frame this buffer holds, if it holds one.
+    let key = (lw, lh, s.to_bits(), theme(), sum_of(bd), buf.as_ptr() as usize);
+    let last = LAST.with(|l| l.borrow_mut().take()).filter(|l| l.key == key && l.sum == sample(buf));
+    let mut rows: Vec<(i32, i32)> = Vec::new();
+    let all = match &last {
+        Some(l) => {
+            differ(&l.ops, &ops, lh, &mut rows);
+            rows.extend(l.lays.iter().copied().chain(lays.iter().map(|l| (l.at[1], l.at[3]))));
+            rows.retain(|r| r.1 > r.0);
+            rows.sort_unstable();
+            // (rows that touch or nearly do are one strip)
+            let mut strips: Vec<(i32, i32)> = Vec::new();
+            for r in rows.drain(..) {
+                match strips.last_mut() {
+                    Some(b) if r.0 <= b.1 + 8 => b.1 = b.1.max(r.1),
+                    _ => strips.push(r),
+                }
+            }
+            rows = strips;
+            // (most of the window: all of it at once is no more work)
+            rows.iter().map(|r| r.1 - r.0).sum::<i32>() * 10 > lh * 7
+        }
+        None => true,
+    };
+    DREW.with(|d| d.set(if all { lh } else { rows.iter().map(|r| r.1 - r.0).sum() }));
+    if all {
+        play(buf, &c, &ops, None);
+    } else if !rows.is_empty() {
+        // (each strip is drawn in a spare picture, by everything that touches it, and its
+        // rows are taken from there: what is drawn for it may reach past it)
+        let mut tmp = SPARE.with(|t| std::mem::take(&mut *t.borrow_mut()));
+        tmp.resize(buf.len(), 0);
+        play(&mut tmp, &c, &ops, Some(&rows));
+        for (a, b) in rows.iter().copied() {
+            let (i, j) = ((a * lw) as usize * 4, (b * lw) as usize * 4);
+            buf[i..j].copy_from_slice(&tmp[i..j]);
+        }
+        SPARE.with(|t| *t.borrow_mut() = tmp);
     }
-    // The Appearance tab: a group of options that is on its way open or shut is drawn apart,
-    // as it is when open, and laid in as far as it has come: its card grows from its top, what
-    // is in it shows down to the card's foot and fades in with it.
-    let (cx, cw) = content();
-    let (far, ring) = reveal();
-    let (all_cards, parts, groups) = look_tab(cx, cw, far, ring);
-    let on_way = |g: usize| groups[g].open > 0.001 && groups[g].open < 0.999;
-    let plain: Vec<(Item, [f32; 4])> = parts.iter().copied().filter(|(i, _)| group_of(*i).map(|g| groups[g].open >= 0.999).unwrap_or(true)).collect();
-    draw_all(buf, lw, lh, s, v, bd, &cards, &plain, true);
-    for (g, grp) in groups.iter().enumerate().filter(|(g, _)| on_way(*g)) {
-        let mine: Vec<(Item, [f32; 4])> = parts.iter().copied().filter(|(i, _)| group_of(*i) == Some(g)).collect();
-        let px = |d: f32| ((M + d) * s).round() as i32;
-        let foot = all_cards[grp.card][0] + all_cards[grp.card][1];
-        let (x0, x1) = (px(cx + v.slide).clamp(0, lw), px(cx + v.slide + cw).clamp(0, lw));
-        let (y0, y1) = (px(grp.top).clamp(0, lh), px(foot.min(grp.top + grp.full)).clamp(0, lh));
-        // (drawn without the window, in a card as high as the group is when open: the lines
-        // between its rows fall where they will. Into a picture kept from frame to frame, and
-        // only as far down as the group shows.)
-        let mut whole = all_cards.clone();
-        whole[grp.card][1] += (1.0 - grp.open) * grp.full;
-        let rows = (y1 + 2).min(lh);
+    for lay in &lays {
+        let [x0, y0, x1, y1] = lay.at;
         let mut tmp = SCRATCH.with(|t| std::mem::take(&mut *t.borrow_mut()));
-        tmp.resize((lw * rows) as usize * 4, 0);
-        draw_all(&mut tmp, lw, rows, s, v, None, &whole, &mine, false);
-        let k = (crate::ui::anim::ease_out(grp.open) * 256.0) as u32;
+        tmp.clear();
+        tmp.resize((lw * lay.rows) as usize * 4, 0);
+        play(&mut tmp, &Ctx { lw, lh: lay.rows, s, bd: None }, &lay.ops, None);
+        let k = lay.k;
         for y in y0..y1 {
             let row = (y * lw) as usize * 4;
             for (d, t) in buf[row + x0 as usize * 4..row + x1 as usize * 4].chunks_exact_mut(4).zip(tmp[row + x0 as usize * 4..row + x1 as usize * 4].chunks_exact(4)) {
@@ -1096,13 +1546,22 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         }
         SCRATCH.with(|t| *t.borrow_mut() = tmp);
     }
+    let lays = lays.iter().map(|l| (l.at[1], l.at[3])).collect();
+    LAST.with(|l| *l.borrow_mut() = Some(Last { key, ops, lays, sum: sample(buf) }));
 }
 
-/// The whole window with the parts `its` in the cards `cards`; without `chrome`, only the
-/// parts themselves on a see-through ground (a group of options that is laid in afterwards).
+/// Whether the last `draw` changed anything in its buffer: when not, the window need not be
+/// shown again.
+pub fn drew() -> bool {
+    DREW.with(|d| d.get()) > 0
+}
+
+/// The list of what the window is made of, with the parts `its` in the cards `cards`; without
+/// `chrome`, only the parts themselves, for a see-through ground (a group of options that is
+/// laid in afterwards).
 #[allow(clippy::too_many_arguments)]
-fn draw_all(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixmap>, cards: &[[f32; 2]], its: &[(Item, [f32; 4])], chrome: bool) {
-    buf.fill(0);
+fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, [f32; 4])], chrome: bool) -> Vec<Laid> {
+    let _ = lw;
     let (cards, its) = (cards.to_vec(), its.to_vec());
     let (cx, cw) = content();
     // Text is laid on afterwards: (text, x, y, font, colour), in design units.
@@ -1114,47 +1573,14 @@ fn draw_all(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
     let sync = crate::sync::view();
     // (the tab's content slides in from the side it is shifted to)
     let dx = v.slide;
+    let mut pm = Rec::new(lh, s);
     {
-        let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
         let o = M * s;
         let u = |x: f32| o + x * s;
         let hh = shown_height(v, s);
-        let bottom = u(hh).round();
         if chrome {
-        // (the window's glass is filled once, for the tallest it is, and kept: `GLASS`)
-        let key = (lw, lh, s.to_bits(), theme(), bd.map(|b| b.data().iter().step_by(61).fold(b.data().len() as u64, |a, &x| a.wrapping_mul(31).wrapping_add(x as u64))).unwrap_or(0));
-        let kept = GLASS.with(|g| {
-            let mut g = g.borrow_mut();
-            match g.as_ref() {
-                Some((k, px)) if *k == key => px.clone(),
-                _ => {
-                    let px = std::rc::Rc::new(glass::panel_glass(lw, lh, bd, o, o, W * s, (u(H).round() - o).max(bottom - o), 14.0 * s, s, 132));
-                    *g = Some((key, px.clone()));
-                    px
-                }
-            }
-        });
-        glass::panel_kept(&mut pm, &kept, o, o, W * s, bottom - o, 14.0 * s, s);
-
-        // The column of tabs: a darker strip that follows the window's left corners.
-        {
-            let (x0, y0, x1, y1, r) = (u(0.0) + 1.0, u(0.0) + 1.0, u(SIDE).round(), bottom - 1.0, 13.0 * s);
-            let k = r * 0.5523;
-            let mut pb = PathBuilder::new();
-            pb.move_to(x0 + r, y0);
-            pb.line_to(x1, y0);
-            pb.line_to(x1, y1);
-            pb.line_to(x0 + r, y1);
-            pb.cubic_to(x0 + r - k, y1, x0, y1 - r + k, x0, y1 - r);
-            pb.line_to(x0, y0 + r);
-            pb.cubic_to(x0, y0 + r - k, x0 + r - k, y0, x0 + r, y0);
-            pb.close();
-            if let Some(p) = pb.finish() {
-                pm.fill_path(&p, &paint(0x000000, la(30)), FillRule::Winding, Transform::identity(), None);
-            }
-            fill_rect(&mut pm, u(SIDE).round(), u(0.0) + 1.0, 1.0, hh * s - 2.0, layer(), la(20));
-        }
-        draw_logo(&mut pm, u(18.0), u(16.0), 30.0 * s);
+        // (the glass, the column of tabs and the logo: `ground`)
+        pm.push(Op::Ground(hh), 0.0, lh as f32);
         labels.push(("Skyshot".into(), 56.0, 16.0, Font::Title, ink()));
         labels.push(("Settings".into(), 56.0, 35.0, Font::Small, muted()));
         labels.push((concat!("Version ", env!("CARGO_PKG_VERSION")).into(), 22.0, hh - 30.0, Font::Small, faint()));
@@ -1185,13 +1611,13 @@ fn draw_all(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             stroke_rrect(&mut pm, u(cx + dx).round(), top, (cw * s).round(), height, 10.0 * s, 1.0, layer(), la(20));
         }
         }
-        let line = |pm: &mut PixmapMut, y: f32| {
+        let line = |pm: &mut Rec, y: f32| {
             if !cards.iter().any(|c| (c[0] - y).abs() < 0.5) {
                 fill_rect(pm, u(cx + dx + 12.0), u(y).round(), (cw - 24.0) * s, 1.0, layer(), la(16));
             }
         };
         // A switch at the right of a row, its knob wherever it has come to.
-        let switch = |pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, k: f32| {
+        let switch = |pm: &mut Rec, x: f32, y: f32, w: f32, h: f32, k: f32| {
             let (sw, sh) = (36.0, 20.0);
             let (sx, sy) = (x + w - 12.0 - sw, y + (h - sh) / 2.0);
             fill_rrect(pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, layer(), la(30));
@@ -1201,7 +1627,7 @@ fn draw_all(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             fill_circle(pm, u(kx), u(sy + 10.0), mix(6.0, 6.5, k) * s, muted(), 255);
             fill_circle(pm, u(kx), u(sy + 10.0), mix(6.0, 6.5, k) * s, 0xffffff, (255.0 * k) as u8);
         };
-        let button = |pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, hot: f32| {
+        let button = |pm: &mut Rec, x: f32, y: f32, w: f32, h: f32, hot: f32| {
             fill_rrect(pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(18));
             stroke_rrect(pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, layer(), la(22));
             hover_tile(pm, u(x), u(y), w * s, h * s, 7.0 * s, hot, false, true, s);
@@ -1328,7 +1754,7 @@ fn draw_all(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         for (item, [x, y, w, h]) in &its {
             let (x, y, w, h) = (*x + dx, *y, *w, *h);
             let hot = if v.hover == Some(*item) { v.hover_a } else { 0.0 };
-            let row_light = |pm: &mut PixmapMut| {
+            let row_light = |pm: &mut Rec| {
                 hover_tile(pm, u(x + 4.0), u(y + 4.0), (w - 8.0) * s, (h - 8.0) * s, 7.0 * s, hot, false, false, s);
             };
             match item {
@@ -1446,7 +1872,9 @@ fn draw_all(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     }
                     let (px, py) = (u(x + 8.0).round() as i32, u(y + 8.0).round() as i32);
                     let (pw_, ph_) = (u(x + w - 8.0).round() as i32 - px, u(y + 8.0 + PRESET_PIC).round() as i32 - py);
-                    crate::ui::preview::show_preset(&mut pm, pre.capture_menu.min(2), preset_look(&pre), px, py, pw_, ph_, 7.0 * s, s);
+                    // (its picture differs from frame to frame while one of them plays)
+                    let tick = if crate::ui::preview::presets_moving() { TICK.with(|t| t.replace(t.get() + 1)) + 1 } else { 0 };
+                    pm.push(Op::Preset(pre.capture_menu.min(2), preset_look(&pre), [px, py, pw_, ph_], 7.0 * s, tick), py as f32, (py + ph_) as f32);
                     stroke_rrect(&mut pm, px as f32, py as f32, pw_ as f32, ph_ as f32, 7.0 * s, 1.0, layer(), la(30));
                     let ty = y + 8.0 + PRESET_PIC + 8.0;
                     labels.push((pre.name.into(), x + 10.0, ty, Font::Body, ink()));
@@ -1583,11 +2011,14 @@ fn draw_all(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
     }
     let o = M * s;
     for (t, x, y, font, rgb) in labels {
-        text::draw(buf, lw, lh, (o + x * s).round() as i32, (o + y * s).round() as i32, &t, font, rgb, 255, s);
+        let (y, f) = ((o + y * s).round() as i32, font as u8);
+        pm.push(Op::Text(t, (o + x * s).round() as i32, y, f, rgb), y as f32 - 2.0, (y + pm.line[f as usize] + 2) as f32);
     }
     for (t, x, y, px, rgb) in big {
-        text::draw_px(buf, lw, lh, (o + x * s).round() as i32, (o + y * s).round() as i32, &t, px * s, rgb);
+        let y = (o + y * s).round() as i32;
+        pm.push(Op::Big(t, (o + x * s).round() as i32, y, px * s, rgb), y as f32 - px * s * 0.25, y as f32 + px * s * 1.75);
     }
+    pm.ops
 }
 
 #[cfg(test)]
@@ -2317,8 +2748,168 @@ mod tests {
         );
     }
 
-    /// How long the window takes to draw at 200 %: each tab in full, and a frame of a group of
-    /// options sliding open on the Appearance tab.
+    /// A frame drawn over the frame before, in the window's own buffer, is pixel for pixel the
+    /// frame drawn whole into an empty one: whatever changed between the two (what the pointer
+    /// is on and how far its highlight has faded in, knobs on their way, what Tab has reached,
+    /// the height gliding, the content sliding in, a slider dragged, options opening, a
+    /// setting changed), and only the rows that changed are drawn again.
+    #[test]
+    fn a_frame_drawn_over_the_one_before_is_the_frame_drawn_whole() {
+        for s in [1.0f32, 2.0] {
+            // (one test at a time changes the settings; `with` takes the same lock itself)
+            let one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (lw, lh) = (((W + 2.0 * M) * s) as i32, ((H + 2.0 * M) * s) as i32);
+            let mut kept = vec![0u8; (lw * lh * 4) as usize];
+            let mut fresh = vec![0u8; kept.len()];
+            let mut small = 0;
+            // (drawn over what `kept` holds, and whole into `fresh`, which must be the same)
+            let mut same = |what: &str, v: &View, kept: &mut Vec<u8>| -> i32 {
+                // (other tests change the theme for a moment, which is everybody's: a frame
+                // drawn across such a moment is drawn again)
+                for _ in 0..40 {
+                    let th = theme();
+                    draw(kept, lw, lh, s, v, None);
+                    let drew = DREW.with(|d| d.get());
+                    let last = LAST.with(|l| l.borrow_mut().take());
+                    fresh.fill(0);
+                    draw(&mut fresh, lw, lh, s, v, None);
+                    let whole = DREW.with(|d| d.get());
+                    LAST.with(|l| *l.borrow_mut() = last);
+                    if theme() != th {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    }
+                    assert_eq!(whole, lh, "an empty picture is drawn whole");
+                    if let Some(i) = kept.iter().zip(fresh.iter()).position(|(a, b)| a != b) {
+                        let j = kept.iter().zip(fresh.iter()).rposition(|(a, b)| a != b).unwrap_or(i);
+                        panic!("{what}, at scale {s}: the pixel at {}, {} is not the one a whole drawing leaves ({} rows were drawn; the last that differs is in row {}; the window is {} high)", (i / 4) as i32 % lw, (i / 4) as i32 / lw, drew, (j / 4) as i32 / lw, v.height);
+                    }
+                    return drew;
+                }
+                panic!("the theme never stayed for a frame");
+            };
+            // (a step from one state to the next that must be a strip of the window, or
+            // nothing: tried again when the theme was changed under it, which draws everything)
+            type Same<'a> = &'a mut dyn FnMut(&str, &View, &mut Vec<u8>) -> i32;
+            let step = |same: Same, what: &str, from: &dyn Fn() -> View, to: &dyn Fn() -> View, kept: &mut Vec<u8>, most: i32, least: i32| {
+                let mut drew = 0;
+                for _ in 0..10 {
+                    let th = theme();
+                    same(what, &from(), kept);
+                    drew = same(what, &to(), kept);
+                    if theme() == th && drew >= least && drew <= most {
+                        return;
+                    }
+                }
+                panic!("{what}, at scale {s}: {drew} rows of {lh} were drawn (between {least} and {most} are right)");
+            };
+            for tab in 0..TABS.len() {
+                let base = View { height: tab_height(&view(tab), s), ..view(tab) };
+                same("a tab", &base, &mut kept);
+                // (nothing changed: nothing is drawn)
+                step(&mut same, "the same again", &|| base.clone(), &|| base.clone(), &mut kept, 0, 0);
+                let parts: Vec<Item> = items(&base, s).into_iter().map(|(i, _)| i).filter(|i| !matches!(i, Item::Preset(_))).collect();
+                for item in &parts {
+                    for a in [0.3, 1.0] {
+                        let drew = same(&format!("{item:?} pointed at"), &View { hover: Some(*item), hover_a: a, ..base.clone() }, &mut kept);
+                        if drew > 0 && drew * 4 < lh {
+                            small += 1;
+                        }
+                    }
+                }
+                same("the pointer gone", &base, &mut kept);
+                for k in [0.2, 0.7, 1.0] {
+                    same("knobs on their way", &View { knobs: [k; SWITCHES], ..base.clone() }, &mut kept);
+                }
+                for f in focusable(&base, s) {
+                    same(&format!("Tab at {f:?}"), &View { focus: Some(f), ..base.clone() }, &mut kept);
+                }
+                for d in [9.0, 4.0, 0.0] {
+                    same("the content sliding in", &View { slide: d, ..base.clone() }, &mut kept);
+                }
+                for h in [base.height + 37.0, base.height + 12.5, base.height, (base.height - 61.0).max(300.0), base.height] {
+                    same("the height gliding", &View { height: h.min(H), ..base.clone() }, &mut kept);
+                }
+            }
+            // The sliders dragged, and what they show put back.
+            for (tab, held) in [(0, &SLIDING), (LOOK_TAB, &MENU_SLIDING)] {
+                let base = View { height: tab_height(&view(tab), s), ..view(tab) };
+                same("before a slider is dragged", &base, &mut kept);
+                for (was, n) in [(0usize, 60usize), (60, 135), (135, 100)] {
+                    let at = |n: usize| {
+                        held.store(n, std::sync::atomic::Ordering::SeqCst);
+                        base.clone()
+                    };
+                    step(&mut same, "a slider dragged", &|| at(was), &|| at(n), &mut kept, lh / 4, 1);
+                }
+                held.store(0, std::sync::atomic::Ordering::SeqCst);
+                same("the slider let go", &base, &mut kept);
+            }
+            // The Appearance tab: options chosen, and the groups of options opening and shutting.
+            drop(one);
+            with(
+                |c| (c.capture_menu, c.menu_focus, c.menu_look) = (1, 1, 0),
+                || {
+                    reveal_force(Some((1.0, 1.0)));
+                    let base = View { height: tab_height(&view(LOOK_TAB), s), ..view(LOOK_TAB) };
+                    let look = |i: u8| {
+                        crate::config::update(|c| c.menu_look = i);
+                        base.clone()
+                    };
+                    step(&mut same, "another look chosen", &|| look(0), &|| look(1), &mut kept, lh / 4, 1);
+                    crate::config::update(|c| (c.capture_menu, c.menu_focus, c.countdown) = (2, 3, 1));
+                    same("three options changed", &base, &mut kept);
+                    for (far, ring) in [(0.8, 1.0), (0.35, 0.6), (0.0, 0.2), (0.0, 0.0), (0.5, 0.5), (1.0, 1.0)] {
+                        reveal_force(Some((far, ring)));
+                        let v = View { height: tab_height(&view(LOOK_TAB), s), ..view(LOOK_TAB) };
+                        same(&format!("the groups {far} and {ring} open"), &v, &mut kept);
+                    }
+                    reveal_force(None);
+                },
+            );
+            // (the theme: everything is drawn again)
+            let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let before = theme();
+            for t in [1u8, 2, 0] {
+                set_theme(t);
+                assert_eq!(same("another theme", &view(1), &mut kept), lh);
+            }
+            set_theme(before);
+            assert!(small > 40, "only {small} of the highlights were drawn as a strip of the window");
+        }
+        closed();
+    }
+
+    /// A line of text laid from what is kept of it is, pixel for pixel, the line `text::draw`
+    /// draws: on glass and on nothing, in light and in dark ink, cut by the picture's edges.
+    #[test]
+    fn a_line_of_text_laid_from_what_is_kept_is_the_line_drawn() {
+        let (w, h) = (300, 80);
+        for s in [1.0f32, 1.5, 2.0] {
+            for (t, font, big, rgb) in [("Whole page, By hand", 0u8, None, 0xf2f2f7u32), ("Settings", 2, None, 0x1c1c22), ("Version 2.5.0 · gjy", 3, None, 0x8e8e93), ("1,240", 0, Some(26.0 * s), 0xffffff)] {
+                for (x, y) in [(20, 12), (-9, -5), (w - 40, h - 9)] {
+                    for ground in [0u8, 90, 255] {
+                        let mut a: Vec<u8> = (0..w * h * 4).map(|i| if ground == 90 { (i * 7 % 251) as u8 } else { ground }).collect();
+                        let mut b = a.clone();
+                        match big {
+                            Some(px) => text::draw_px(&mut a, w, h, x, y, t, px, rgb),
+                            None => text::draw(&mut a, w, h, x, y, t, FONTS[font as usize], rgb, 255, s),
+                        }
+                        // (twice: as it is first kept, and from what is kept)
+                        let mut c = b.clone();
+                        lay_text(&mut b, w, h, x, y, t, font, big, rgb, s);
+                        lay_text(&mut c, w, h, x, y, t, font, big, rgb, s);
+                        assert!(a == b && a == c, "{t:?} at {x}, {y}, scale {s}, on {ground}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// How long the window takes to draw at 200 %: each tab whole, the frames of what moves in
+    /// it (a highlight fading in under the pointer, knobs gliding, a slider dragged, the
+    /// height gliding, the tab's content sliding in), and a frame of a group of options
+    /// sliding open on the Appearance tab. For 120 frames a second each must be under 8.3 ms.
     /// (`cargo test --release settings_frame_time -- --ignored --nocapture`)
     #[test]
     #[ignore]
@@ -2327,35 +2918,261 @@ mod tests {
         let (lw, lh) = (((W + 2.0 * M) * s) as i32, ((H + 2.0 * M) * s) as i32);
         let mut buf = vec![0u8; (lw * lh * 4) as usize];
         let bd = Pixmap::new((W * s) as u32, (H * s) as u32);
-        let time = |buf: &mut [u8], v: &View| {
-            let mut t: Vec<f64> = (0..30)
-                .map(|_| {
-                    let t0 = std::time::Instant::now();
-                    draw(buf, lw, lh, s, v, bd.as_ref());
-                    t0.elapsed().as_secs_f64() * 1000.0
+        let frame = |buf: &mut [u8], v: &View, whole: bool| {
+            if whole {
+                LAST.with(|l| l.borrow_mut().take());
+            }
+            let t0 = std::time::Instant::now();
+            draw(buf, lw, lh, s, v, bd.as_ref());
+            t0.elapsed().as_secs_f64() * 1000.0
+        };
+        let said = |what: &str, mut t: Vec<f64>| {
+            t.sort_by(|a, b| a.total_cmp(b));
+            eprintln!("{what}: {} frames, median {:.2} ms, worst {:.2} ms", t.len(), t[t.len() / 2], t[t.len() - 1]);
+        };
+        // (the first frame ever also loads the fonts and fills the glass: told apart)
+        eprintln!("the first frame of all: {:.1} ms", frame(&mut buf, &view(0), true));
+        for tab in 0..TABS.len() {
+            let base = View { height: tab_height(&view(tab), s), ..view(tab) };
+            let first = frame(&mut buf, &base, true);
+            said(&format!("{}: whole (the first {first:.1} ms)", TABS[tab].0), (0..30).map(|_| frame(&mut buf, &base, true)).collect());
+            // (the pointer goes over every part, each highlight fading in over ten frames)
+            let mut t = Vec::new();
+            for (item, _) in items(&base, s) {
+                for k in 1..=10 {
+                    t.push(frame(&mut buf, &View { hover: Some(item), hover_a: k as f32 / 10.0, ..base.clone() }, false));
+                }
+            }
+            said(&format!("{}: a highlight fading in", TABS[tab].0), t);
+            said(&format!("{}: every knob gliding", TABS[tab].0), (1..=20).map(|k| frame(&mut buf, &View { knobs: [k as f32 / 20.0; SWITCHES], ..base.clone() }, false)).collect());
+            said(&format!("{}: the height gliding", TABS[tab].0), (1..=20).map(|k| frame(&mut buf, &View { height: (base.height - 60.0 + 3.0 * k as f32).min(H), ..base.clone() }, false)).collect());
+            said(&format!("{}: the content sliding in", TABS[tab].0), (0..=20).map(|k| frame(&mut buf, &View { slide: 10.0 - k as f32 / 2.0, ..base.clone() }, false)).collect());
+        }
+        for (tab, held, name) in [(0, &SLIDING, "the history's slider dragged"), (LOOK_TAB, &MENU_SLIDING, "the size's slider dragged")] {
+            let base = View { height: tab_height(&view(tab), s), ..view(tab) };
+            frame(&mut buf, &base, true);
+            let t = (0..40)
+                .map(|k| {
+                    held.store(50 + (k * 37) % 100, std::sync::atomic::Ordering::SeqCst);
+                    frame(&mut buf, &base, false)
                 })
                 .collect();
-            t.sort_by(|a, b| a.total_cmp(b));
-            (t[15], t[29])
-        };
-        for tab in 0..TABS.len() {
-            let (m, w) = time(&mut buf, &view(tab));
-            eprintln!("{}: median {m:.1} ms, worst {w:.1} ms", TABS[tab].0);
+            held.store(0, std::sync::atomic::Ordering::SeqCst);
+            said(name, t);
         }
         with(
             |c| (c.capture_menu, c.menu_focus) = (1, 1),
             || {
-                let mut worst = (0.0f64, 0.0f64);
-                for k in 1..10 {
-                    reveal_force(Some((k as f32 / 10.0, k as f32 / 10.0)));
+                let mut t = Vec::new();
+                for k in (1..40).chain((1..40).rev()) {
+                    reveal_force(Some((k as f32 / 40.0, k as f32 / 40.0)));
                     let v = View { height: tab_height(&view(LOOK_TAB), s), ..view(LOOK_TAB) };
-                    let (m, w) = time(&mut buf, &v);
-                    worst = (worst.0.max(m), worst.1.max(w));
+                    t.push(frame(&mut buf, &v, false));
                 }
                 reveal_force(None);
-                eprintln!("Appearance, both groups sliding open: median {:.1} ms, worst {:.1} ms", worst.0, worst.1);
+                said("Appearance, both groups sliding open and shut", t);
             },
         );
+        closed();
+    }
+
+    /// The toolbar's icons side by side on dark and on light glass, at 16, 20 and 40 pixels,
+    /// to compare by eye (`SKYSHOT_ICON_SHEET=file.png cargo test --release icon_sheet -- --ignored`).
+    #[test]
+    #[ignore]
+    fn icon_sheet() {
+        let Ok(path) = std::env::var("SKYSHOT_ICON_SHEET") else { return };
+        let icons = [Icon::Copy, Icon::Save, Icon::Pin, Icon::Ocr, Icon::Scroll, Icon::Wheel, Icon::Backdrop, Icon::Margin, Icon::Stopwatch, Icon::Camera, Icon::Video, Icon::Print, Icon::Private, Icon::Pdf, Icon::Undo, Icon::Close];
+        let (w, h) = (icons.len() as i32 * 64 + 24, 2 * 190);
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        {
+            let mut pm = PixmapMut::from_bytes(&mut px, w as u32, h as u32).unwrap();
+            for (band, (ground, ink)) in [(0x1c1c22u32, 0xf2f2f7u32), (0xf4f4f8, 0x1c1c22)].into_iter().enumerate() {
+                let y0 = band as f32 * 190.0;
+                crate::draw::fill_rect(&mut pm, 0.0, y0, w as f32, 190.0, ground, 255);
+                for (i, icon) in icons.into_iter().enumerate() {
+                    let cx = 44.0 + i as f32 * 64.0;
+                    crate::draw::draw_icon(&mut pm, icon, cx, y0 + 26.0, 16.0, ink);
+                    crate::draw::draw_icon(&mut pm, icon, cx, y0 + 62.0, 20.0, ink);
+                    crate::draw::draw_icon(&mut pm, icon, cx, y0 + 108.0, 40.0, ink);
+                    crate::draw::draw_icon(&mut pm, icon, cx, y0 + 160.0, 32.0, ink);
+                }
+            }
+        }
+        let png = crate::output::encode_png_at(&crate::output::Image { w: w as u32, h: h as u32, px }, 100).unwrap();
+        std::fs::write(path, png).unwrap();
+    }
+
+    /// Save and Whole page side by side, with Copy and By hand, on dark and on light glass, at
+    /// 16, 20 and 24 units at 100 % and at 200 %
+    /// (`SKYSHOT_ICON_PAIR=file.png cargo test --release icon_sheet -- --ignored`).
+    #[test]
+    #[ignore]
+    fn icon_sheet_of_save_and_whole_page() {
+        let Ok(path) = std::env::var("SKYSHOT_ICON_PAIR") else { return };
+        let icons = [Icon::Save, Icon::Scroll, Icon::Copy, Icon::Wheel];
+        let (w, h) = (2 * 300, 2 * 150);
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        {
+            let mut pm = PixmapMut::from_bytes(&mut px, w as u32, h as u32).unwrap();
+            for (band, (ground, ink)) in [(0x1c1c22u32, 0xf2f2f7u32), (0xf4f4f8, 0x1c1c22)].into_iter().enumerate() {
+                let y0 = band as f32 * 150.0;
+                crate::draw::fill_rect(&mut pm, 0.0, y0, w as f32, 150.0, ground, 255);
+                for (half, scale) in [1.0f32, 2.0].into_iter().enumerate() {
+                    let mut y = y0 + 16.0;
+                    for size in [16.0f32, 20.0, 24.0] {
+                        y += size * scale / 2.0;
+                        for (i, icon) in icons.into_iter().enumerate() {
+                            crate::draw::draw_icon(&mut pm, icon, half as f32 * 300.0 + 40.0 + i as f32 * 64.0, y, size * scale, ink);
+                        }
+                        y += size * scale / 2.0 + 12.0;
+                    }
+                }
+            }
+        }
+        let png = crate::output::encode_png_at(&crate::output::Image { w: w as u32, h: h as u32, px }, 100).unwrap();
+        std::fs::write(path, png).unwrap();
+    }
+
+    /// Whole page is never read as Save: the two differ in their outline, not in a detail.
+    /// Save is a square, full from side to side at every height; Whole page is a small page
+    /// over two chevrons, so most of what Save covers it leaves empty, and its lower half is
+    /// narrow where Save's is as wide as its upper half.
+    #[test]
+    fn whole_page_does_not_look_like_save() {
+        // (what each covers at 16 and at 20 pixels: its pixels, and the box they fill)
+        for size in [16usize, 20, 40] {
+            let inked = |icon: Icon| {
+                let n = size + 8;
+                let mut px = vec![0u8; n * n * 4];
+                let mut pm = PixmapMut::from_bytes(&mut px, n as u32, n as u32).unwrap();
+                crate::draw::draw_icon(&mut pm, icon, n as f32 / 2.0, n as f32 / 2.0, size as f32, 0xffffff);
+                (0..n * n).map(|i| px[i * 4 + 3] > 96).collect::<Vec<bool>>()
+            };
+            let n = size + 8;
+            let (save, page) = (inked(Icon::Save), inked(Icon::Scroll));
+            // (the outline: each row filled from its first inked pixel to its last)
+            let outline = |m: &[bool]| {
+                let mut o = vec![false; n * n];
+                for y in 0..n {
+                    let row = &m[y * n..(y + 1) * n];
+                    if let (Some(a), Some(b)) = (row.iter().position(|v| *v), row.iter().rposition(|v| *v)) {
+                        o[y * n + a..=y * n + b].fill(true);
+                    }
+                }
+                o
+            };
+            let (so, po) = (outline(&save), outline(&page));
+            let both = so.iter().zip(&po).filter(|(a, b)| **a && **b).count() as f32;
+            let either = so.iter().zip(&po).filter(|(a, b)| **a || **b).count() as f32;
+            assert!(both / either < 0.7, "at {size} pixels Whole page fills {} of the outline of Save", both / either);
+            // (the lower third: Save is as wide as it is anywhere, Whole page comes to a point)
+            let wide = |o: &[bool], y: usize| o[y * n..(y + 1) * n].iter().filter(|v| **v).count();
+            let foot = 4 + size * 17 / 20;
+            assert!(wide(&po, foot) * 2 < wide(&so, foot - size / 10).max(1), "at {size} pixels the foot of Whole page is as wide as Save's");
+            // (and nothing of it is the stem of an arrow: no inked column runs through its middle below the page)
+            let stem = (4 + size / 2..4 + size * 16 / 20).filter(|y| page[y * n + n / 2] && !page[y * n + n / 2 - size / 8] && !page[y * n + n / 2 + size / 8]).count();
+            assert!(stem * 4 < size, "at {size} pixels Whole page has the stem of an arrow");
+        }
+    }
+
+    /// How long a change of an option takes at 200 %, from the click to the first frame that
+    /// shows it in both windows: the settings written to their file, the Settings window
+    /// drawn, the live preview drawn; and the frames after it. A change must show within a
+    /// frame or two (8.3 ms each at 120 a second), and no frame after it may stall.
+    /// (`cargo test --release settings_change_time -- --ignored --nocapture`)
+    #[test]
+    #[ignore]
+    fn settings_change_time() {
+        use crate::ui::setlive;
+        let s = 2.0f32;
+        let (lw, lh) = (((W + 2.0 * M) * s) as i32, ((H + 2.0 * M) * s) as i32);
+        let mut buf = vec![0u8; (lw * lh * 4) as usize];
+        let (sw, sh) = setlive::window(setlive::WIDE, H, s);
+        let mut side = vec![0u8; (sw * sh * 4) as usize];
+        let bd = Pixmap::new((W * s) as u32, (H * s) as u32);
+        let sbd = Pixmap::new((setlive::WIDE * s) as u32, (H * s) as u32);
+        let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
+        type Click = (&'static str, fn());
+        let clicks: [Click; 9] = [
+            ("Menu: Compact ring", || pick_menu(Item::Menu(2))),
+            ("Menu: Toolbar", || pick_menu(Item::Menu(0))),
+            ("Menu: Ring with tools", || pick_menu(Item::Menu(1))),
+            ("Look: Halo", || pick_menu(Item::Look(1))),
+            ("See-through: Off", || pick_menu(Item::Focus(0))),
+            ("See-through: Lens", || pick_menu(Item::Focus(3))),
+            ("Graduated sizes", || pick_menu(Item::Grad)),
+            ("Names on the ring", || toggle_menu_switch(0)),
+            ("Size, a step by the keys", || {
+                slider_key(Item::MenuSize, 1);
+            }),
+        ];
+        with(
+            |c| (c.capture_menu, c.menu_focus, c.menu_look, c.menu_size) = (1, 1, 0, 100),
+            || {
+                setlive::reset();
+                let mut v = View { knobs: switches().map(|on| on as u8 as f32), ..view(LOOK_TAB) };
+                // (one frame of both windows as the window's own code has it: the knobs and
+                // the height glide on, the Settings window is drawn, then the preview)
+                let mut frame = |v: &mut View, buf: &mut [u8], side: &mut [u8], dt: f32| {
+                    let t = std::time::Instant::now();
+                    for (k, to) in v.knobs.iter_mut().zip(switches()) {
+                        crate::ui::anim::approach(k, to as u8 as f32, dt, 0.14);
+                    }
+                    let want = tab_height(v, s);
+                    v.height = if v.height <= 0.0 || (v.height - want).abs() <= 0.5 { want } else { v.height + (want - v.height) * (dt * 16.0).min(1.0) };
+                    draw(buf, lw, lh, s, v, bd.as_ref());
+                    let own = ms(t);
+                    let t = std::time::Instant::now();
+                    setlive::draw(side, sw, sh, s, true, setlive::WIDE, shown_height(v, s), sbd.as_ref());
+                    (own, ms(t))
+                };
+                let (a, b) = frame(&mut v, &mut buf, &mut side, 0.008);
+                eprintln!("the Appearance tab opened: the window {a:.1} ms, the preview {b:.1} ms");
+                let settle = |v: &mut View, buf: &mut [u8], side: &mut [u8], frame: &mut dyn FnMut(&mut View, &mut [u8], &mut [u8], f32) -> (f64, f64)| {
+                    let (mut worst, mut n) = ((0.0f64, 0.0f64), 0);
+                    let t0 = std::time::Instant::now();
+                    while (animating() || setlive::animating() || (v.height - tab_height(v, s)).abs() > 0.5 || v.knobs != switches().map(|on| on as u8 as f32)) && ms(t0) < 4000.0 {
+                        let (a, b) = frame(v, buf, side, 0.008);
+                        worst = (worst.0.max(a), worst.1.max(b));
+                        n += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(4));
+                    }
+                    (worst, n)
+                };
+                settle(&mut v, &mut buf, &mut side, &mut frame);
+                for (name, click) in clicks {
+                    let t = std::time::Instant::now();
+                    click();
+                    let save = ms(t);
+                    let (own, live) = frame(&mut v, &mut buf, &mut side, 0.008);
+                    let first = ms(t);
+                    let ((wa, wb), n) = settle(&mut v, &mut buf, &mut side, &mut frame);
+                    eprintln!("{name}: the first frame after {first:.1} ms (settings written {save:.1}, window {own:.1}, preview {live:.1}); then {n} frames, worst window {wa:.1} ms, worst preview {wb:.1} ms");
+                }
+                // (the slider dragged: nothing is written until it is let go)
+                let mut worst = (0.0f64, 0.0f64);
+                for k in 0..60 {
+                    MENU_SLIDING.store(50 + ((k * 5) % 105) as usize, std::sync::atomic::Ordering::SeqCst);
+                    let (a, b) = frame(&mut v, &mut buf, &mut side, 0.008);
+                    worst = (worst.0.max(a), worst.1.max(b));
+                }
+                MENU_SLIDING.store(0, std::sync::atomic::Ordering::SeqCst);
+                eprintln!("the size's slider dragged, 60 steps: worst window {:.1} ms, worst preview {:.1} ms", worst.0, worst.1);
+                // (the theme: both windows fill their glass anew)
+                let before = theme();
+                for th in [1u8, 2, 0] {
+                    let t = std::time::Instant::now();
+                    set_theme(th);
+                    let (own, live) = frame(&mut v, &mut buf, &mut side, 0.008);
+                    eprintln!("theme {th}: the first frame after {:.1} ms (window {own:.1}, preview {live:.1})", ms(t));
+                    settle(&mut v, &mut buf, &mut side, &mut frame);
+                }
+                set_theme(before);
+                setlive::reset();
+            },
+        );
+        closed();
     }
 
     #[test]

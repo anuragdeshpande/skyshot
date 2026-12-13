@@ -218,19 +218,49 @@ pub fn cmd_icon(b: Btn) -> Option<Icon> {
         Btn::Close => Icon::Close,
         Btn::Undo => Icon::Undo,
         Btn::Private => Icon::Private,
+        Btn::Backdrop => Icon::Backdrop,
         radial::MARKUP => Icon::Pen,
         _ => return None,
     })
 }
 
-/// The strain of Big bang: a kick outwards at every second, harder each time, against a frame
-/// it cannot pass; a tremble in the last second.
+/// The strain of Big bang: the core lands a little too small and springs out, then beats as a
+/// heart does at every second, harder each time and faster in the last, against a frame it
+/// cannot pass; a tremble in the last second.
 pub struct Bang {
     pub bump: f32,
     pub off: [f32; 3],
     pub max: f32,
     pub hit: f32,
     pub heat: f32,
+    /// How far the core is shaken out of its place in the last second (units).
+    pub shake: (f32, f32),
+    /// The flash as the menu lands in the core, 1 to 0.
+    pub land: f32,
+}
+
+/// When the menu has landed in the core (ms).
+const LAND: f32 = 340.0;
+/// How far Big bang's shock line runs out from the core as the menu bursts back (units).
+const WAVE: f32 = 96.0;
+
+/// One beat: a quick swell that rings out; `x` is the seconds since it began.
+fn beat(x: f32) -> f32 {
+    if x < 0.0 {
+        return 0.0;
+    }
+    c01(x / 0.016) * (-10.0 * x).exp() * (21.0 * x).cos()
+}
+
+/// The menu bursting out of the core: fast, past its size by a tenth, and settling.
+fn burst(x: f32) -> f32 {
+    let x = c01(x);
+    1.0 - (1.0 - x) * (-6.0 * x).exp() * (8.5 * x).cos()
+}
+
+/// A number from 0 to 1 that is always the same for the same spark and use.
+fn chance(i: usize, k: f32) -> f32 {
+    ((i as f32 * 12.9898 + k * 78.233).sin() * 43758.547).rem_euclid(1.0)
 }
 
 pub fn bang_vals(t: f32, total: f32, counting: bool, bar: bool, hub: f32) -> Bang {
@@ -238,31 +268,114 @@ pub fn bang_vals(t: f32, total: f32, counting: bool, bar: bool, hub: f32) -> Ban
     let sf = if bar { 0.42 } else { 1.0 };
     let base = if bar { 1.0 } else { 0.0 };
     if !counting {
-        return Bang { bump: 0.0, off: [1.0, 2.0, 3.0].map(|i: f32| (3.0 * i * sf + base).min(max)), max, hit: 0.0, heat: 0.0 };
+        return Bang { bump: 0.0, off: [1.0, 2.0, 3.0].map(|i: f32| (3.0 * i * sf + base).min(max)), max, hit: 0.0, heat: 0.0, shake: (0.0, 0.0), land: 0.0 };
     }
     let f = c01(t / total);
-    let mut last = if t >= 340.0 { Some(340.0f32) } else { None };
+    let left = total - t;
+    let (mut bump, mut land) = (0.0, 0.0);
+    if t >= LAND {
+        // (it arrives fast: on past its size, and back out a little over it)
+        let x = (t - LAND) / 1000.0;
+        bump -= 5.0 * (-9.0 * x).exp() * (24.0 * x).sin();
+        land = 1.0 - c01((t - LAND) / 240.0);
+    }
+    // (two beats at every second, as a heart's; three pairs in the last one, each sooner)
+    let mut pair = |at: f32, amp: f32, gap: f32| {
+        if at > 600.0 && at <= t {
+            let x = (t - at) / 1000.0;
+            bump += amp * (beat(x) + 0.55 * beat(x - gap));
+        }
+    };
     let mut n = ((total - 1.0) / 1000.0).floor() as i32;
     while n >= 1 {
         let tk = total - n as f32 * 1000.0;
-        if tk > 600.0 && tk <= t {
-            last = Some(tk);
-        }
+        pair(tk, 2.5 + 5.5 * (tk / total), 0.17);
         n -= 1;
     }
-    let mut bump = 0.0;
-    if let Some(last) = last {
-        let x = (t - last) / 1000.0;
-        let amp = if last == 340.0 { 2.5 } else { 2.5 + 5.5 * (last / total) };
-        bump = amp * (-7.0 * x).exp() * (20.0 * x).cos();
-    }
-    let left = total - t;
+    pair(total - 620.0, 8.4, 0.14);
+    pair(total - 290.0, 8.8, 0.12);
+    let mut shake = (0.0, 0.0);
     if left < 1000.0 {
-        bump += 0.7 * (t / 30.0).sin() * (1.0 - left / 1000.0);
+        let k = 1.0 - left / 1000.0;
+        bump += 0.7 * (t / 30.0).sin() * k;
+        shake = (0.8 * k * k * (t * 0.083).sin(), 0.8 * k * k * (t * 0.067 + 1.3).cos());
     }
     let spread = mix(3.0, 6.0, f);
     let off = [1.0, 2.0, 3.0].map(|i: f32| ((spread * i + bump.max(0.0) * (0.5 + 0.3 * i)) * sf + base).min(max));
-    Bang { bump: bump * sf, off, max, hit: c01((off[2] - (max - 1.5)) / 1.5), heat: c01(bump.abs() / 6.0 + f * 0.5) }
+    let last = c01(1.0 - left / 1000.0);
+    Bang { bump: bump * sf, off, max, hit: c01((off[2] - (max - 1.5)) / 1.5), heat: c01(bump.abs() / 6.0 + f * 0.5 + 0.3 * last), shake, land }
+}
+
+/// A soft round light laid over what is there, straight into a picture (premultiplied BGRA):
+/// strongest in its middle, nothing at its rim (`rx`, `ry` from the middle), white as far as
+/// `hot` of the way out (0 to 1) and red from there. A shaded fill of this size was most of a
+/// frame; this is a pass over its box with a table.
+fn bloom(pm: &mut PixmapMut, cx: f32, cy: f32, rx: f32, ry: f32, a: f32, hot: f32) {
+    if a <= 0.004 || rx < 1.0 || ry < 1.0 {
+        return;
+    }
+    let (w, h) = (pm.width() as i32, pm.height() as i32);
+    let mut lut = [[0u32; 4]; 257];
+    for (i, e) in lut.iter_mut().enumerate() {
+        let r = (i as f32 / 256.0).sqrt();
+        let al = c01(a) * (1.0 - r).powf(1.5);
+        let white = if hot > 0.0 { c01(1.0 - r / hot) } else { 0.0 };
+        let ch = |c: u32| mix(c as f32, 255.0, white) * al;
+        *e = [ch(RED & 255) as u32, ch((RED >> 8) & 255) as u32, ch((RED >> 16) & 255) as u32, (255.0 * al) as u32];
+    }
+    let (y0, y1) = (((cy - ry).floor() as i32).max(0), ((cy + ry).ceil() as i32).min(h));
+    let data = pm.data_mut();
+    for y in y0..y1 {
+        let dy = (y as f32 + 0.5 - cy) / ry;
+        let dy2 = dy * dy;
+        if dy2 >= 1.0 {
+            continue;
+        }
+        // (only the row's own stretch of the round)
+        let half = rx * (1.0 - dy2).sqrt();
+        let (x0, x1) = (((cx - half).floor() as i32).max(0), ((cx + half).ceil() as i32).min(w));
+        if x1 <= x0 {
+            continue;
+        }
+        let row = &mut data[(y * w + x0) as usize * 4..(y * w + x1) as usize * 4];
+        for (i, px) in row.chunks_exact_mut(4).enumerate() {
+            let dx = ((x0 + i as i32) as f32 + 0.5 - cx) / rx;
+            let q = dx * dx + dy2;
+            if q >= 1.0 {
+                continue;
+            }
+            let e = &lut[(q * 256.0) as usize];
+            // (nearly all of it falls on nothing: the picture is empty where it is drawn first)
+            if px[3] == 0 {
+                px.copy_from_slice(&[e[0] as u8, e[1] as u8, e[2] as u8, e[3] as u8]);
+                continue;
+            }
+            let k = 256 - e[3] - (e[3] >> 7);
+            for c in 0..4 {
+                px[c] = (e[c] + ((px[c] as u32 * k) >> 8)).min(255) as u8;
+            }
+        }
+    }
+}
+
+/// A straight streak of light from one point to another, in a soft red glow.
+fn streak(pm: &mut PixmapMut, a: (f32, f32), z: (f32, f32), wd: f32, rgb: u32, al: f32) {
+    if al <= 0.02 {
+        return;
+    }
+    let mut pb = tiny_skia::PathBuilder::new();
+    pb.move_to(a.0, a.1);
+    pb.line_to(z.0, z.1);
+    if let Some(p) = pb.finish() {
+        stroke_path(pm, &p, wd * 2.6, RED, al * 0.22);
+        stroke_path(pm, &p, wd, rgb, al);
+    }
+}
+
+/// A colour between two, `k` of the way.
+fn blend(a: u32, z: u32, k: f32) -> u32 {
+    let ch = |s: u32| (mix(((a >> s) & 255) as f32, ((z >> s) & 255) as f32, c01(k)) as u32) << s;
+    ch(16) | ch(8) | ch(0)
 }
 
 /// The small shape's size and rounding, in units.
@@ -650,12 +763,13 @@ impl Count {
                 if rm {
                     v.vis = c01((t - 60.0) / 120.0);
                 } else {
-                    v.vis = c01(t / 100.0);
+                    // (Big bang is there at once, in its flash)
+                    v.vis = if bang { c01(0.3 + t / 40.0) } else { c01(t / 100.0) };
                     v.g = 1.0 - eio(c01((t - 60.0) / 460.0));
-                    v.p = 1.0 - c01((t - if edge { 240.0 } else if bang { 110.0 } else { 140.0 }) / if bang { 560.0 } else { 420.0 });
+                    v.p = 1.0 - c01((t - if edge { 240.0 } else if bang { 60.0 } else { 140.0 }) / if bang { 540.0 } else { 420.0 });
                     v.chk = if bang { 0.0 } else { c01(t / 100.0) * (1.0 - c01((t - 220.0) / 160.0)) };
                     if bang {
-                        v.rip2 = c01((t - 110.0) / 480.0);
+                        v.rip2 = c01((t - 20.0) / 560.0);
                     }
                 }
             }
@@ -686,11 +800,24 @@ impl Count {
     fn shrink(&self, p: f32) -> f32 {
         if self.style != Style::Bang {
             eio(p)
+        } else if self.phase == Phase::Go && self.bar() && !self.reduced {
+            // (the long toolbar gathers into the core: still while the real one is under it,
+            // then its ends ease inward and it comes to rest; a ring falls in, faster and
+            // faster, but a bar that long arrived all at once)
+            eio(c01((p - 0.3) / 0.7).powf(1.2))
         } else if self.phase == Phase::Go {
             p * p * p
+        } else if self.phase == Phase::Back && !self.reduced {
+            1.0 - burst(1.0 - p)
         } else {
             1.0 - back_out(1.0 - p)
         }
+    }
+
+    /// Whether Big bang's release plays now: the flash, the shock line and the sparks as the
+    /// menu bursts back over the new picture. Never with less motion asked for.
+    fn release(&self) -> bool {
+        self.style == Style::Bang && self.phase == Phase::Back && !self.reduced
     }
 
     /// How much of the menu in the countdown's own picture shows, 0 to 1. The countdown draws
@@ -949,7 +1076,13 @@ impl Overlay {
     /// picture, the area and the marks stay, and the menu grows back over them as after a
     /// cancel; the system says so (`RETAKE_FAILED`).
     pub fn count_shot(&mut self, shot: Option<Shot>) -> bool {
-        if !shot.map(|s| self.retake(s)).unwrap_or(false) {
+        self.count_shot_with(shot, None)
+    }
+
+    /// The same, with the windows as the system finds them on the new picture, when it has
+    /// looked again (`retake_with`).
+    pub fn count_shot_with(&mut self, shot: Option<Shot>, wins: Option<(Vec<R>, Vec<(R, f32)>)>) -> bool {
+        if !shot.map(|s| self.retake_with(s, wins)).unwrap_or(false) {
             if let Some(c) = self.count.as_mut() {
                 // (from the small shape, with nothing of the frozen picture showing yet)
                 let v = c.vals();
@@ -975,11 +1108,34 @@ impl Overlay {
     /// capture, and the end of a countdown).
     /// It must be a picture of the same screens: the same size, at the same place of the
     /// desktop (the area and the marks are places on it). Else nothing changes.
+    /// The windows that were on the old picture are not known to be on the new one: the area
+    /// is no longer a picked window's (`retake_with` when the system has looked again).
     pub fn retake(&mut self, shot: Shot) -> bool {
+        self.retake_with(shot, None)
+    }
+
+    /// The same, with the windows as they are on the new picture (front to back, and how
+    /// round each one's corners are), when the system has looked: the area stays a picked
+    /// window's (`win_shadow`: its shadow and its round corners in what goes out) only if that
+    /// window is still exactly there, with nothing in front of its middle. A window that was
+    /// moved or closed meanwhile left its old shape on the new picture's square pixels. The
+    /// area and the marks stay either way; when the picture is not taken, nothing changes.
+    pub fn retake_with(&mut self, shot: Shot, wins: Option<(Vec<R>, Vec<(R, f32)>)>) -> bool {
         if shot.w != self.shot.w || shot.h != self.shot.h || shot.px.len() != self.shot.px.len() || shot.x != self.shot.x || shot.y != self.shot.y {
             return false;
         }
         self.shot = shot;
+        match wins {
+            Some((wins, round)) => {
+                (self.wins, self.win_round) = (wins, round);
+                if let Some(w) = self.win_pick {
+                    if self.win_at((w.l + w.r) / 2, (w.t + w.b) / 2) != Some(w) {
+                        self.win_pick = None;
+                    }
+                }
+            }
+            None => self.win_pick = None,
+        }
         *self.back_kept.borrow_mut() = None;
         // (what was read or blurred from the old picture's glass is of the old picture)
         self.drop_words();
@@ -1049,12 +1205,16 @@ impl Overlay {
         let (hx, hy) = c.home();
         let (cx, cy) = (mix(hx, c.q.0, v.g), mix(hy, c.q.1, v.g));
         let (half_w, half_h) = if c.morphing(&v) {
+            // (Big bang's release: room for the shock line, which runs out past the menu)
+            let (tw, th, _) = c.tgt();
+            // (and for the sparks, the fastest of which fly a fifth further)
+            let wave = if c.release() { WAVE * 1.25 } else { 0.0 };
             match &c.menu {
-                Menu::Ring { a1, .. } => {
-                    let h = (a1 * 1.12 + 26.0) * sc;
+                Menu::Ring { a1, ra1, .. } => {
+                    let h = (a1 * 1.12 + 26.0).max(if wave > 0.0 { ra1 * 0.5 + tw / 2.0 + wave } else { 0.0 }) * sc;
                     (h, h)
                 }
-                Menu::Bar { rect, .. } => (rect.w() as f32 / 2.0 + 44.0 * sc, rect.h() as f32 / 2.0 + 44.0 * sc),
+                Menu::Bar { rect, .. } => ((rect.w() as f32 / 2.0 + 44.0 * sc).max((tw / 2.0 + wave) * sc), (rect.h() as f32 / 2.0 + 44.0 * sc).max(if wave > 0.0 { (th / 2.0 + wave) * sc } else { 0.0 })),
             }
         } else {
             let (tw, th, _) = c.tgt();
@@ -1180,16 +1340,21 @@ impl Overlay {
         let (ox, oy) = (pane.l as f32, pane.t as f32);
         let (edge, bar, bang) = (c.style == Style::Edge, c.bar(), c.style == Style::Bang);
         let (sx, sy, w, h, r, e) = c.shape(&v);
-        // Big bang: the core itself swells with every kick, plate and all.
-        let kick = bang.then(|| bang_vals(v.t, v.total, c.phase == Phase::Go, bar, c.hub()));
+        // Big bang: the core itself swells with every beat, plate and all. (With less motion
+        // asked for it stands still: only the number changes.)
+        let strains = bang && c.phase == Phase::Go && !c.reduced;
+        let kick = bang.then(|| bang_vals(v.t, v.total, strains, bar, c.hub()));
+        // (before a shot it draws itself in to nothing, as a breath held: the release follows)
+        let held = if strains && !c.records() { eio(c01((v.t - (v.total - 300.0)) / 140.0)) } else { 0.0 };
+        let (w, h, r) = (w * (1.0 - 0.45 * held), h * (1.0 - 0.45 * held), r * (1.0 - 0.45 * held));
         let (kw, kh, kr) = match &kick {
             Some(b) => (b.bump * if bar { 2.0 } else { 1.0 } * sc, b.bump * if bar { 0.4 } else { 1.0 } * sc, b.bump * if bar { 0.2 } else { 0.5 } * sc),
             None => (0.0, 0.0, 0.0),
         };
-        let (cx, cy) = (sx - ox, sy - oy);
+        let shake = kick.as_ref().map(|b| b.shake).unwrap_or((0.0, 0.0));
+        let (cx, cy) = (sx - ox + shake.0 * sc, sy - oy + shake.1 * sc);
         let hov = c.hov.val();
         let counting = c.phase != Phase::Back;
-        let small = true;
         // The area's outline where the shape stands on it: it goes round the shape, along the
         // cut-out's edge inside the area (the strips leave the cut-out empty).
         if let (Some(s), true) = (self.sel, counting) {
@@ -1255,6 +1420,102 @@ impl Overlay {
         // Where the command's own icon stands in the capsule, and the number beside it.
         let capsule = bar && !edge;
         let mut ix = cx;
+        // (the toolbar's core comes only once the bar is all but the capsule: never both whole;
+        // an upright one turns from tall to wide on its way, and waits for that too)
+        let (tw, th, tr) = c.tgt();
+        let (long, upright) = match &c.menu {
+            Menu::Ring { ra1, .. } => (*ra1, false),
+            Menu::Bar { rect, vertical, .. } => (rect.w().max(rect.h()) as f32 / 2.0 / sc, *vertical),
+        };
+        let gathers = bang && bar && !c.reduced;
+        let kb = if bang {
+            (if gathers { c01((e - if upright { 0.93 } else { 0.85 }) / if upright { 0.07 } else { 0.15 }) } else { c01((v.p - 0.75) / 0.25) })
+                * vis
+                * match c.phase {
+                    Phase::Go => 1.0,
+                    Phase::Cancel => c01(1.0 - v.t / 150.0),
+                    Phase::Back => 0.0,
+                }
+        } else {
+            0.0
+        };
+        // Big bang, under the menu: what is drawn in to the core as the menu collapses, the
+        // glow that grows round the core, and at the release the flash, the shock line and
+        // the sparks, which the menu bursts out over.
+        let reach = if bar { WAVE } else { WAVE + long * 0.5 };
+        if strains && bar && v.p < 1.0 {
+            // (the toolbar's two ends leave a few fine lines behind them, by how fast they go)
+            let speed = (std::f32::consts::PI * c01((v.p - 0.3) / 0.7)).sin();
+            let (end, thick) = if upright { (h / 2.0, w) } else { (w / 2.0, h) };
+            for i in 0..8usize {
+                let (side, row) = (if i % 2 == 0 { 1.0 } else { -1.0 }, ((i / 2) as f32 - 1.5) / 1.5 * (thick / 2.0 - 6.0 * sc));
+                let (near, far) = (end + 3.0 * sc, end + (3.0 + (8.0 + 24.0 * chance(i, 5.0)) * speed) * sc);
+                let at = |d: f32| if upright { (cx + row, cy + side * d) } else { (cx + side * d, cy + row) };
+                streak(pm, at(far), at(near), sc.max(1.0), RED, speed * 0.3 * vis);
+            }
+        } else if strains && !bar && v.t > 70.0 && v.t < LAND + 70.0 {
+            for i in 0..8usize {
+                let q = c01((v.t - 90.0 - 70.0 * chance(i, 5.0)) / 230.0);
+                if q <= 0.0 || q >= 1.0 {
+                    continue;
+                }
+                let head = mix(long * 1.08, tw.min(th) / 2.0, q * q) * sc;
+                let tail = head + ((std::f32::consts::PI * q).sin() * 20.0 + 2.0) * sc;
+                let a = ((i as f32 + 0.15 + 0.7 * chance(i, 1.0)) * 45.0).to_radians();
+                let at = |d: f32| (cx + a.cos() * d, cy + a.sin() * d);
+                streak(pm, at(tail), at(head), sc.max(1.0), blend(RED, 0xffffff, q * q * 0.7), (std::f32::consts::PI * q).sin() * 0.34 * vis);
+            }
+        }
+        if let (Some(b), true) = (&kick, kb > 0.004) {
+            let g = (5.0 + 9.0 * b.heat) * sc;
+            let (ww, hh, rr) = (w + kw, h + kh, r + kr);
+            for i in 1..=6 {
+                let d = g * i as f32 / 6.0;
+                fill_rrect(pm, cx - ww / 2.0 - d, cy - hh / 2.0 - d, ww + 2.0 * d, hh + 2.0 * d, rr + d, RED, (255.0 * 0.075 * kb * (0.3 + 0.7 * b.heat) * (1.0 - (i as f32 - 1.0) / 7.0)) as u8);
+            }
+        }
+        if c.release() {
+            let t = v.t;
+            // (round a ring's core; wider than high, and a little smaller, round the capsule)
+            let rad = mix(42.0, if bar { 78.0 } else { 92.0 }, eo(c01(t / 240.0))) * sc;
+            bloom(pm, cx, cy, rad * if bar { 1.45 } else { 1.0 }, rad, (1.0 - c01(t / 280.0)).powf(1.4), 0.5 * (1.0 - c01(t / 180.0)));
+            // (the shock line, and a fainter one after it)
+            for (late, size, strength) in [(0.0, 1.0, 1.0), (110.0, 0.7, if bar { 0.0 } else { 0.4 })] {
+                let k = c01((t - 20.0 - late) / 560.0);
+                if k <= 0.0 || k >= 1.0 || strength <= 0.0 {
+                    continue;
+                }
+                let d = eo(k) * reach * size * sc;
+                let al = (1.0 - k) * 0.95 * strength;
+                let (x, y, ww, hh, rr) = (cx - tw * sc / 2.0 - d, cy - th * sc / 2.0 - d, tw * sc + 2.0 * d, th * sc + 2.0 * d, tr * sc + d);
+                // (its glow only while it is small and strong: round a large one it was most of
+                // a millisecond for nothing that is seen)
+                if k < 0.45 && strength >= 1.0 {
+                    outline(pm, x, y, ww, hh, rr, mix(8.0, 4.0, k) * sc, RED, al * 0.2 * (1.0 - k / 0.45));
+                }
+                outline(pm, x, y, ww, hh, rr, (mix(2.4, 1.3, k) * sc).max(1.0), blend(0xffffff, RED, k * 4.0), al);
+            }
+            // (the sparks: white-hot as they leave, red as they slow and go out)
+            let n = 10usize;
+            for i in 0..n {
+                let (u, speed, life) = (chance(i, 1.0), 0.5 + 0.6 * chance(i, 2.0), 380.0 + 200.0 * chance(i, 3.0));
+                let k = c01(t / life);
+                if k >= 1.0 {
+                    continue;
+                }
+                let deg = if bar {
+                    // (out of the toolbar's long sides: not along it, where it hides them)
+                    let fan = 22.0 + 136.0 * ((i % (n / 2)) as f32 + 0.15 + 0.7 * u) / (n / 2) as f32;
+                    (if i < n / 2 { -fan } else { fan }) + if upright { 90.0 } else { 0.0 }
+                } else {
+                    (i as f32 + 0.15 + 0.7 * u) * 360.0 / n as f32
+                };
+                let a = deg.to_radians();
+                let head = (tw.min(th) * 0.5 + (1.0 - (1.0 - k).powi(4)) * reach * 1.1 * speed) * sc;
+                let tail = (head - ((1.0 - k) * (1.0 - k) * 15.0 * speed + 1.5) * sc).max(0.0);
+                streak(pm, (cx + a.cos() * tail, cy + a.sin() * tail), (cx + a.cos() * head, cy + a.sin() * head), (1.4 * sc * (1.0 - 0.4 * k)).max(1.0), blend(0xffffff, RED, k * 2.2), (1.0 - k).powf(1.2) * 0.9);
+            }
+        }
         match &c.menu {
             Menu::Ring { one, hub, b0, b1, a0, a1, ra0, ra1, acts, tools, sa, sb, .. } => {
                 // The iris: one radius closes, and the bands are held inside it.
@@ -1266,7 +1527,6 @@ impl Overlay {
                 let rad = |x: f32| x.min(rout) * os;
                 let (hub_r, rb0, rb1, ra0n, ra1n) = (rad(*hub), rad(*b0), rad(*b1), rad(a0), rad(a1));
                 let twist = if c.reduced { 0.0 } else { 14.0 * e };
-                let fade = 1.0 - c01(v.p * 1.02 - 0.02);
                 let band = |pm: &mut PixmapMut, r0: f32, r1: f32| {
                     let th = r1 - r0;
                     if th < 0.5 {
@@ -1310,18 +1570,41 @@ impl Overlay {
                         glyph(pm, *icon, *deg, rb0, rb1, *sb, ink(), true);
                     }
                 }
-                let _ = fade;
                 plate(pm, cx, cy, w + kw, h + kh, r + kr, sc, tint.max(175), c01(e), vis);
             }
             Menu::Bar { rect, items, seps, vertical } => {
+                // (the release is behind the toolbar, not seen through it: emptied under the
+                // plate, row by row and a pixel inside its edge; a fill that clears was most
+                // of a frame on a toolbar this long)
+                if c.release() && vis > 0.99 {
+                    let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+                    let rr = r.min(w / 2.0).min(h / 2.0);
+                    let (top, left) = (cy - h / 2.0, cx - w / 2.0);
+                    let data = pm.data_mut();
+                    for y in ((top + 1.0).ceil() as i32).max(0)..((top + h - 1.0).floor() as i32).min(ph) {
+                        let dy = (rr - (y as f32 + 0.5 - top).min(top + h - y as f32 - 0.5)).max(0.0);
+                        let inset = rr - (rr * rr - dy * dy).max(0.0).sqrt() + 1.0;
+                        let (x0, x1) = (((left + inset).ceil() as i32).max(0), ((left + w - inset).floor() as i32).min(pw));
+                        if x1 > x0 {
+                            data[(y * pw + x0) as usize * 4..(y * pw + x1) as usize * 4].fill(0);
+                        }
+                    }
+                }
                 plate(pm, cx, cy, w + kw, h + kh, r + kr, sc, tint, c01(e), vis);
                 let (hx, hy) = c.home();
                 let (gx, gy) = (sx - hx, sy - hy);
-                let others = (1.0 - c01(v.p / 0.5)) * vis;
+                let others = if gathers { (1.0 - c01((e - 0.3) / 0.45)) * vis } else { (1.0 - c01(v.p / 0.5)) * vis };
+                // Big bang: the bar's ends take the icons in as they pass. Each is drawn
+                // toward the middle and grows smaller and fainter as its end nears, so that
+                // nothing is ever squeezed and nothing stands outside the bar. `room` is how
+                // much of one shows, 0 to 1, by how far along the bar it stands from the middle.
+                let (pull, half) = (mix(1.0, 0.55, e.max(-0.3)), if *vertical { h } else { w } / 2.0);
+                let room = |d: f32| if gathers { c01((half - d.abs() * pull - 5.0 * sc) / (20.0 * sc)) } else { 1.0 };
                 for sp in seps {
-                    let k = 1.0 - e;
+                    let k = if gathers { pull } else { 1.0 - e };
+                    let others = others * room(*sp as f32 - if *vertical { hy } else { hx });
                     if others <= 0.02 {
-                        break;
+                        continue;
                     }
                     let a = (la(26) as f32 * others) as u8;
                     if *vertical {
@@ -1333,7 +1616,23 @@ impl Overlay {
                     }
                 }
                 let _ = rect;
-                ix = cx - 13.0 * sc * c01(e) + (1.0 - c01(e)) * 0.0;
+                // (the six dots the bar is dragged by, at its near end: gone as it shortens)
+                let grip = c01(1.0 - e / 0.2) * others;
+                if grip > 0.02 {
+                    for a in 0..2 {
+                        for k in 0..3 {
+                            let (along, across) = ((8.0 + a as f32 * 4.5) * sc, (k as f32 - 1.0) * 4.5 * sc);
+                            let (px, py) = if *vertical { (cx + across, cy - h / 2.0 + along) } else { (cx - w / 2.0 + along, cy + across) };
+                            fill_circle(pm, px, py, 1.3 * sc, layer(), (la(110) as f32 * grip) as u8);
+                        }
+                    }
+                }
+                ix = cx - 13.0 * sc * c01(e);
+                // (where the command that counts is on its way: the others make room for it)
+                let mine = items.iter().find(|(b, _)| *b == c.src && capsule).map(|(_, br)| {
+                    let (mx, my) = ((br.l + br.r) as f32 / 2.0, (br.t + br.b) as f32 / 2.0);
+                    (mix(mx + gx - ox, cx - 13.0 * sc, c01(e)), mix(my + gy - oy, cy, c01(e)))
+                });
                 for (b, br) in items {
                     let (mx, my) = ((br.l + br.r) as f32 / 2.0, (br.t + br.b) as f32 / 2.0);
                     let me = *b == c.src;
@@ -1356,15 +1655,18 @@ impl Overlay {
                         let y = mix(my + gy - oy, cy, c01(e));
                         ix = x;
                         icon_a(pm, icon, x, y, 20.0 * sc * mix(1.0, 0.85, c01(e)), rgb, (1.0 - hov) * vis, turn);
+                    } else if gathers {
+                        let shows = room(if *vertical { my - hy } else { mx - hx });
+                        let (kx, ky) = if *vertical { (1.0 - c01(e), pull) } else { (pull, 1.0 - c01(e)) };
+                        let (px, py) = (hx + (mx - hx) * kx + gx - ox, hy + (my - hy) * ky + gy - oy);
+                        let clear = mine.map(|m| c01(((px - m.0).hypot(py - m.1) - 12.0 * sc) / (10.0 * sc)).max(c01(1.0 - e / 0.08))).unwrap_or(1.0);
+                        icon_a(pm, icon, px, py, 20.0 * sc * mix(0.6, 1.0, shows), rgb, others * shows * clear, turn);
                     } else {
                         let k = 1.0 - e;
                         icon_a(pm, icon, hx + (mx - hx) * k + gx - ox, hy + (my - hy) * k + gy - oy, 20.0 * sc, rgb, others, turn);
                     }
                 }
             }
-        }
-        if !small {
-            return;
         }
         // Big bang: the squeezed lines, the frame they cannot pass, the red in the core.
         let (mut w, mut h, mut r) = (w, h, r);
@@ -1373,13 +1675,6 @@ impl Overlay {
             w += kw;
             h += kh;
             r += kr;
-            let kb = c01((v.p - 0.75) / 0.25)
-                * vis
-                * match c.phase {
-                    Phase::Go => 1.0,
-                    Phase::Cancel => c01(1.0 - v.t / 150.0),
-                    Phase::Back => 0.0,
-                };
             if kb > 0.004 {
                 let (x, y) = (cx - w / 2.0, cy - h / 2.0);
                 // (the core itself: dark in its middle, red towards its rim and glowing inward
@@ -1410,15 +1705,22 @@ impl Overlay {
                     }
                     outline(pm, x - o, y - o, w + 2.0 * o, h + 2.0 * o, r + o, (1.25 * sc).max(1.0), RED, kb * f);
                 }
-                let o = (b.max + 1.5) * sc;
+                // (the frame gives a little where the lines hit it)
+                let o = (b.max + 1.5 + 0.9 * b.hit) * sc;
                 outline(pm, cx - w0 / 2.0 - o, cy - h0 / 2.0 - o, w0 + 2.0 * o, h0 + 2.0 * o, r + o, 1.0, if b.hit > 0.05 { RED } else { layer() }, kb * (0.5 + 0.5 * b.hit) * if b.hit > 0.05 { 1.0 } else { la(60) as f32 / 255.0 });
+                // (the menu has landed: the core flashes, and throws one fine line off)
+                if b.land > 0.0 {
+                    fill_rrect(pm, x, y, w, h, r, 0xffe9e6, (255.0 * 0.55 * b.land * b.land * kb) as u8);
+                    let d = eo(1.0 - b.land) * 20.0 * sc;
+                    outline(pm, x - d, y - d, w + 2.0 * d, h + 2.0 * d, r + d, (1.5 * sc).max(1.0), blend(0xffffff, RED, (1.0 - b.land) * 3.0), b.land * 0.7 * kb);
+                }
             }
         }
         let (x, y) = (cx - w / 2.0, cy - h / 2.0);
         // The red line round the shape that drains (not the edge line: the area's own drains).
         let shown = v.rem * v.arc_in;
         if !edge && counting && shown > 0.0005 {
-            let a = c01((v.p - 0.35) / 0.3) * vis;
+            let a = if gathers { c01((e - if upright { 0.93 } else { 0.8 }) / if upright { 0.07 } else { 0.2 }) } else { c01((v.p - 0.35) / 0.3) } * vis;
             let d = 0.75 * sc;
             let pts = round_points(x + d, y + d, w - 2.0 * d, h - 2.0 * d, (r - d).max(0.0));
             if let Some(path) = part_path(&pts, 1.0 - v.rem, shown) {
@@ -1426,13 +1728,20 @@ impl Overlay {
                 stroke_path(pm, &path, (1.5 * sc).max(1.0), RED, a);
             }
         }
-        // A ripple as it goes before the shot, and a shock line as Big bang bursts back.
-        let rip = if (0.0..1.0).contains(&v.rip) {
-            Some((eo(v.rip) * 9.0, (1.0 - v.rip) * 0.55))
-        } else if (0.0..1.0).contains(&v.rip2) {
-            Some((eo(v.rip2) * if bar { 30.0 } else { 118.0 }, (1.0 - v.rip2) * 0.4))
-        } else {
+        // The release: the menu comes out of the core white-hot, and cools.
+        if c.release() {
+            fill_rrect(pm, x, y, w, h, r, 0xfff1ef, (255.0 * (1.0 - c01(v.t / 210.0)).powf(1.3)) as u8);
+            let rad = mix(30.0, 46.0, eo(c01(v.t / 130.0))) * sc;
+            bloom(pm, cx, cy, rad * if bar { 1.45 } else { 1.0 }, rad, 1.0 - c01(v.t / 130.0), 0.85);
+        }
+        // A ripple as it goes before the shot (Big bang's is drawn in, with the core).
+        let rip = if !(0.0..1.0).contains(&v.rip) {
             None
+        } else if bang {
+            let k = c01(v.rip * 300.0 / 140.0);
+            Some(((1.0 - eio(k)) * 16.0, (std::f32::consts::PI * k).sin() * 0.6))
+        } else {
+            Some((eo(v.rip) * 9.0, (1.0 - v.rip) * 0.55))
         };
         if let Some((d, a)) = rip {
             let d = d * sc;
@@ -1440,7 +1749,7 @@ impl Overlay {
         }
         // The seconds: each new one slides up into place as the one before leaves.
         let nx = if capsule { ix + 24.0 * sc } else { cx };
-        let n_op = c01((v.p - 0.6) / 0.3) * v.num * vis * if capsule { 1.0 } else { 1.0 - hov };
+        let n_op = if gathers { c01((e - if upright { 0.9 } else { 0.75 }) / if upright { 0.1 } else { 0.25 }) } else { c01((v.p - 0.6) / 0.3) } * v.num * vis * if capsule { 1.0 } else { 1.0 - hov };
         if counting && n_op > 0.02 {
             let left = (v.total - v.t).max(0.0);
             let n = ((left / 1000.0).ceil() as u8).clamp(1, c.secs);
@@ -1453,9 +1762,19 @@ impl Overlay {
             let k = if c.reduced { 1.0 } else { x * x * (3.0 - 2.0 * x) };
             // (the mockup's sizes: 15 in the ring's core, 14 in the capsule, 12.5 on the tab)
             let px = if edge { 12.5 * sc.max(c.scale) } else if capsule { 14.0 * sc } else { 15.0 * sc };
-            number(pm, n, nx, cy + 5.0 * sc * (1.0 - k), px, ink(), n_op * k);
-            if k < 1.0 && n < c.secs {
-                number(pm, n + 1, nx, cy - 5.0 * sc * k, px, ink(), n_op * (1.0 - k));
+            if strains {
+                // (Big bang's number is punched in: large, down past its size, and still)
+                let (xk, k) = (c01(dt / 320.0), c01(dt / 60.0));
+                let size = 1.0 + 0.55 * (1.0 - eo(xk * 1.25)) - 0.07 * (std::f32::consts::PI * c01((xk - 0.6) / 0.4)).sin();
+                number(pm, n, nx, cy, px * size, ink(), n_op * k);
+                if k < 1.0 && n < c.secs {
+                    number(pm, n + 1, nx, cy, px * (1.0 - 0.3 * k), ink(), n_op * (1.0 - k));
+                }
+            } else {
+                number(pm, n, nx, cy + 5.0 * sc * (1.0 - k), px, ink(), n_op * k);
+                if k < 1.0 && n < c.secs {
+                    number(pm, n + 1, nx, cy - 5.0 * sc * k, px, ink(), n_op * (1.0 - k));
+                }
             }
         }
         // The red cross under the pointer: a click cancels.
@@ -1465,5 +1784,318 @@ impl Overlay {
         if v.chk > 0.02 {
             icon_a(pm, Icon::Check, nx, cy, 14.0 * sc, ink(), v.chk * vis, 0.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fresh(scale: f32, kind: Option<radial::Kind>) -> Overlay {
+        // (a screen that many times larger, so that the menus have the same room at every scaling)
+        let k = scale.round().max(1.0) as i32;
+        let (w, h) = (1600 * k, 1000 * k);
+        let shot = Shot { x: 0, y: 0, w, h, px: (0..w * h).flat_map(|i| [(i % 251) as u8, (i / w % 241) as u8, ((i * 7) % 239) as u8, 255]).collect() };
+        let mut o = Overlay::new(shot, scale, false, None, Vec::new(), vec![R { l: 0, t: 0, r: w, b: h }], COLORS[0], 5.0);
+        o.ring_kind = kind;
+        o.animate = true;
+        let s = R { l: 300 * k, t: 200 * k, r: 1100 * k, b: 700 * k };
+        o.lbutton_down(s.l, s.t);
+        o.mouse_move((s.l + s.r) / 2, (s.t + s.b) / 2);
+        o.mouse_move(s.r, s.b);
+        o.lbutton_up(s.r, s.b);
+        o
+    }
+
+    fn again(o: &Overlay) -> Shot {
+        Shot { x: o.shot.x, y: o.shot.y, w: o.shot.w, h: o.shot.h, px: o.shot.px.iter().map(|v| 255 - *v).collect() }
+    }
+
+    fn pane(o: &Overlay) -> (R, Vec<u8>) {
+        let r = o.count_pane().unwrap();
+        let mut buf = vec![0u8; (r.w() * r.h() * 4) as usize];
+        o.count_paint(&mut buf);
+        (r, buf)
+    }
+
+    /// Big bang's release: nothing of the countdown is on the screen when the shot is taken;
+    /// then, over the new picture, the flash, the shock line and the sparks reach past where
+    /// the menu stands, for a moment only, and the menu is back in 700 ms. A click on the core
+    /// cancels at any moment before. With less motion asked for nothing strains, shakes or
+    /// bursts.
+    #[test]
+    fn big_bang_releases_past_the_menu_and_only_after_the_shot() {
+        for kind in [None, Some(radial::Kind::One), Some(radial::Kind::Two)] {
+            for scale in [1.0f32, 2.0] {
+                let what = format!("{kind:?} at {scale}");
+                let mut o = fresh(scale, kind);
+                assert!(o.count_start(Btn::Delay, 3));
+                o.count.as_mut().unwrap().style = Style::Bang;
+                o.count_age(150.0);
+                let big = o.count_pane().unwrap();
+                // (a click on the core cancels at every moment of the count)
+                for ms in [150.0, 345.0, 420.0, 1010.0, 2030.0, 2500.0, 2690.0] {
+                    let mut c = fresh(scale, kind);
+                    assert!(c.count_start(Btn::Delay, 3));
+                    c.count.as_mut().unwrap().style = Style::Bang;
+                    c.count_age(ms);
+                    let hot = c.count_hot().expect("the core takes the click");
+                    assert!(c.count_click((hot.l + hot.r) / 2, (hot.t + hot.b) / 2), "{what} at {ms}");
+                    assert_eq!(c.count.as_ref().unwrap().phase, Phase::Cancel);
+                    assert!(pane(&c).1.iter().any(|v| *v != 0), "{what} at {ms}");
+                }
+                // (drawn in and gone before the shot)
+                for ms in [2841.0, 2900.0, 2999.0] {
+                    o.count_age(ms);
+                    assert!(pane(&o).1.iter().all(|v| *v == 0), "{what}: something of it at {ms}");
+                }
+                o.count_age(3001.0);
+                assert_eq!(o.count_tick(), Step::Shoot);
+                assert!(o.count_shot(Some(again(&o))));
+                // (the release: red beyond where the menu's own picture ended)
+                o.count_age(260.0);
+                let (r, buf) = pane(&o);
+                assert!(r.h() >= big.h() && r.w() >= big.w() && (kind.is_some() || r.h() > big.h()), "{what}: {r:?} against {big:?}");
+                // (past the ring's own rim by a tenth of it and more, or well above and below the toolbar)
+                let c = o.count.as_ref().unwrap();
+                let (home, sc) = (c.home(), c.sc);
+                let past = match &c.menu {
+                    Menu::Ring { ra1, .. } => ra1 * 1.1 * sc,
+                    Menu::Bar { rect, .. } => rect.h() as f32 / 2.0 + 40.0 * sc,
+                };
+                let beyond = (0..r.h())
+                    .flat_map(|y| (0..r.w()).map(move |x| (x, y)))
+                    .filter(|(x, y)| {
+                        let (dx, dy) = ((r.l + x) as f32 - home.0, (r.t + y) as f32 - home.1);
+                        let p = &buf[((y * r.w() + x) * 4) as usize..][..4];
+                        (if kind.is_some() { dx.hypot(dy) } else { dy.abs() }) > past && p[3] > 8 && p[2] > p[0]
+                    })
+                    .count();
+                assert!(beyond > 40, "{what}: the shock line stays inside the menu ({beyond})");
+                // (it is over with the menu's return, and nothing lingers)
+                o.count_age(640.0);
+                let (r, buf) = pane(&o);
+                let late = (0..r.h()).flat_map(|y| (0..r.w()).map(move |x| (x, y))).filter(|(x, y)| (r.l + x < big.l || r.t + y < big.t) && buf[((y * r.w() + x) * 4 + 3) as usize] > 8).count();
+                assert_eq!(late, 0, "{what}: the release lingers");
+                o.count_age(701.0);
+                assert_eq!(o.count_tick(), Step::Done);
+                // With less motion: no room for a shock line, and nothing bursts.
+                let mut o = fresh(scale, kind);
+                o.animate = false;
+                assert!(o.count_start(Btn::Delay, 3));
+                o.count.as_mut().unwrap().style = Style::Bang;
+                assert!(o.count.as_ref().unwrap().reduced);
+                o.count_age(3001.0);
+                assert!(o.count_shot(Some(again(&o))));
+                o.count_age(100.0);
+                assert!(!o.count.as_ref().unwrap().release());
+                assert_eq!((o.count_pane().unwrap().w(), o.count_pane().unwrap().h()), (big.w(), big.h()), "{what}");
+            }
+        }
+    }
+
+    /// The toolbar gathers into Big bang's core from where it really stands, and bursts back
+    /// to exactly there: along the area's bottom or up its side, at its own place or moved
+    /// along itself so that the favourite is under the pointer, at 100 % and 200 %. While the
+    /// real toolbar is still under the countdown's picture of it the picture does not move;
+    /// the core's red comes only once the bar is all but the capsule; and no icon is ever
+    /// outside the bar.
+    #[test]
+    fn the_toolbar_gathers_into_the_core_from_where_it_stands_and_returns_there() {
+        for scale in [1.0f32, 2.0] {
+            for upright in [false, true] {
+                for shift in [0, 140, -90] {
+                    let what = format!("at {scale}, upright {upright}, moved {shift}");
+                    let mut o = fresh(scale, None);
+                    if upright {
+                        o.bar_side = Some(Side::Right);
+                    }
+                    o.refresh();
+                    let plain = o.layout().unwrap().rect;
+                    o.bar_shift = shift;
+                    o.refresh();
+                    let bar = o.layout().unwrap();
+                    let was = bar.rect;
+                    assert_eq!(bar.vertical, upright, "{what}");
+                    // (moved along itself, as far as its screen lets it)
+                    let moved = if upright { was.t - plain.t } else { was.l - plain.l };
+                    assert!((moved == 0 || moved.signum() == shift.signum()) && moved.abs() <= shift.abs(), "{what}: moved {moved}");
+                    // (as it is started: the command's button, then its chip)
+                    o.animate = false;
+                    let (_, d) = *bar.items.iter().find(|(b, _)| *b == Btn::Delay).unwrap();
+                    o.mouse_move((d.l + d.r) / 2, (d.t + d.b) / 2);
+                    o.lbutton_down((d.l + d.r) / 2, (d.t + d.b) / 2);
+                    o.lbutton_up((d.l + d.r) / 2, (d.t + d.b) / 2);
+                    o.refresh();
+                    let (_, q) = *o.row_layout().expect("the seconds").items.iter().find(|(b, _)| *b == Btn::Secs(3)).unwrap();
+                    o.mouse_move((q.l + q.r) / 2, (q.t + q.b) / 2);
+                    o.animate = true;
+                    o.lbutton_down((q.l + q.r) / 2, (q.t + q.b) / 2);
+                    assert_eq!(o.lbutton_up((q.l + q.r) / 2, (q.t + q.b) / 2), Action::Count, "{what}");
+                    o.count.as_mut().unwrap().style = Style::Bang;
+                    let mid = ((was.l + was.r) as f32 / 2.0, (was.t + was.b) as f32 / 2.0);
+                    assert_eq!(o.count.as_ref().unwrap().home(), mid, "{what}");
+                    // where the picture's plate is: solid along the bar's middle line
+                    let span = |o: &Overlay| {
+                        let (r, buf) = pane(o);
+                        let solid = |x: i32, y: i32| x >= r.l && x < r.r && y >= r.t && y < r.b && buf[(((y - r.t) * r.w() + x - r.l) * 4 + 3) as usize] > 150;
+                        let (mx, my) = (mid.0 as i32, mid.1 as i32);
+                        if upright {
+                            ((r.t..r.b).find(|y| solid(mx, *y)).unwrap_or(0), (r.t..r.b).rev().find(|y| solid(mx, *y)).unwrap_or(0) + 1)
+                        } else {
+                            ((r.l..r.r).find(|x| solid(*x, my)).unwrap_or(0), (r.l..r.r).rev().find(|x| solid(*x, my)).unwrap_or(0) + 1)
+                        }
+                    };
+                    let ends = if upright { (was.t, was.b) } else { (was.l, was.r) };
+                    let near = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs() <= 2 && (a.1 - b.1).abs() <= 2;
+                    // (still, while the real toolbar is under it)
+                    for ms in [80.0, 100.0] {
+                        o.count_age(ms);
+                        assert!(o.menu_shows() && near(span(&o), ends), "{what} at {ms}: {:?} against {ends:?}", span(&o));
+                    }
+                    // (then its ends come in, evenly from both sides, about its own middle)
+                    let mut last = ends;
+                    for ms in [150.0, 200.0, 250.0, 300.0, 330.0] {
+                        o.count_age(ms);
+                        let now = span(&o);
+                        assert!(!o.menu_shows() && now.0 > last.0 && now.1 < last.1, "{what} at {ms}: {now:?} after {last:?}");
+                        let (lead, trail) = (now.0 - ends.0, ends.1 - now.1);
+                        assert!((lead - trail).abs() <= 3, "{what} at {ms}: {now:?} is not about the toolbar's middle");
+                        // (no red of the core while the bar is long, and no icon outside the bar)
+                        let (r, buf) = pane(&o);
+                        let (mut red, mut out) = (0, 0);
+                        for y in 0..r.h() {
+                            for x in 0..r.w() {
+                                let p = &buf[((y * r.w() + x) * 4) as usize..][..4];
+                                let along = if upright { r.t + y } else { r.l + x };
+                                let across = if upright { (r.l + x) as f32 - mid.0 } else { (r.t + y) as f32 - mid.1 };
+                                // (the countdown's own red, not the softer red of the three commands' icons)
+                                if p[3] > 200 && p[2] > 200 && p[1] < 90 && p[0] < 80 && across.abs() > 14.0 * scale {
+                                    red += 1;
+                                }
+                                // (ink is far lighter than the plate or its shadow)
+                                if p[3] > 60 && p[1] > 150 && across.abs() < 12.0 * scale && (along < now.0 - 1 || along > now.1 + 1) {
+                                    out += 1;
+                                }
+                            }
+                        }
+                        let long = (now.1 - now.0) as f32 > 200.0 * scale;
+                        assert!(!long || red == 0, "{what} at {ms}: the core's red on a bar still long ({red})");
+                        assert_eq!(out, 0, "{what} at {ms}: an icon outside the bar");
+                        last = now;
+                    }
+                    o.count_age(400.0);
+                    let core = span(&o);
+                    assert!(((core.0 + core.1) as f32 / 2.0 - if upright { mid.1 } else { mid.0 }).abs() <= 1.5 && (core.1 - core.0) as f32 <= 76.0 * scale, "{what}: {core:?}");
+                    // Zero: it bursts back to where it stood, past its length once, and the
+                    // real toolbar is under it again for the last moment, at the same place.
+                    o.count_age(3001.0);
+                    assert_eq!(o.count_tick(), Step::Shoot);
+                    assert!(o.count_shot(Some(again(&o))));
+                    let mut most = 0;
+                    for ms in (70..=590).step_by(20) {
+                        o.count_age(ms as f32);
+                        let now = span(&o);
+                        most = most.max(now.1 - now.0);
+                        let (lead, trail) = (now.0 - ends.0, ends.1 - now.1);
+                        assert!((lead - trail).abs() <= 3, "{what}, back at {ms}: {now:?} is not about the toolbar's middle");
+                    }
+                    assert!(most > ends.1 - ends.0 + 8 && (most as f32) < (ends.1 - ends.0) as f32 * 1.12, "{what}: {most} against {}", ends.1 - ends.0);
+                    o.count_age(600.0);
+                    assert!(o.menu_shows() && near(span(&o), ends), "{what}: back at {:?}, not {ends:?}", span(&o));
+                    o.count_age(701.0);
+                    assert_eq!(o.count_tick(), Step::Done);
+                    assert_eq!((o.layout().unwrap().rect, o.bar_shift), (was, shift), "{what}: the toolbar is not where it was");
+                }
+            }
+        }
+    }
+
+    /// The strain: the core lands with a flash that is soon over, the heart beats twice at a
+    /// second and faster in the last one, and only the last second shakes.
+    #[test]
+    fn big_bang_lands_beats_and_trembles() {
+        for bar in [false, true] {
+            let at = |t: f32| bang_vals(t, 5000.0, true, bar, 42.0);
+            assert!(at(339.0).land == 0.0 && at(345.0).land > 0.9 && at(600.0).land == 0.0);
+            // (it lands a little too small, then a little too large)
+            assert!(at(390.0).bump < -0.5 && at(500.0).bump > 0.1, "{} {}", at(390.0).bump, at(500.0).bump);
+            // (two beats: a second swell after the first has rung out)
+            let peak = |from: f32, to: f32| (from as i32..to as i32).map(|t| at(t as f32).bump).fold(f32::MIN, f32::max);
+            assert!(peak(2000.0, 2060.0) > peak(2170.0, 2230.0) && peak(2170.0, 2230.0) > 2.0 * peak(2110.0, 2160.0).max(0.01), "{bar}");
+            // (the last second has three pairs)
+            assert!(peak(4380.0, 4440.0) > 1.0 && peak(4710.0, 4770.0) > 1.0);
+            assert!((0..4000).all(|t| at(t as f32).shake == (0.0, 0.0)));
+            let most = (4000..5000).map(|t| at(t as f32).shake).fold(0.0f32, |m, s| m.max(s.0.abs()).max(s.1.abs()));
+            assert!(most > 0.3 && most <= 0.8, "{most}");
+            // (standing still, as with less motion: nothing of it)
+            let still = bang_vals(4700.0, 5000.0, false, bar, 42.0);
+            assert_eq!((still.bump, still.shake, still.land, still.heat), (0.0, (0.0, 0.0), 0.0, 0.0));
+        }
+        // (the menu bursts back past its size once, by a tenth at the most, and ends exactly there)
+        let most = (0..=1000).map(|i| burst(i as f32 / 1000.0)).fold(0.0f32, f32::max);
+        assert!(most > 1.04 && most < 1.12, "{most}");
+        assert!(burst(0.0).abs() < 1e-6 && (burst(1.0) - 1.0).abs() < 1e-6);
+    }
+
+    /// A picture taken again is of the screen as it is now: a window that was picked by a
+    /// click keeps its shape (round corners and shadow in what goes out) only when the system
+    /// has looked and found it exactly where it was. Moved, closed or covered meanwhile, or
+    /// not looked for, the area is an area like any other: the new picture's square pixels are
+    /// not cut round. The area and the marks stay; a picture that is not taken changes nothing.
+    #[test]
+    fn a_retake_keeps_a_window_only_where_it_still_is() {
+        let _held = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = crate::config::get().window_shadow;
+        crate::config::update(|c| c.window_shadow = true);
+        let win = R { l: 300, t: 200, r: 900, b: 700 };
+        let picked = || {
+            let (w, h) = (1600, 1000);
+            let shot = Shot { x: 0, y: 0, w, h, px: vec![90u8; (w * h * 4) as usize] };
+            let mut o = Overlay::new(shot, 1.0, false, None, vec![win], vec![R { l: 0, t: 0, r: w, b: h }], COLORS[0], 5.0);
+            o.win_round = vec![(win, 8.0)];
+            o.mouse_move(500, 400);
+            o.lbutton_down(500, 400);
+            o.lbutton_up(500, 400);
+            assert_eq!((o.sel, o.win_shadow()), (Some(win), Some(8.0)));
+            o.marks.push(Mark::Rect { l: 350.0, t: 250.0, r: 500.0, b: 400.0, color: COLORS[0], width: 4.0 });
+            o
+        };
+        let wide = picked().picture(true).unwrap().w;
+        assert!(wide > 600);
+        let moved = R { l: 340, t: 200, r: 940, b: 700 };
+        let front = R { l: 500, t: 300, r: 800, b: 600 };
+        for (what, wins, keeps) in [
+            ("unchanged", Some((vec![win], vec![(win, 8.0)])), true),
+            ("moved", Some((vec![moved], vec![(moved, 8.0)])), false),
+            ("closed", Some((Vec::new(), Vec::new())), false),
+            ("covered", Some((vec![front, win], vec![(win, 8.0)])), false),
+            ("not looked for", None, false),
+        ] {
+            // ("Now" under Delay capture)
+            let mut o = picked();
+            assert!(o.retake_with(again(&o), wins.clone()), "{what}");
+            assert_eq!(o.win_shadow(), if keeps { Some(8.0) } else { None }, "{what}");
+            assert_eq!((o.sel, o.marks.len()), (Some(win), 1), "{what}");
+            assert_eq!(o.picture(true).unwrap().w, if keeps { wide } else { 600 }, "{what}");
+            // (the end of a countdown)
+            let mut o = picked();
+            assert!(o.count_start(Btn::Delay, 3), "{what}");
+            o.count_age(3001.0);
+            assert!(o.count_shot_with(Some(again(&o)), wins), "{what}");
+            assert_eq!(o.count.as_ref().map(|c| c.phase), Some(Phase::Back), "{what}");
+            assert_eq!(o.win_shadow(), if keeps { Some(8.0) } else { None }, "{what}");
+            assert_eq!((o.sel, o.marks.len()), (Some(win), 1), "{what}");
+        }
+        // A picture that is not the overlay's is not taken: all is as it was.
+        let mut o = picked();
+        let other = Shot { x: 0, y: 0, w: 800, h: 600, px: vec![0u8; 800 * 600 * 4] };
+        assert!(!o.retake_with(other, Some((Vec::new(), Vec::new()))));
+        assert_eq!((o.sel, o.win_shadow(), o.wins.clone(), o.marks.len()), (Some(win), Some(8.0), vec![win], 1));
+        assert!(o.count_start(Btn::Delay, 3));
+        o.count_age(3001.0);
+        assert!(!o.count_shot(None));
+        assert_eq!((o.sel, o.win_shadow(), o.count.as_ref().map(|c| c.phase)), (Some(win), Some(8.0), Some(Phase::Cancel)));
+        crate::config::update(|c| c.window_shadow = before);
     }
 }

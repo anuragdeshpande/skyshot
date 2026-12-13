@@ -5,6 +5,11 @@
 //! (ui/setlive.rs): a second window, owned by this one, that slides out from its edge on the
 //! side of the screen that has room, follows it when it is moved, and is drawn for every
 //! frame of the screen while something in it moves.
+//!
+//! Frames come at the screen's own rate (`Pacer`) for as long as either window has something
+//! moving, and not at all otherwise (`Pace`). Each window is drawn and shown only when its
+//! own picture changed: the preview playing does not draw the Settings window again, a knob
+//! gliding in the Settings window does not show the preview again.
 
 use super::flyout;
 use crate::glass::{self, Layer};
@@ -27,8 +32,6 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
-/// The frames of whatever is moving.
-const T_FRAME: usize = 1;
 /// A slow look at what may have changed outside (devices, an update check).
 const T_WATCH: usize = 2;
 
@@ -47,15 +50,68 @@ struct Win {
     /// The picture before the tab changed, and how far the new one has come over it.
     old: Option<Vec<u8>>,
     cross: f32,
-    ticking: bool,
     /// The slider for the number of history entries is being dragged.
     sliding: bool,
     /// Something of the window itself moved at the last drawing (not only the preview).
     own_moving: bool,
     /// The live preview's window, once the Appearance tab was shown where there is room.
     side: Option<Side>,
-    /// Frames at the screen's own rate, while the preview moves.
-    pacer: Option<super::overlay::Pacer>,
+    /// Frames at the screen's own rate, while something of either window moves.
+    pace: Pace<super::overlay::Pacer>,
+    /// Where and how solid the window was last shown: (x, y, alpha).
+    put: Option<(i32, i32, u8)>,
+}
+
+/// Who asks for frames: the Settings window (`own`: something of it moves) and its preview
+/// (`side`). The source of frames lives exactly as long as one of them asks: when neither
+/// does it is let go, and no frame comes any more.
+struct Pace<P> {
+    src: Option<P>,
+    own: bool,
+    side: bool,
+}
+
+impl<P> Pace<P> {
+    fn new() -> Pace<P> {
+        Pace { src: None, own: false, side: false }
+    }
+
+    /// Starts the source (`make`) when frames are asked for and there is none; lets it go
+    /// when nobody asks.
+    fn keep(&mut self, make: impl FnOnce() -> P) {
+        if !(self.own || self.side) {
+            self.src = None;
+        } else if self.src.is_none() {
+            self.src = Some(make());
+        }
+    }
+}
+
+/// One frame of the live preview. `want`: the Appearance tab is open; `place`: the side of
+/// the Settings window the preview has room on and how wide it is there (None: no room);
+/// `hover`: the option the pointer is on in the Settings window. `show(right, width, out)`
+/// draws and shows the preview's window, that far slid out, and is false when there is no
+/// window to show it in; `hide` hides it. True while the preview wants more frames.
+///
+/// Whenever the preview is not there (another tab once it has slid back, no room beside the
+/// window after it was moved, no window for it) nothing of it plays or is pointed at any
+/// more, and it asks for no frames: it used to leave its frames running with nothing to draw.
+fn side_frame(want: bool, place: Option<(bool, f32)>, hover: Option<crate::ui::settings::Opt>, s: f32, mut show: impl FnMut(bool, f32, f32) -> bool, mut hide: impl FnMut()) -> bool {
+    let out = setlive::shown(want && place.is_some());
+    let there = match place {
+        Some((right, w)) if want || out > 0.0 => {
+            // (what the pointer is on in the window plays in the picture)
+            setlive::point(if want { hover } else { None }, s);
+            show(right, w, out)
+        }
+        _ => false,
+    };
+    if !there {
+        setlive::rest();
+        hide();
+        return false;
+    }
+    setlive::animating()
 }
 
 /// The window of the live preview beside the Settings window.
@@ -72,6 +128,8 @@ struct Side {
     made_at: (i32, i32),
     shown: bool,
     tracking: bool,
+    /// Where, how much of it and how solid it was last shown.
+    put: Option<(i32, i32, i32, u8)>,
 }
 
 impl Drop for Side {
@@ -142,6 +200,21 @@ thread_local! {
     static LAST_TAB: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// `dst` as far (`t`, 0 to 1) on its way from `old` to what it holds: the rows shared out
+/// over the cores (all of the window at 200 % is 8 million numbers a frame).
+fn blend_from(dst: &mut [u8], old: &[u8], w: i32, h: i32, t: f32) {
+    let k = (t.clamp(0.0, 1.0) * 256.0) as u32;
+    if k >= 256 || dst.len() != old.len() || dst.len() != (w * h) as usize * 4 {
+        return;
+    }
+    let row = w as usize * 4;
+    glass::rows_par(dst, w, [0, 0, w, h], |i, line| {
+        for (d, o) in line.iter_mut().zip(&old[i * row..(i + 1) * row]) {
+            *d = ((*d as u32 * k + *o as u32 * (256 - k)) >> 8) as u8;
+        }
+    });
+}
+
 fn knob_targets() -> [f32; crate::ui::settings::SWITCHES] {
     switches().map(|on| if on { 1.0 } else { 0.0 })
 }
@@ -173,11 +246,13 @@ impl Win {
         moving |= crate::update::checking();
         let (lw, lh) = (self.layer.w, self.layer.h);
         draw(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref());
+        let mut drew = crate::ui::settings::drew();
         // (options of the Appearance tab are opening or shutting, or a preset's picture plays)
         moving |= crate::ui::settings::animating();
         if self.cross < 1.0 {
             if let Some(old) = &self.old {
-                anim::blend_from(self.layer.bytes(), old, anim::ease_out(self.cross));
+                blend_from(self.layer.bytes(), old, lw, lh, anim::ease_out(self.cross));
+                drew = true;
             }
         } else {
             self.old = None;
@@ -185,17 +260,14 @@ impl Win {
         // (it rises a little as it fades in)
         let a = anim::ease_out(self.shown);
         let rise = ((1.0 - a) * 10.0 * self.s) as i32;
-        self.layer.present(self.hwnd, self.x, self.y + rise, (a * 255.0) as u8);
-        self.own_moving = moving;
-        unsafe {
-            if moving && !self.ticking {
-                SetTimer(self.hwnd, T_FRAME, 15, None);
-                self.ticking = true;
-            } else if !moving && self.ticking {
-                KillTimer(self.hwnd, T_FRAME);
-                self.ticking = false;
-            }
+        // (shown again only when its picture, its place or how solid it is changed)
+        let put = (self.x, self.y + rise, (a * 255.0) as u8);
+        if drew || self.put != Some(put) {
+            self.layer.present(self.hwnd, put.0, put.1, put.2);
+            self.put = Some(put);
         }
+        self.own_moving = moving;
+        self.pace.own = moving;
         self.render_side();
     }
 
@@ -211,59 +283,68 @@ impl Win {
 
     /// The live preview: made when the Appearance tab is first shown where the screen has
     /// room beside the window, slid out from the window's edge (and back on another tab),
-    /// drawn, and given frames at the screen's rate while something in it moves.
+    /// drawn, and given frames at the screen's rate while something in it moves (`side_frame`).
+    /// Where it has no room, or no window, it is looked for again each time this is called
+    /// for another tab or another place of the window.
     fn render_side(&mut self) {
         let want = setlive::LIVE_HERE && self.view.tab == LOOK_TAB;
-        let out = setlive::shown(want);
-        if out <= 0.0 && !want {
-            if let Some(side) = self.side.as_mut().filter(|sd| sd.shown) {
-                side.shown = false;
-                unsafe {
-                    ShowWindow(side.hwnd, SW_HIDE);
-                }
-                setlive::pointer(None);
-            }
-            self.pacer = None;
-            return;
-        }
-        // (made anew where the window was moved to another side's room)
         let place = side_place(self.hwnd, self.x, self.s);
+        // (made anew where the window was moved to another side's room)
         if self.side.as_ref().map(|sd| sd.made_at != (self.x, self.y) && place != Some((sd.right, sd.w))).unwrap_or(false) {
             self.side = None;
         }
-        if self.side.is_none() {
-            let Some((right, w)) = place else { return };
-            self.side = self.make_side(right, w);
-        }
-        let (s, hh, x, y, lw_main) = (self.s, crate::ui::settings::shown_height(&self.view, self.s), self.x, self.y, self.layer.w);
-        // (what the pointer is on in the window plays in the picture)
-        setlive::point(if want { self.view.hover.and_then(crate::ui::settings::opt_of) } else { None }, s);
-        let Some(side) = self.side.as_mut() else { return };
-        side.made_at = (x, y);
-        let (lw, lh) = (side.layer.w, side.layer.h);
-        setlive::draw(side.layer.bytes(), lw, lh, s, side.right, side.w, hh, side.bd.as_ref());
-        // It slides out from under the window's edge: so much of it shows as has come out.
-        let vis = ((anim::ease_out(out) * lw as f32).round() as i32).clamp(1, lw);
-        let alpha = ((out * 3.0).min(1.0) * anim::ease_out(self.shown) * 255.0) as u8;
-        let m = (M * s).round() as i32;
-        if side.right {
-            side.layer.present_slice(side.hwnd, x + lw_main - m, y, lw - vis, vis, alpha);
-        } else {
-            side.layer.present_slice(side.hwnd, x + m - vis, y, 0, vis, alpha);
-        }
-        if !side.shown {
-            side.shown = true;
-            unsafe {
-                ShowWindow(side.hwnd, SW_SHOWNOACTIVATE);
+        let hover = self.view.hover.and_then(crate::ui::settings::opt_of);
+        let (s, hh, x, y, lw_main, fade) = (self.s, crate::ui::settings::shown_height(&self.view, self.s), self.x, self.y, self.layer.w, anim::ease_out(self.shown));
+        // (taken out while it is drawn: making it asks this window for its place)
+        let mut side = self.side.take();
+        let this: &Win = self;
+        let more = side_frame(
+            want,
+            place,
+            hover,
+            s,
+            |right, w, out| {
+                if side.is_none() {
+                    side = this.make_side(right, w);
+                }
+                let Some(side) = side.as_mut() else { return false };
+                side.made_at = (x, y);
+                let (lw, lh) = (side.layer.w, side.layer.h);
+                let drew = setlive::draw(side.layer.bytes(), lw, lh, s, side.right, side.w, hh, side.bd.as_ref());
+                // It slides out from under the window's edge: so much of it shows as has come out.
+                let vis = ((anim::ease_out(out) * lw as f32).round() as i32).clamp(1, lw);
+                let alpha = ((out * 3.0).min(1.0) * fade * 255.0) as u8;
+                let m = (M * s).round() as i32;
+                let (px, from) = if side.right { (x + lw_main - m, lw - vis) } else { (x + m - vis, 0) };
+                // (shown again only when its picture, its place or how much of it shows changed)
+                let put = (px, y, vis, alpha);
+                if drew || side.put != Some(put) {
+                    side.layer.present_slice(side.hwnd, px, y, from, vis, alpha);
+                    side.put = Some(put);
+                }
+                if !side.shown {
+                    side.shown = true;
+                    unsafe {
+                        ShowWindow(side.hwnd, SW_SHOWNOACTIVATE);
+                    }
+                }
+                true
+            },
+            || {},
+        );
+        if !more {
+            if let Some(side) = side.as_mut().filter(|sd| sd.shown && !(want && place.is_some())) {
+                side.shown = false;
+                side.put = None;
+                unsafe {
+                    ShowWindow(side.hwnd, SW_HIDE);
+                }
             }
         }
-        if setlive::animating() {
-            if self.pacer.is_none() {
-                self.pacer = Some(super::overlay::Pacer::start(self.hwnd));
-            }
-        } else {
-            self.pacer = None;
-        }
+        self.side = side;
+        self.pace.side = more;
+        let hwnd = self.hwnd;
+        self.pace.keep(|| super::overlay::Pacer::start(hwnd));
     }
 
     /// The preview's window: owned by this one (above it, moved and hidden with it), never
@@ -292,7 +373,7 @@ impl Win {
             let px = x + ((if right { setlive::GAP } else { M }) * s).round() as i32;
             let (pw, ph) = ((w * s) as i32, (H * s) as i32);
             let bd = capture::capture_rect(px, self.y + m, pw, ph, false).and_then(|shot| glass::backdrop(&shot.px, shot.w as usize, shot.h as usize, 0, 0, pw, ph));
-            Some(Side { hwnd, layer, bd, right, w, made_at: (self.x, self.y), shown: false, tracking: false })
+            Some(Side { hwnd, layer, bd, right, w, made_at: (self.x, self.y), shown: false, tracking: false, put: None })
         }
     }
 
@@ -311,7 +392,10 @@ impl Win {
         // (what Tab had reached belongs to the tab that goes)
         self.view.focus = None;
         // (the picture as it is now stays under the new tab while that comes in)
-        self.old = Some(self.layer.bytes().to_vec());
+        let mut old = self.old.take().unwrap_or_default();
+        old.clear();
+        old.extend_from_slice(self.layer.bytes());
+        self.old = Some(old);
         self.cross = 0.0;
         self.view.tab = tab;
         self.view.hover = None;
@@ -375,7 +459,7 @@ pub fn open(tab: Option<usize>) {
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
         let tab = tab.unwrap_or_else(|| LAST_TAB.with(|t| t.get())).min(TABS.len() - 1);
         let view = View { tab, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0, focus: None };
-        let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, last: Instant::now(), shown: 0.0, old: None, cross: 1.0, ticking: false, sliding: false, own_moving: false, side: None, pacer: None };
+        let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, last: Instant::now(), shown: 0.0, old: None, cross: 1.0, sliding: false, own_moving: false, side: None, pace: Pace::new(), put: None };
         w.render();
         WIN.with(|c| *c.borrow_mut() = Some(w));
         SetTimer(hwnd, T_WATCH, 500, None);
@@ -393,7 +477,6 @@ pub fn close() {
             flyout::end_capture();
         }
         unsafe {
-            KillTimer(w.hwnd, T_FRAME);
             KillTimer(w.hwnd, T_WATCH);
             DestroyWindow(w.hwnd);
         }
@@ -641,9 +724,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 w.render_side();
                 Some(Act::None)
             }
-            // A frame of the screen, while the preview moves.
+            // A frame of the screen, while something of either window moves.
             super::overlay::WM_FRAME => {
-                if let Some(p) = &w.pacer {
+                if let Some(p) = &w.pace.src {
                     p.pending.store(false, std::sync::atomic::Ordering::Release);
                 }
                 w.frame();
@@ -651,9 +734,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_TIMER => {
                 // (the slow look only draws when the devices or an update check may show
-                // something new; the frame timer draws what moves, unless the screen's own
-                // frames already do)
-                if (wp == T_FRAME && w.pacer.is_none()) || (wp != T_FRAME && (w.view.tab == DEVICES_TAB || w.view.knobs != knob_targets())) {
+                // something new)
+                if w.view.tab == DEVICES_TAB || w.view.knobs != knob_targets() {
                     w.render();
                 }
                 Some(Act::None)
@@ -782,5 +864,115 @@ pub fn selftest(path: &str) {
             }
         }
         crate::selftest_save(path, &shot.px, &both, cw, wh);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    /// A made-up source of frames: it runs from when it is made until it is let go.
+    struct Frames(Rc<Cell<bool>>);
+
+    impl Drop for Frames {
+        fn drop(&mut self) {
+            self.0.set(false);
+        }
+    }
+
+    /// The preview asks for frames only while it is there. Once it is gone (the window moved
+    /// to where there is no room beside it, no window could be made for it, another tab) the
+    /// source of frames is let go, nothing of the preview is drawn any more, and nothing in
+    /// it plays or is pointed at; it is looked for again when the place or the tab changes.
+    #[test]
+    fn no_frame_comes_for_a_preview_that_is_gone() {
+        let _one = config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = config::get();
+        config::update(|c| (c.capture_menu, c.menu_focus) = (1, 1));
+        setlive::reset();
+        let s = 1.0;
+        let running = Rc::new(Cell::new(false));
+        let mut pace: Pace<Frames> = Pace::new();
+        let (lw, lh) = setlive::window(420.0, H, s);
+        let mut buf = vec![0u8; (lw * lh * 4) as usize];
+        let (drawn, hidden) = (Cell::new(0), Cell::new(0));
+        // One frame, as `render_side` has it: with a window (`made`) or none.
+        let mut frame = |pace: &mut Pace<Frames>, want: bool, place: Option<(bool, f32)>, made: bool| {
+            let more = side_frame(
+                want,
+                place,
+                Some(crate::ui::settings::Opt::See),
+                s,
+                |right, w, _| {
+                    if !made {
+                        return false;
+                    }
+                    setlive::draw(&mut buf, lw, lh, s, right, w, H, None);
+                    drawn.set(drawn.get() + 1);
+                    true
+                },
+                || hidden.set(hidden.get() + 1),
+            );
+            pace.side = more;
+            pace.keep(|| {
+                running.set(true);
+                Frames(running.clone())
+            });
+        };
+        let room = Some((true, 420.0));
+        // The Appearance tab with room beside the window: the preview plays, frames come.
+        frame(&mut pace, true, room, true);
+        assert!(running.get() && drawn.get() == 1 && setlive::animating(), "the preview plays and asks for frames");
+        // (as many frames as the source gives while it runs)
+        type Frame<'a> = &'a mut dyn FnMut(&mut Pace<Frames>, bool, Option<(bool, f32)>, bool);
+        let run = |frame: Frame, pace: &mut Pace<Frames>, want: bool, place: Option<(bool, f32)>, made: bool| {
+            let (mut n, from) = (0, drawn.get());
+            while running.get() && n < 40 {
+                frame(pace, want, place, made);
+                n += 1;
+            }
+            (n, drawn.get() - from)
+        };
+        // The window is moved to where there is no room: gone at the next frame, and for good.
+        frame(&mut pace, true, None, true);
+        assert!(!running.get(), "the frames go on with no room for the preview");
+        assert!(!setlive::animating(), "something of the preview still plays");
+        assert_eq!(run(&mut frame, &mut pace, true, None, true), (0, 0), "frames come for a preview that is gone");
+        // (moved back: it is there again, and plays)
+        frame(&mut pace, true, room, true);
+        assert!(running.get(), "the preview is not looked for again when the window has room again");
+        // No window could be made for it: the same.
+        frame(&mut pace, true, room, false);
+        assert!(!running.get() && !setlive::animating(), "the frames go on with no window for the preview");
+        assert_eq!(run(&mut frame, &mut pace, true, room, false), (0, 0));
+        frame(&mut pace, true, room, true);
+        assert!(running.get());
+        // Another tab: it slides back (frames come meanwhile), is hidden, and then none come.
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        frame(&mut pace, true, room, true);
+        frame(&mut pace, false, room, true);
+        let t0 = Instant::now();
+        while running.get() && t0.elapsed().as_secs_f32() < 5.0 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            frame(&mut pace, false, room, true);
+        }
+        assert!(!running.get(), "the frames go on after the preview slid back");
+        let n = hidden.get();
+        assert!(n > 0, "the preview was never hidden");
+        assert_eq!(run(&mut frame, &mut pace, false, room, true), (0, 0));
+        // (the Settings window's own motion keeps the source, and the preview is still not drawn)
+        pace.own = true;
+        frame(&mut pace, false, room, true);
+        let from = drawn.get();
+        assert!(running.get());
+        frame(&mut pace, false, room, true);
+        assert_eq!(drawn.get(), from, "a preview that is hidden is drawn for the window's own frames");
+        pace.own = false;
+        frame(&mut pace, false, room, true);
+        assert!(!running.get());
+        setlive::reset();
+        config::update(|c| *c = before.clone());
     }
 }
