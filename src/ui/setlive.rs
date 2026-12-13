@@ -115,7 +115,7 @@ impl Spec {
     /// The settings as they are, with the size its slider shows meanwhile.
     pub fn now() -> Spec {
         let c = crate::config::get();
-        Spec { menu: c.capture_menu.min(2), look: radial::Look { size: radial::size_of(crate::ui::settings::menu_size_shown()), ..radial::look() }, theme: theme(), count: c.countdown.min(2) }
+        Spec { menu: c.capture_menu.min(2), look: radial::Look { size: radial::size_of(crate::ui::settings::menu_size_shown()), ..radial::look() }, theme: theme(), count: c.menu().countdown.min(2) }
     }
 
     /// The same with the option `o` the other way (a switch), for the play that shows what it
