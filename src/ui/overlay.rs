@@ -304,7 +304,7 @@ const FADE: f32 = 0.16;
 const MENU_IN: f32 = 0.2;
 /// How long a cancelled capture takes to leave the screen (`Overlay::leave`), in seconds:
 /// shorter than its coming.
-pub const LEAVE: f32 = 0.2;
+pub const LEAVE: f32 = 0.28;
 /// Leaving, the toolbar goes back through this much of its coming (s of it): its buttons
 /// first, then the glass draws back to where it grew from.
 const BAR_BACK: f32 = 0.4;
@@ -4719,8 +4719,10 @@ impl Overlay {
     /// wide as its words measure, wider than a button where it must be, centred on the button
     /// and kept on the screen. It stands clear of the toolbar and of the place of its row,
     /// also before a row has opened there: a toolbar button's name stands on the toolbar's
-    /// other side, towards the picture, so it never moves when the row slides out (it used to
-    /// stand under the toolbar, and then under the place of the row, far from its button).
+    /// other side, away from the row, so it never moves when the row slides out; a row
+    /// button's name beyond the row (with the row above the toolbar it stood under the
+    /// toolbar, and a toolbar button's name with no room under a low toolbar moved when a
+    /// row opened).
     pub fn bar_tip(&self) -> Option<(String, R)> {
         let bar = self.layout().filter(|_| self.count.is_none() && self.leaving.is_none())?;
         let r = bar.rect;
@@ -4766,55 +4768,30 @@ impl Overlay {
         let row = self.row_layout();
         let in_row = row.as_ref().and_then(|rw| rw.items.iter().find(|(bb, _)| *bb == b).map(|(_, r)| *r));
         let br = in_row.or_else(|| bar.items.iter().find(|(bb, _)| *bb == b).map(|(_, r)| *r)).unwrap_or(r);
-        // (clear of the toolbar and of its row: where the row is, and where the row of the
-        // button pointed at will be once the pointer has rested on it)
-        let will = match b {
-            Btn::Tool(t) => t.count() > 1 || t.style() != 0,
-            _ => chipped(b),
-        };
-        let band = (row.is_some() || will).then(|| self.row_band(&bar));
-        let u = match (&row, band) {
-            (Some(rw), Some(bd)) => R { l: r.l.min(rw.rect.l).min(bd.l), t: r.t.min(rw.rect.t).min(bd.t), r: r.r.max(rw.rect.r).max(bd.r), b: r.b.max(rw.rect.b).max(bd.b) },
-            (None, Some(bd)) => R { l: r.l.min(bd.l), t: r.t.min(bd.t), r: r.r.max(bd.r), b: r.b.max(bd.b) },
-            _ => r,
-        };
-        let m = self.monitor_of(r);
-        // A button of the toolbar itself has its name on the side away from its row (towards
-        // the picture), right beside the toolbar, where the row never comes; a button of the
-        // row has it beyond the row. Where the screen has no room there, the other side.
-        let gap = self.px(8.0);
-        // (where a row opens, for every button alike, so that all names stand on one side)
+        // Clear of the toolbar and of its row: of where a row is and of where one opens (for
+        // every button alike, whether a row is open or not, so that no name moves when one
+        // slides out and all names stand on one side). A button of the toolbar itself has its
+        // name on the side away from the row, right beside the toolbar, where the row never
+        // comes; a button of the row has it beyond the row. Where the screen has no room
+        // there, the other of the two; never on the toolbar or on the row. The same with the
+        // row above the toolbar or below it, and left or right of an upright one.
         let rb = self.row_band(&bar);
-        let row_after = Some(if bar.vertical { rb.l > r.l } else { rb.t > r.t });
-        let near = in_row.is_none();
-        if bar.vertical {
-            let ty = ((br.t + br.b) / 2 - ph / 2).min(m.b - ph - self.px(4.0)).max(m.t + self.px(4.0));
-            let before = r.l - gap - pw;
-            if near && row_after != Some(false) && before >= m.l + self.px(4.0) {
-                return at(before, ty);
-            }
-            if near && row_after == Some(false) && r.r + gap + pw <= m.r - self.px(4.0) {
-                return at(r.r + gap, ty);
-            }
-            let mut tx = u.r + gap;
-            if tx + pw > m.r - self.px(4.0) {
-                tx = u.l - gap - pw;
-            }
-            at(tx, ty)
+        let rw = row.as_ref().map(|x| x.rect).unwrap_or(rb);
+        let u = R { l: r.l.min(rb.l).min(rw.l), t: r.t.min(rb.t).min(rw.t), r: r.r.max(rb.r).max(rw.r), b: r.b.max(rb.b).max(rw.b) };
+        let m = self.monitor_of(r);
+        let (gap, e) = (self.px(8.0), self.px(4.0));
+        let upright = bar.vertical;
+        let row_after = if upright { rb.l > r.l } else { rb.t > r.t };
+        // (across the toolbar: the name's size, the room, the toolbar and all that is kept clear)
+        let (size, lo, hi, r0, r1, u0, u1) = if upright { (pw, m.l + e, m.r - e - pw, r.l, r.r, u.l, u.r) } else { (ph, m.t + e, m.b - e - ph, r.t, r.b, u.t, u.b) };
+        let away = if row_after { r0 - gap - size } else { r1 + gap };
+        let beyond = if row_after { u1 + gap } else { u0 - gap - size };
+        let order = if in_row.is_none() { [away, beyond] } else { [beyond, away] };
+        let across = order.into_iter().find(|v| *v >= lo && *v <= hi).unwrap_or(order[0].clamp(lo, hi.max(lo)));
+        if upright {
+            at(across, ((br.t + br.b) / 2 - ph / 2).min(m.b - ph - e).max(m.t + e))
         } else {
-            let tx = ((br.l + br.r) / 2 - pw / 2).min(m.r - pw - self.px(4.0)).max(m.l + self.px(4.0));
-            let above = r.t - gap - ph;
-            if near && row_after != Some(false) && above >= m.t + self.px(4.0) {
-                return at(tx, above);
-            }
-            if near && row_after == Some(false) && r.b + gap + ph <= m.b - self.px(4.0) {
-                return at(tx, r.b + gap);
-            }
-            let mut ty = u.b + gap;
-            if ty + ph > m.b - self.px(4.0) {
-                ty = u.t - gap - ph;
-            }
-            at(tx, ty)
+            at(((br.l + br.r) / 2 - pw / 2).min(m.r - pw - e).max(m.l + e), across)
         }
     }
 
