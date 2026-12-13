@@ -23,6 +23,9 @@ pub enum Kind {
     Devices,
     History,
     Settings,
+    /// The live preview beside the Settings window (setside.rs): a child of it that never
+    /// takes the keyboard.
+    SettingsLive,
     Welcome,
     /// A pinned screenshot (its number: there can be several).
     Pinned(u32),

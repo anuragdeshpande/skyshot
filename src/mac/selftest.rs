@@ -547,8 +547,10 @@ fn devices(path: &str, s: f32) {
     save(path, ww, wh, base);
 }
 
-/// The Settings window over the made-up desktop (`SKYSHOT_SETTINGS_TAB`: the tab, from 0, as `TABS`).
+/// The Settings window over the made-up desktop (`SKYSHOT_SETTINGS_TAB`: the tab, from 0, as
+/// `TABS`), and the live preview beside it (`SKYSHOT_SETTINGS_LIVE`, below).
 fn settings(path: &str, s: f32) {
+    use crate::ui::setlive;
     use crate::ui::settings::{draw, switches, View, H, M, TABS, W};
     let tab: usize = std::env::var("SKYSHOT_SETTINGS_TAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     // (`SKYSHOT_SETTINGS_HOVER`: the pointer on `tab N`, `close`, `guides`, `devices` or `link N`)
@@ -568,16 +570,85 @@ fn settings(path: &str, s: f32) {
     for _ in 0..std::env::var("SKYSHOT_SETTINGS_FOCUS").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize) {
         view.focus = crate::ui::settings::focus_step(&view, s, false);
     }
+    // (`SKYSHOT_SETTINGS_LIVE="option ms"`: the live preview beside the window too, as on
+    // Windows: the picture is then wider by it, with that option of the Appearance tab pointed
+    // at (menu, look, size, count, see, far, fav, order, grad, names, keys; none: nothing)
+    // `ms` into its play)
+    let live = std::env::var("SKYSHOT_SETTINGS_LIVE").ok().and_then(|v| {
+        use crate::ui::settings::Opt;
+        let (o, ms) = v.split_once(' ')?;
+        let o = match o {
+            "menu" => Some(Opt::Menu),
+            "look" => Some(Opt::Look),
+            "size" => Some(Opt::Size),
+            "count" => Some(Opt::Count),
+            "see" => Some(Opt::See),
+            "far" => Some(Opt::Far),
+            "fav" => Some(Opt::Fav),
+            "order" => Some(Opt::Order),
+            "grad" => Some(Opt::Grad),
+            "names" => Some(Opt::Names),
+            "keys" => Some(Opt::Keys),
+            _ => None,
+        };
+        Some((o, ms.parse::<u64>().ok()?))
+    });
+    if let Some((o, _)) = live {
+        view.hover = o.and_then(|o| crate::ui::settings::items(&view, 1.0).into_iter().map(|(i, _)| i).find(|i| crate::ui::settings::opt_of(*i) == Some(o)));
+    }
     let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
     let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
-    let mut base = desktop(ww, wh, s);
+    let (sw, sh) = setlive::window(setlive::WIDE, H, s);
+    let cw = if live.is_some() { ww - m + sw } else { ww };
+    let mut base = desktop(cw, wh, s);
     let t0 = std::time::Instant::now();
-    let bd = glass::backdrop(&base, ww as usize, wh as usize, m, m, pw, ph);
+    let bd = glass::backdrop(&base, cw as usize, wh as usize, m, m, pw, ph);
     eprintln!("backdrop {pw} x {ph} px in {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
     let mut layer = vec![0u8; (ww * wh * 4) as usize];
     draw(&mut layer, ww, wh, s, &view, bd.as_ref());
-    over(&mut base, &layer);
-    save(path, ww, wh, base);
+    let Some((o, ms)) = live else {
+        over(&mut base, &layer);
+        save(path, ww, wh, base);
+        return;
+    };
+    // The preview: its own clock, stepped a frame at a time up to the moment asked for.
+    let hh = crate::ui::settings::shown_height(&view, s);
+    let px0 = ww - m + (setlive::GAP * s).round() as i32;
+    let sbd = glass::backdrop(&base, cw as usize, wh as usize, px0, m, (setlive::WIDE * s) as i32, ph);
+    let mut side = vec![0u8; (sw * sh * 4) as usize];
+    crate::ui::anim::set_film_time(Some(0));
+    setlive::draw(&mut side, sw, sh, s, true, setlive::WIDE, hh, sbd.as_ref());
+    // (the menu has opened and rests before the option is pointed at)
+    crate::ui::anim::set_film_time(Some(3_000_000));
+    setlive::draw(&mut side, sw, sh, s, true, setlive::WIDE, hh, sbd.as_ref());
+    setlive::point(o, s);
+    let mut t = 0;
+    loop {
+        crate::ui::anim::set_film_time(Some(3_000_000 + t * 1000));
+        setlive::draw(&mut side, sw, sh, s, true, setlive::WIDE, hh, sbd.as_ref());
+        if t >= ms {
+            break;
+        }
+        t = (t + 8).min(ms);
+    }
+    crate::ui::anim::set_film_time(None);
+    // (both windows on one sheet, the preview where it stands beside the other)
+    let mut both = vec![0u8; (cw * wh * 4) as usize];
+    for y in 0..wh {
+        let (a, b) = ((y * cw * 4) as usize, (y * ww * 4) as usize);
+        both[a..a + (ww * 4) as usize].copy_from_slice(&layer[b..b + (ww * 4) as usize]);
+    }
+    for y in 0..wh.min(sh) {
+        for x in 0..sw {
+            let (i, j) = (((y * cw + ww - m + x) * 4) as usize, ((y * sw + x) * 4) as usize);
+            let k = 255 - side[j + 3] as u32;
+            for c in 0..4 {
+                both[i + c] = (side[j + c] as u32 + (both[i + c] as u32 * k + 127) / 255).min(255) as u8;
+            }
+        }
+    }
+    over(&mut base, &both);
+    save(path, cw, wh, base);
 }
 
 /// One step of the welcome over the made-up desktop: `SKYSHOT_WELCOME_PAGE` the step,
