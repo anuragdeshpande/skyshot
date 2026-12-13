@@ -60,6 +60,21 @@ pub fn flight_of(area: Option<[f64; 4]>, img: (u32, u32), win: (f64, f64), small
     thumb::flight(area.map(|a| a.map(|v| (v * k) as f32)), img, to, reduced)
 }
 
+/// Where the window of the flying picture goes for a picture at `pic` ([x, y, w, h] in pixels
+/// at `k` pixels to the point, from the screen's origin) with `m` pixels of room for its
+/// shadow: the window's frame in points, and the picture's place in its buffer (pixels).
+/// macOS puts a window only on whole points, so the window is widened out to them and the
+/// picture lies in it on its own pixel: half a point off a whole one at 200 % it still lands
+/// exactly on the card's.
+pub fn place(pic: [i32; 4], m: i32, k: f64) -> ([f64; 4], [i32; 4]) {
+    let [x, y, w, h] = pic;
+    let pt = |v: i32| v as f64 / k;
+    let (l, t) = (pt(x - m).floor(), pt(y - m).floor());
+    let (r, b) = (pt(x + w + m).ceil(), pt(y + h + m).ceil());
+    let px = |v: f64| (v * k).round() as i32;
+    ([l, t, r - l, b - t], [x - px(l), y - px(t), w, h])
+}
+
 /// The picture on its way to the card: a window as large as the picture is at this moment with
 /// room for its shadow, moved and drawn anew each frame.
 pub struct Fly {
@@ -84,10 +99,10 @@ impl Fly {
     pub fn new(path: Flight, sprite: Sprite, k: f64) -> Option<Fly> {
         let m = (thumb::FLY_M * k as f32).ceil() as i32;
         let [x, y, w, h] = path.from;
-        let (x, y, w, h) = (x.round() as i32 - m, y.round() as i32 - m, (w.round() as i32).max(1) + 2 * m, (h.round() as i32).max(1) + 2 * m);
+        let ([wx, wy, ww, wh], _) = place([x.round() as i32, y.round() as i32, (w.round() as i32).max(1), (h.round() as i32).max(1)], m, k);
         // (above the overlay too: the picture starts where it was seen, which may still be
         // going away under it)
-        let surface = Surface::new_styled(Kind::Flight, x as f64 / k, y as f64 / k, w as f64 / k, h as f64 / k, k, LEVEL_OVERLAY + 1, false, false, NONACTIVATING)?;
+        let surface = Surface::new_styled(Kind::Flight, wx, wy, ww, wh, k, LEVEL_OVERLAY + 1, false, false, NONACTIVATING)?;
         // (the mouse goes through it, to whatever it flies over)
         surface.click_through();
         surface.hide_from_capture();
@@ -107,11 +122,10 @@ impl Fly {
         let landed = e >= thumb::FLY_MS as f32;
         let (w, h) = if landed { (small.width() as i32, small.height() as i32) } else { ((r[2].round() as i32).max(1), (r[3].round() as i32).max(1)) };
         // (on whole pixels, as the card is: where it lands it lies exactly on the card's)
-        let (x, y, m) = (r[0].round() as i32, r[1].round() as i32, self.m);
         let k = self.surface.scale;
-        self.surface.resize((x - m) as f64 / k, (y - m) as f64 / k, (w + 2 * m) as f64 / k, (h + 2 * m) as f64 / k);
+        let ([wx, wy, ww, wh], pic) = place([r[0].round() as i32, r[1].round() as i32, w, h], self.m, k);
+        self.surface.resize(wx, wy, ww, wh);
         let (bw, bh) = (self.surface.w, self.surface.h);
-        let pic = [m, m, (bw - 2 * m).max(1), (bh - 2 * m).max(1)];
         let (shadow, s) = (thumb::fly_shadow(e), k as f32);
         if landed {
             thumb::paint(&mut self.surface.buf, bw, (bw, bh), pic, small, if self.sprite.shaped { 0.0 } else { shadow }, s);
@@ -123,8 +137,7 @@ impl Fly {
         self.surface.set_alpha(alpha);
         if super::test_mode() {
             let window = frame_of(&self.surface);
-            let mp = m as f64 / k;
-            let picture = [window[0] + mp, window[1] + mp, window[2] - 2.0 * mp, window[3] - 2.0 * mp];
+            let picture = [window[0] + pic[0] as f64 / k, window[1] + pic[1] as f64 / k, pic[2] as f64 / k, pic[3] as f64 / k];
             FLOWN.with(|f| f.borrow_mut().push(Frame { ms: e, window, picture, alpha }));
         }
     }
@@ -243,6 +256,31 @@ mod tests {
         assert_eq!(f.at(thumb::FLY_MS as f32), f.to);
         assert!(flight_of(Some([100.0, 50.0, 400.0, 250.0]), (800, 500), (1200.0, 700.0), (412, 258), k, true).is_none(), "Reduce motion: no flight");
         assert!(flight_of(None, (800, 500), (1200.0, 700.0), (412, 258), k, false).is_none(), "no area: no flight");
+    }
+
+    /// A card at half a point (its window where macOS put it, at 200 %): the flight lands on
+    /// its picture's own pixels, and the flying window, on whole points, holds the picture
+    /// exactly there, at 100, 200 and 300 %.
+    #[test]
+    fn the_landing_is_exact_on_a_card_at_half_a_point() {
+        let f = flight_of(Some([100.0, 50.0, 400.0, 250.0]), (800, 500), (1229.5, 700.5), (406, 264), 2.0, false).expect("a flight");
+        let (sx, sy) = thumb::slot(406, 264, 2.0);
+        let card = [2459 + sx, 1401 + sy];
+        assert_eq!([f.to[0] as i32, f.to[1] as i32], card);
+        assert_eq!(f.at(thumb::FLY_MS as f32), f.to);
+        for k in [1.0, 2.0, 3.0] {
+            let m = (thumb::FLY_M * k as f32).ceil() as i32;
+            for pic in [[card[0], card[1], 406, 264], [2459, 1401, 203, 132], [2460, 1402, 7, 5], [-301, -77, 99, 98]] {
+                let (win, at) = place(pic, m, k);
+                assert!(win.iter().all(|v| v.fract() == 0.0), "a window on whole points {win:?}");
+                // (where the picture lies on the screen, in pixels)
+                assert_eq!(((win[0] * k).round() as i32 + at[0], (win[1] * k).round() as i32 + at[1]), (pic[0], pic[1]), "at {k}");
+                assert_eq!((at[2], at[3]), (pic[2], pic[3]));
+                // (room for the shadow on every side, all within the window's buffer)
+                let (bw, bh) = ((win[2] * k).round() as i32, (win[3] * k).round() as i32);
+                assert!(at[0] >= m && at[1] >= m && at[0] + at[2] + m <= bw && at[1] + at[3] + m <= bh, "at {k}: {at:?} in {bw} x {bh}");
+            }
+        }
     }
 
     /// A picture shown smaller (a picture marked up again) starts at the size it was seen,
