@@ -95,6 +95,7 @@ extern "C" {
     pub fn CGEventGetIntegerValueField(e: Ref, field: u32) -> i64;
     pub fn CGEventSetIntegerValueField(e: Ref, field: u32, value: i64);
     pub static kCGColorSpaceSRGB: Ref;
+    pub static kCGColorSpaceExtendedSRGB: Ref;
     pub fn CGColorSpaceCreateWithName(name: Ref) -> Ref;
     pub fn CGColorSpaceRelease(s: Ref);
 

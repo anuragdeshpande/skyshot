@@ -409,6 +409,7 @@ pub(super) fn run(w: f64, p: &mut (impl hand::Pager + Area)) -> Option<Image> {
     std::thread::sleep(Duration::from_millis(120));
     // (the first picture says how many pixels the area has: it is the first one joined)
     let (pw, ph, first) = p.lens().shoot()?;
+    super::log(&format!("scroll: the area is looked at {}", p.lens().depth().words()));
     let (wu, hu) = (pw as usize, ph as usize);
     let scale = pw as f64 / w;
     p.set_first(first, scale);

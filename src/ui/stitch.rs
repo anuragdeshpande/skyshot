@@ -273,14 +273,16 @@ pub fn still_sides(prev: &[u8], cur: &[u8], w: usize, rows: usize, gap: usize) -
         }
     }
     let still: Vec<bool> = changed.iter().map(|n| *n as usize * 25 <= rows).collect();
-    // How far the still part reaches in from each edge.
+    // How far the still part reaches in from each edge. The columns that moved on the way
+    // count together, not each stretch alone: a scroll bar at the very edge is one stretch,
+    // while a gutter of line numbers moves in many narrow stretches with still columns
+    // between its digits (which alone would never end it), and is the page's.
     let reach = |cols: &mut dyn Iterator<Item = usize>| -> usize {
         let (mut reach, mut moving, mut n) = (0, 0, 0);
         for x in cols {
             n += 1;
             if still[x] {
                 reach = n;
-                moving = 0;
             } else {
                 moving += 1;
                 if moving > gap {
@@ -387,4 +389,50 @@ pub fn settled(a: &[u8], b: &[u8], w: usize) -> bool {
     let row = w * 4;
     let rows = a.len() / row;
     a.len() == b.len() && a.chunks_exact(row).zip(b.chunks_exact(row)).filter(|(p, q)| p != q).count() * 50 <= rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A picture `w` by `rows` whose pixel at (x, y) is `f(x, y)` (a grey).
+    fn pic(w: usize, rows: usize, f: impl Fn(usize, usize) -> u8) -> Vec<u8> {
+        let mut px = Vec::with_capacity(w * rows * 4);
+        for y in 0..rows {
+            for x in 0..w {
+                let v = f(x, y);
+                px.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        px
+    }
+
+    /// The page's own text, moving: a grey from where on the page it is.
+    fn text(x: usize, y: usize) -> u8 {
+        ((x as u32 * 7 + y as u32 * 131) % 251) as u8
+    }
+
+    #[test]
+    fn a_gutter_of_line_numbers_is_the_pages_and_a_sidebar_beside_a_scroll_bar_stands_still() {
+        let (w, rows, d, gap) = (400, 300, 40, 36);
+        // Line numbers at the left: a grey gutter 100 wide with four digits in it, each 12
+        // wide with 4 still columns between them (a still column between every two would
+        // alone never end a side), on lines 26 rows high; the page moves on by `d` rows.
+        let gutter = |x: usize, y: usize| {
+            if x >= 100 {
+                text(x, y)
+            } else if (10..74).contains(&x) && (x - 10) % 16 < 12 && y % 26 >= 8 && y % 26 < 18 && (x + y) % 3 != 0 {
+                60
+            } else {
+                238
+            }
+        };
+        let (a, b) = (pic(w, rows, gutter), pic(w, rows, |x, y| gutter(x, y + d)));
+        assert_eq!(still_sides(&a, &b, w, rows, gap).0, 0, "the gutter moves with the page");
+        // A sidebar 100 wide that stands still, with a scroll bar 14 wide at the very edge that
+        // moves: the sidebar is a side.
+        let side = |x: usize, y: usize, at: usize| if x < 14 { ((y + at) % 9) as u8 * 20 } else if x < 100 { 238 - (y % 50 == 0) as u8 * 100 } else { text(x, y + at) };
+        let (a, b) = (pic(w, rows, |x, y| side(x, y, 0)), pic(w, rows, |x, y| side(x, y, d)));
+        assert_eq!(still_sides(&a, &b, w, rows, gap).0, 100);
+    }
 }

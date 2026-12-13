@@ -156,14 +156,16 @@ fn shoot_image(filter: &AnyObject, cfg: &AnyObject) -> Option<Owned> {
 
 /// A rectangle of one screen (points) without the windows kept out of captures.
 fn capture_points_without(x: f64, y: f64, w: f64, h: f64, out: &[u32]) -> Option<(i32, i32, Vec<u8>)> {
-    let (filter, cfg, _) = filter_without(x, y, w, h, out)?;
+    let (filter, cfg, _) = filter_without(x, y, w, h, out, false)?;
     shoot(&filter, &cfg)
 }
 
 /// The filter and the settings that photograph a rectangle of one screen (points) without the
 /// windows `out`, and whether every one of them could be named (one not on the screen yet
 /// cannot be).
-fn filter_without(x: f64, y: f64, w: f64, h: f64, out: &[u32]) -> Option<(Retained<AnyObject>, Retained<AnyObject>, bool)> {
+/// `deep`: settings for a picture in more than eight bits a colour, as the screen holds it
+/// (see `Lens`); None where this macOS has none.
+fn filter_without(x: f64, y: f64, w: f64, h: f64, out: &[u32], deep: bool) -> Option<(Retained<AnyObject>, Retained<AnyObject>, bool)> {
     let screen = screen_at(x + w / 2.0, y + h / 2.0)?;
     let content = shareable()?;
     unsafe {
@@ -176,7 +178,15 @@ fn filter_without(x: f64, y: f64, w: f64, h: f64, out: &[u32]) -> Option<(Retain
         let all = skip.count() >= out.len();
         let filter: objc2::rc::Allocated<AnyObject> = msg_send![class!(SCContentFilter), alloc];
         let filter: Retained<AnyObject> = msg_send![filter, initWithDisplay: &*display, excludingWindows: &*skip];
-        let cfg: Retained<AnyObject> = msg_send![class!(SCStreamConfiguration), new];
+        let cfg: Retained<AnyObject> = if deep {
+            // (SCStreamConfigurationPresetCaptureHDRScreenshotLocalDisplay, macOS 15)
+            if !msg_send![class!(SCStreamConfiguration), respondsToSelector: objc2::sel!(streamConfigurationWithPreset:)] {
+                return None;
+            }
+            msg_send![class!(SCStreamConfiguration), streamConfigurationWithPreset: 2isize]
+        } else {
+            msg_send![class!(SCStreamConfiguration), new]
+        };
         let _: () = msg_send![&*cfg, setSourceRect: NSRect::new(NSPoint::new(x - screen.x, y - screen.y), NSSize::new(w, h))];
         let _: () = msg_send![&*cfg, setWidth: (w * screen.scale).round() as usize];
         let _: () = msg_send![&*cfg, setHeight: (h * screen.scale).round() as usize];
@@ -193,22 +203,47 @@ fn filter_without(x: f64, y: f64, w: f64, h: f64, out: &[u32]) -> Option<(Retain
 /// `capture_points`, it never gives a picture with one of those windows in it: off the main
 /// thread, where they cannot be hidden for a moment, no filter means no picture.
 ///
-/// It looks through a filter even when no window is kept out: every picture then comes the
-/// same way, in sRGB at eight bits as asked for. A picture of a rectangle as the screen shows
-/// it (`captureImageInRect`) comes in the screen's own colours and is turned into sRGB
-/// afterwards; in the first live trial on the Mac, Auto's pictures taken that way did not line
-/// up after the page had moved (while By hand's, through a filter for its control, did, over
-/// the same page): rows that moved may not come out the very same bytes, and the joining
-/// looks for the very same bytes.
+/// The pictures are joined where rows that moved are the very same bytes, so the same thing on
+/// the screen must come out the same wherever it lies. A picture asked for in eight bits a
+/// colour does not: macOS brings the screen down to eight bits with a pattern of steps 32
+/// pixels square that stays where it is on the screen (seen in the pictures of a live trial:
+/// most pixels of a grey page one step off, the same step at the same place of the screen
+/// whatever was there), so rows that moved by anything but 32 pixels never match again. So
+/// the lens asks for the picture as the screen holds it, in half floats (`Depth::Deep`), and
+/// brings it to eight bits itself, every pixel by itself; where that cannot be had, or does
+/// not look like the eight-bit picture, it takes the eight-bit one (`Depth::Plain`).
 pub struct Lens {
     rect: (f64, f64, f64, f64),
     out: Vec<u32>,
     made: Option<(Retained<AnyObject>, Retained<AnyObject>)>,
+    depth: Depth,
+}
+
+/// How a lens takes its pictures (see `Lens`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Depth {
+    /// Not yet known: the first picture is taken both ways.
+    Untried,
+    /// As the screen holds it, brought to eight bits here.
+    Deep,
+    /// In eight bits, as macOS gives it.
+    Plain,
+}
+
+impl Depth {
+    /// In words, for the log.
+    pub fn words(self) -> &'static str {
+        match self {
+            Depth::Untried => "not yet",
+            Depth::Deep => "as the screen holds it, brought to eight bits here",
+            Depth::Plain => "in eight bits as macOS gives it",
+        }
+    }
 }
 
 impl Lens {
     pub fn new(x: f64, y: f64, w: f64, h: f64) -> Lens {
-        Lens { rect: (x, y, w, h), out: Vec::new(), made: None }
+        Lens { rect: (x, y, w, h), out: Vec::new(), made: None, depth: Depth::Untried }
     }
 
     /// Whether pictures are taken through the filter kept (else, for now, as `capture_points`
@@ -217,21 +252,125 @@ impl Lens {
         self.made.is_some()
     }
 
+    /// How the pictures are taken.
+    pub fn depth(&self) -> Depth {
+        self.depth
+    }
+
     /// A picture of the rectangle, as `capture_points` gives it.
     pub fn shoot(&mut self) -> Option<(i32, i32, Vec<u8>)> {
         let (x, y, w, h) = self.rect;
         let out = kept_out();
         if self.made.is_none() || out != self.out {
             self.out = out.clone();
-            self.made = match filter_without(x, y, w, h, &out) {
-                Some((filter, cfg, true)) => Some((filter, cfg)),
+            let deep = self.depth != Depth::Plain;
+            match filter_without(x, y, w, h, &out, deep) {
+                Some((filter, cfg, true)) => self.made = Some((filter, cfg)),
                 // (not every window could be named: this one picture only)
-                Some((filter, cfg, false)) => return shoot(&filter, &cfg),
+                Some((filter, cfg, false)) => {
+                    self.made = None;
+                    return self.take(&filter, &cfg);
+                }
+                // (no deep settings on this macOS: eight bits from now on)
+                None if deep => {
+                    self.depth = Depth::Plain;
+                    return self.shoot();
+                }
                 None => return capture_points(x, y, w, h),
-            };
+            }
         }
-        let (filter, cfg) = self.made.as_ref()?;
-        shoot(filter, cfg)
+        let (filter, cfg) = self.made.clone()?;
+        self.take(&filter, &cfg)
+    }
+
+    /// One picture through `filter` and `cfg` (made for `self.depth`). The first deep one is
+    /// held against an eight-bit one of the same moment: kept only when it looks the same
+    /// but for those steps (the same colours, the same brightness), else eight bits from now
+    /// on.
+    fn take(&mut self, filter: &AnyObject, cfg: &AnyObject) -> Option<(i32, i32, Vec<u8>)> {
+        match self.depth {
+            Depth::Plain => shoot(filter, cfg),
+            Depth::Deep => to_bgra_exact(shoot_as_set(filter, cfg)?),
+            Depth::Untried => {
+                let deep = shoot_as_set(filter, cfg).and_then(to_bgra_exact);
+                let (x, y, w, h) = self.rect;
+                self.depth = Depth::Plain;
+                self.made = None;
+                let (pw, ph, plain) = {
+                    let (f, c, _) = filter_without(x, y, w, h, &self.out, false)?;
+                    let got = shoot(&f, &c)?;
+                    self.made = Some((f, c));
+                    got
+                };
+                if let Some((dw, dh, px)) = deep {
+                    if (dw, dh) == (pw, ph) && alike(&px, &plain) {
+                        self.depth = Depth::Deep;
+                        // (the deep settings again, kept)
+                        self.made = None;
+                        return Some((dw, dh, px));
+                    }
+                }
+                Some((pw, ph, plain))
+            }
+        }
+    }
+}
+
+/// Whether two pictures of the same moment are the same but for steps of eight-bit rounding:
+/// the mean difference of a colour, every 7th pixel, at most 2 of 255.
+fn alike(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() || a.is_empty() {
+        return false;
+    }
+    let (mut sum, mut n) = (0u64, 0u64);
+    for (p, q) in a.chunks_exact(4).zip(b.chunks_exact(4)).step_by(7) {
+        sum += (0..3).map(|c| p[c].abs_diff(q[c]) as u64).sum::<u64>();
+        n += 3;
+    }
+    sum <= 2 * n
+}
+
+/// Takes a picture through a filter and settings as they were made (the deep ones: no pixel
+/// format or colours of its own are asked for).
+fn shoot_as_set(filter: &AnyObject, cfg: &AnyObject) -> Option<Owned> {
+    let (tx, rx) = mpsc::channel::<Option<Owned>>();
+    let done = RcBlock::new(move |image: *mut c_void, _err: *mut AnyObject| {
+        let _ = tx.send(Owned::retain(image as Ref));
+    });
+    unsafe {
+        let _: () = msg_send![class!(SCScreenshotManager), captureImageWithFilter: filter, configuration: cfg, completionHandler: &*done];
+    }
+    rx.recv_timeout(Duration::from_secs(3)).ok()?
+}
+
+/// A picture of any depth to BGRA in sRGB, every pixel brought to eight bits by itself, the
+/// same everywhere (rounded, never stepped by a pattern): it is drawn into floats in sRGB
+/// first (as far beyond 0 to 1 as the screen goes), then each colour rounded.
+fn to_bgra_exact(held: Owned) -> Option<(i32, i32, Vec<u8>)> {
+    let image = held.0;
+    unsafe {
+        let (pw, ph) = (CGImageGetWidth(image), CGImageGetHeight(image));
+        let mut f = vec![0f32; pw.checked_mul(ph)?.checked_mul(4)?];
+        let space = CGColorSpaceCreateWithName(kCGColorSpaceExtendedSRGB);
+        if space.is_null() {
+            return None;
+        }
+        // (RGBA, 32-bit floats, premultiplied, in the machine's own order)
+        let ctx = CGBitmapContextCreate(f.as_mut_ptr() as *mut c_void, pw, ph, 32, pw * 16, space, 1 | (1 << 8) | (2 << 12));
+        CGColorSpaceRelease(space);
+        if ctx.is_null() {
+            return None;
+        }
+        CGContextSetBlendMode(ctx, 17 /* copy */);
+        CGContextDrawImage(ctx, NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(pw as f64, ph as f64)), image);
+        CGContextRelease(ctx);
+        drop(held);
+        let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        let mut px = Vec::with_capacity(pw * ph * 4);
+        for p in f.chunks_exact(4) {
+            px.extend_from_slice(&[byte(p[2]), byte(p[1]), byte(p[0]), 255]);
+        }
+        Some((pw as i32, ph as i32, px))
     }
 }
 
