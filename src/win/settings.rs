@@ -32,6 +32,9 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// The window is being dragged by its title (Windows' own move loop), and let go.
+const ENTER_MOVE: u32 = 0x0231;
+const EXIT_MOVE: u32 = 0x0232;
 /// A slow look at what may have changed outside (devices, an update check).
 const T_WATCH: usize = 2;
 /// A frame now and then while something is made ahead (`ui::settings::warming`).
@@ -58,6 +61,12 @@ struct Win {
     own_moving: bool,
     /// The live preview's window, once the Appearance tab was shown where there is room.
     side: Option<Side>,
+    /// The window is being dragged: the preview keeps its side and width and only goes with
+    /// it (worked out anew, for every pixel, it was made anew each time and flickered).
+    dragging: bool,
+    /// Let go where the preview belongs on the other side or at another width: it slides
+    /// back first, and comes out again there.
+    resit: bool,
     /// Frames at the screen's own rate, while something of either window moves.
     pace: Pace<super::overlay::Pacer>,
     /// Where and how solid the window was last shown: (x, y, alpha).
@@ -315,11 +324,23 @@ impl Win {
     /// Where it has no room, or no window, it is looked for again each time this is called
     /// for another tab or another place of the window.
     fn render_side(&mut self) {
-        let want = setlive::LIVE_HERE && self.view.tab == LOOK_TAB;
-        let place = side_place(self.hwnd, self.x, self.s);
-        // (made anew where the window was moved to another side's room)
-        if self.side.as_ref().map(|sd| sd.made_at != (self.x, self.y) && place != Some((sd.right, sd.w))).unwrap_or(false) {
-            self.side = None;
+        let mut want = setlive::LIVE_HERE && self.view.tab == LOOK_TAB;
+        let mut place = side_place(self.hwnd, self.x, self.s);
+        if let Some(sd) = self.side.as_ref() {
+            let kept = Some((sd.right, sd.w));
+            if self.dragging || self.resit {
+                // (while dragged it goes with the window as it is; once let go somewhere it
+                // belongs elsewhere, it slides back on its own side before that)
+                place = kept;
+            } else if place != kept && sd.shown {
+                self.resit = true;
+                place = kept;
+            } else if place != kept {
+                self.side = None;
+            }
+        }
+        if self.resit {
+            want = false;
         }
         let hover = self.view.hover.and_then(crate::ui::settings::opt_of);
         let (s, hh, x, y, lw_main, fade) = (self.s, crate::ui::settings::shown_height(&self.view, self.s), self.x, self.y, self.layer.w, anim::ease_out(self.shown));
@@ -377,6 +398,14 @@ impl Win {
                     ShowWindow(side.hwnd, SW_HIDE);
                 }
             }
+        }
+        // (slid back for a new place: it is made there and slides out again at once)
+        if self.resit && !more {
+            self.resit = false;
+            self.side = None;
+            self.pace.side = false;
+            self.render_side();
+            return;
         }
         // (the preview at rest, and nothing left for the window to make ahead: its glass for
         // the other themes)
@@ -517,7 +546,7 @@ pub fn open(tab: Option<usize>) {
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
         let tab = tab.unwrap_or_else(|| LAST_TAB.with(|t| t.get())).min(TABS.len() - 1);
         let view = View { tab, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0, focus: None };
-        let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, last: Instant::now(), shown: 0.0, old: None, cross: 1.0, sliding: false, own_moving: false, side: None, pace: Pace::new(), put: None, warm: false, warm_timer: false };
+        let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, last: Instant::now(), shown: 0.0, old: None, cross: 1.0, sliding: false, own_moving: false, side: None, dragging: false, resit: false, pace: Pace::new(), put: None, warm: false, warm_timer: false };
         w.render();
         WIN.with(|c| *c.borrow_mut() = Some(w));
         SetTimer(hwnd, T_WATCH, 500, None);
@@ -787,6 +816,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 w.render_side();
                 Some(Act::None)
             }
+            ENTER_MOVE => {
+                w.dragging = true;
+                None
+            }
+            // (let go: the preview finds its place for where the window now stands)
+            EXIT_MOVE => {
+                w.dragging = false;
+                w.render_side();
+                None
+            }
             // Onto a screen of another scale: drawn anew at it, where Windows puts it.
             super::layer::WM_DPICHANGED | super::layer::WM_DPI_LATER => {
                 if let Some((s, layer, x, y)) = super::layer::rescaled(hwnd, wp, lp, w.s, size_at) {
@@ -966,7 +1005,7 @@ mod tests {
             let m = (M * s).round() as i32;
             let bd = super::super::layer::glass_behind(hwnd, x + m, y + m, (W * s) as i32, (H * s) as i32);
             let view = View { tab: 0, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0, focus: None };
-            let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, last: Instant::now(), shown: 1.0, old: None, cross: 1.0, sliding: false, own_moving: false, side: None, pace: Pace::new(), put: None, warm: false, warm_timer: false };
+            let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, last: Instant::now(), shown: 1.0, old: None, cross: 1.0, sliding: false, own_moving: false, side: None, dragging: false, resit: false, pace: Pace::new(), put: None, warm: false, warm_timer: false };
             w.render();
             WIN.with(|c| *c.borrow_mut() = Some(w));
             hwnd
