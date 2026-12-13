@@ -248,6 +248,12 @@ const PUSH: f32 = 0.28;
 const OPT_WAIT: f32 = 0.08;
 const FOLD: f32 = 0.14;
 const BACK_WAIT: f32 = 0.07;
+/// A tool's options following another tool's: the band stays open (the commands of the ring
+/// with tools stay stepped out) and its arc moves over to the new tool while the old choices
+/// fade out and the new ones in, over `SWAP`. On a tool that has no options the open ones stay
+/// for `LINGER` before they fold away, so that passing over it does not fold and unfold them. s.
+const SWAP: f32 = 0.14;
+const LINGER: f32 = 0.2;
 
 /// The ring that comes back after a drawn mark is put where it covers none of the mark: its
 /// disc is counted this much wider than the band of commands, and it stays this far from the
@@ -372,6 +378,9 @@ pub struct Opts {
     pub from: f32,
     pub span: f32,
     since: Option<Instant>,
+    /// They took another tool's place (`SWAP`): the arc as it was drawn then (from and to,
+    /// degrees), and since when it moves over from there.
+    was: Option<(f32, f32, Instant)>,
 }
 
 pub struct Ring {
@@ -386,9 +395,17 @@ pub struct Ring {
     /// Options just shut, still folding away: since when, and how far open they were (only
     /// drawn; the pointer no longer means them).
     gone: Option<(Opts, Instant, f32)>,
+    /// The options another tool's just took the place of (`SWAP`): only their choices are
+    /// still drawn, fading out on the arc as it moves over; since when.
+    faded: Option<(Opts, Instant)>,
+    /// A tool without options the pointer is on while another tool's are open, and since
+    /// when (`LINGER`).
+    lingers: Option<(usize, Instant)>,
     /// Since when it opens (None: it is there at once) and since when it closes.
     since: Option<Instant>,
     closing: Option<Instant>,
+    /// It closes because the capture leaves (`ring_leave`): within `overlay::LEAVE`.
+    leave: bool,
     /// The arc of tools (two rings), 0 shut to 1 open.
     sub: Glide,
     /// The highlight on the band of commands and on the tools: its angle and how much it shows.
@@ -445,6 +462,12 @@ pub struct Ring {
     /// The hub's glass as last drawn: a key of all it is drawn from, what lay under it, and
     /// the picture of it (`draw_ring`). Over the same, it is put back instead of drawn again.
     hub_kept: std::cell::RefCell<Option<(u64, R, Vec<u8>, Vec<u8>)>>,
+    /// The lit tiles (the one on the commands, on the tools, on the options) as last drawn,
+    /// each with a key of what it is drawn from, its box, and what lay under it: the same
+    /// tile over the same pixels is put back, not drawn again (its glow is four wide strokes).
+    tiles_kept: [std::cell::RefCell<Option<(u64, R, Vec<u8>, Vec<u8>)>>; 3],
+    /// How far the ring's box has reached at the most (units, `ring_extent`).
+    ext_kept: std::cell::Cell<f32>,
     /// The blurred picture under the ring, worked out once while what is under it stays as it
     /// is (by a key of the box, the marks, the selection, the theme and the scaling).
     /// (with what the glass takes from it, `glass::stats`, worked out once with it)
@@ -566,6 +589,27 @@ fn tile_path(cx: f32, cy: f32, r0: f32, r1: f32, a0: f32, a1: f32, gap: f32, c: 
     pb.finish()
 }
 
+/// An arc of glass that opens on a ring (the tools' arc, a ring of options), from r0 to r1
+/// (units) and a0 to a1 (degrees) round (cx, cy): the layers of its shadow and its own shape.
+/// The shadow is six soft layers, drawn only round the glass: the glass covers all of its
+/// inside, and a hole a pixel and a half in from its edge keeps the soft edge on the shadow.
+fn arc_shapes(cx: f32, cy: f32, sc: f32, r0: f32, r1: f32, a0: f32, a1: f32) -> (Vec<tiny_skia::Path>, Option<tiny_skia::Path>) {
+    let hole = tile_path(cx, cy, r0 * sc + 1.5, r1 * sc - 1.5, a0, a1, 3.0, (12.0 * sc - 1.5).max(0.0));
+    let layers = (1..=6)
+        .rev()
+        .filter_map(|k| {
+            let e = k as f32 * 2.0;
+            let path = tile_path(cx, cy + 9.0 * sc, (r0 - e * 0.4) * sc, (r1 + e) * sc, a0 - e * 0.25, a1 + e * 0.25, 0.0, (12.0 + e) * sc)?;
+            let Some(hole) = &hole else { return Some(path) };
+            let mut pb = tiny_skia::PathBuilder::new();
+            pb.push_path(&path);
+            pb.push_path(hole);
+            pb.finish()
+        })
+        .collect();
+    (layers, tile_path(cx, cy, r0 * sc, r1 * sc, a0, a1, 0.0, 12.0 * sc))
+}
+
 /// A fast angle (degrees, -180 to 180) of the point (x, y) from the origin: within a few
 /// hundredths of a degree, cheap enough for every pixel of the ring.
 fn fast_angle(y: f32, x: f32) -> f32 {
@@ -639,6 +683,8 @@ impl Ring {
     pub(super) fn count_rest(&mut self) {
         self.opts = None;
         self.gone = None;
+        self.faded = None;
+        self.lingers = None;
         self.dwell = None;
         self.rested = None;
         self.hover = None;
@@ -712,6 +758,24 @@ impl Ring {
     /// following another tool's unfold at once, as they always did).
     fn open_arc(&mut self, mut new: Opts, anim: bool) {
         let chips = new.cmd.is_some();
+        // A tool's options in place of another tool's: the band stays as far open as it is,
+        // its arc moves over from where it is drawn now, and the choices cross-fade (`SWAP`).
+        let swap = self.opts.as_ref().filter(|o| !chips && o.cmd.is_none() && o.parent.is_some() && new.parent.is_some() && o.parent != new.parent).and_then(|o| Some((o, self.opt_q().filter(|q| *q > 0.0)?)));
+        if let Some((old, q)) = swap {
+            let now = crate::ui::anim::now();
+            if anim {
+                new.was = self.opt_arc(old, q).map(|(a0, a1, _)| (a0, a1, now));
+                new.since = old.since;
+                self.faded = Some((old.clone(), now));
+            } else {
+                new.since = None;
+            }
+            self.opts = Some(new);
+            self.dwell = None;
+            self.lingers = None;
+            self.arcs_settle(anim);
+            return;
+        }
         if self.opts.as_ref().map(|o| o.parent != new.parent || o.cmd != new.cmd).unwrap_or(false) {
             self.shut_opts(anim);
         }
@@ -786,6 +850,12 @@ impl Ring {
         self.opts.as_ref().map(|o| o.since.map(|s| (crate::ui::anim::since(s).as_secs_f32() / SUB).clamp(0.0, 1.0)).unwrap_or(1.0))
     }
 
+    /// How far the open options have taken another tool's place, 0 to 1 (1: they are in
+    /// their own place, as always but for `SWAP` after they followed another tool's).
+    fn swap_q(&self) -> f32 {
+        self.opts.as_ref().and_then(|o| o.was).map(|(_, _, at)| (crate::ui::anim::since(at).as_secs_f32() / SWAP).clamp(0.0, 1.0)).unwrap_or(1.0)
+    }
+
     /// The options that fold away, and how far open they still are.
     fn gone_q(&self) -> Option<(&Opts, f32)> {
         self.gone.as_ref().map(|(o, at, q)| (o, q * (1.0 - crate::ui::anim::since(at).as_secs_f32() / FOLD).clamp(0.0, 1.0)))
@@ -798,8 +868,13 @@ impl Ring {
     fn opt_arc(&self, o: &Opts, q: f32) -> Option<(f32, f32, f32)> {
         let (c0, c1) = self.radii_of(o.cmd.is_some());
         let k = pop(q).min(1.04);
-        let a0 = o.from - 7.0 + (o.mid - o.span / 2.0 - (o.from - 7.0)) * k;
-        let a1 = o.from + 7.0 + (o.mid + o.span / 2.0 - (o.from + 7.0)) * k;
+        let mut a0 = o.from - 7.0 + (o.mid - o.span / 2.0 - (o.from - 7.0)) * k;
+        let mut a1 = o.from + 7.0 + (o.mid + o.span / 2.0 - (o.from + 7.0)) * k;
+        // (moving over from another tool's place, `SWAP`)
+        if let Some((w0, w1, at)) = o.was {
+            let t = crate::ui::anim::ease_in_out(crate::ui::anim::since(at).as_secs_f32() / SWAP);
+            (a0, a1) = (w0 + (a0 - w0) * t, w1 + (a1 - w1) * t);
+        }
         let mut r1 = c1 - 12.0 * (1.0 - ease_out(q / 0.67));
         if self.kind == Kind::One {
             // (the same gap to the commands as the tools keep when nothing is open)
@@ -847,6 +922,8 @@ impl Ring {
     fn shut_opts(&mut self, anim: bool) -> Option<Opts> {
         let q = self.opt_q();
         let o = self.opts.take()?;
+        self.faded = None;
+        self.lingers = None;
         self.gone = match (anim, q) {
             (true, Some(q)) if q > 0.0 => Some((o.clone(), crate::ui::anim::now(), q)),
             _ => None,
@@ -895,6 +972,9 @@ impl Ring {
             || self.opts.as_ref().and_then(|o| o.since).map(|s| crate::ui::anim::since(s).as_secs_f32() < SUB + 0.05).unwrap_or(false)
             || self.dwell.is_some()
             || self.gone.is_some()
+            || self.faded.is_some()
+            || self.lingers.is_some()
+            || self.swap_q() < 1.0
             || [&self.rim, &self.rim_on, &self.push, &self.band].iter().any(|g| g.busy())
             || self.said.borrow().1.map(|s| crate::ui::anim::since(s).as_secs_f32() < 0.2).unwrap_or(false)
     }
@@ -1091,6 +1171,15 @@ impl Ring {
     /// wherever the options open or shut, not only when the pointer moves: a click or a rest on
     /// a tool opens them with the hand still.)
     fn step_out(&mut self, anim: bool) {
+        // (the choices another tool's took the place of have faded)
+        if self.faded.as_ref().map(|(_, at)| !anim || crate::ui::anim::since(at).as_secs_f32() >= SWAP).unwrap_or(false) {
+            self.faded = None;
+        }
+        if self.swap_q() >= 1.0 {
+            if let Some(o) = self.opts.as_mut() {
+                o.was = None;
+            }
+        }
         // (options that have folded away are forgotten)
         if self.gone.as_ref().map(|(_, at, _)| !anim || crate::ui::anim::since(at).as_secs_f32() >= FOLD).unwrap_or(false) {
             self.gone = None;
@@ -1117,6 +1206,8 @@ impl Ring {
     /// For the tests: forgets the pictures kept of it, so that it is drawn afresh.
     #[cfg(test)]
     pub fn forget_kept(&self) {
+        self.tiles_kept.iter().for_each(|k| *k.borrow_mut() = None);
+        *self.hub_kept.borrow_mut() = None;
         self.kept.iter().for_each(|k| *k.borrow_mut() = None);
         self.kept_last.iter().for_each(|k| k.set(0));
     }
@@ -1327,6 +1418,9 @@ impl Overlay {
             // (with less motion it still dissolves in, for 130 ms)
             since: self.animate.then(crate::ui::anim::now),
             closing: None,
+            leave: false,
+            faded: None,
+            lingers: None,
             sub: Glide::at(0.0),
             wedge: Glide::at(0.0),
             wedge_on: Glide::at(0.0),
@@ -1355,6 +1449,8 @@ impl Overlay {
             said: std::cell::RefCell::new((String::new(), None)),
             words: std::cell::RefCell::new(Vec::new()),
             hub_kept: std::cell::RefCell::new(None),
+            tiles_kept: Default::default(),
+            ext_kept: std::cell::Cell::new(0.0),
             under: std::cell::RefCell::new(None),
             was: std::cell::RefCell::new(std::rc::Rc::new(Vec::new())),
             kept: Default::default(),
@@ -1448,6 +1544,24 @@ impl Overlay {
             let parent = (tool != Tool::None).then(|| tool.idx());
             self.open_opts(tool, style, parent);
         }
+    }
+
+    /// The capture is leaving (`Overlay::leave`): the ring goes back the way it came, a little
+    /// faster than it closes otherwise, what stands open on it folding away with it.
+    pub(super) fn ring_leave(&mut self) {
+        let Some(r) = self.ring.as_mut() else { return };
+        r.hover = None;
+        r.dwell = None;
+        r.lingers = None;
+        r.shut_opts(true);
+        r.arcs_settle(true);
+        for g in [&mut r.wedge_on, &mut r.twedge_on, &mut r.rim_on, &mut r.focus] {
+            g.go(0.0, 0.08, true);
+        }
+        if r.closing.is_none() {
+            r.closing = Some(crate::ui::anim::now());
+        }
+        r.leave = true;
     }
 
     /// Closes the ring (it fades out when animated).
@@ -1557,7 +1671,7 @@ impl Overlay {
         // (one ring: the commands step out first, the options follow into the room; less of a
         // wait when the commands are part of the way out already)
         let wait = if r.kind == Kind::One { OPT_WAIT * (1.0 - r.push.val()).clamp(0.0, 1.0) } else { 0.0 };
-        let opts = Opts { tool, style, parent, cmd: None, owner: 0, sticky: false, segs, mid, from, span, since: anim.then(|| crate::ui::anim::now() + std::time::Duration::from_secs_f32(wait)) };
+        let opts = Opts { tool, style, parent, cmd: None, owner: 0, sticky: false, segs, mid, from, span, since: anim.then(|| crate::ui::anim::now() + std::time::Duration::from_secs_f32(wait)), was: None };
         if let Some(r) = self.ring.as_mut() {
             // (options of another tool still open fold away meanwhile)
             r.open_arc(opts, anim);
@@ -1627,7 +1741,7 @@ impl Overlay {
             let (start, at, segs) = lay(&deg);
             let wait = if r.kind == Kind::One { OPT_WAIT * (1.0 - r.push.val()).clamp(0.0, 1.0) } else { 0.0 };
             let all = at - start;
-            let opts = Opts { tool: Tool::None, style: 0, parent: None, cmd: Some(cmd), owner: i, sticky, segs, mid: start + all / 2.0, from: base, span: all + 1.0, since: anim.then(|| crate::ui::anim::now() + std::time::Duration::from_secs_f32(wait)) };
+            let opts = Opts { tool: Tool::None, style: 0, parent: None, cmd: Some(cmd), owner: i, sticky, segs, mid: start + all / 2.0, from: base, span: all + 1.0, since: anim.then(|| crate::ui::anim::now() + std::time::Duration::from_secs_f32(wait)), was: None };
             r.open_arc(opts, anim);
         }
         r.dwell = None;
@@ -1815,14 +1929,34 @@ impl Overlay {
                 }
             }
         }
-        // Moving off a tool's options (to another tool or a command) shuts them.
+        // From a tool whose options are open to another tool: one that has options takes the
+        // band over at once (`SWAP`: it stays open, and with the ring with tools the commands
+        // stay stepped out); on one that has none the open ones stay a moment (`LINGER`).
+        let (mut swap, mut linger) = (None, false);
+        match (r.hover, r.opts.as_ref()) {
+            (Some(Slot::Tool(k)), Some(o)) if o.cmd.is_none() && o.parent.is_some() && o.parent != Some(k) => {
+                if want_tool(Tool::ALL[k]) && r.rested != Some(k) {
+                    swap = Some(k);
+                } else if anim {
+                    match r.lingers {
+                        Some((lk, at)) if lk == k => linger = crate::ui::anim::since(at).as_secs_f32() < LINGER,
+                        _ => {
+                            r.lingers = Some((k, now));
+                            linger = true;
+                        }
+                    }
+                }
+            }
+            _ => r.lingers = None,
+        }
+        // Moving off a tool's options (to a tool without any, or to a command) shuts them.
         let keep_opts = match (r.hover, r.opts.as_ref()) {
             (_, None) => true,
             (Some(Slot::Opt(_)), _) => true,
             // (the seconds go when the pointer leaves for the middle, unless a click or the
             // key opened them)
             (None, Some(o)) => o.cmd.is_none() || o.sticky,
-            (Some(Slot::Tool(k)), Some(o)) => o.parent == Some(k),
+            (Some(Slot::Tool(k)), Some(o)) => o.parent == Some(k) || swap.is_some() || linger,
             // (the seconds stay only while their own command is pointed at)
             (Some(Slot::Act(i)), Some(o)) if o.cmd.is_some() => i == o.owner,
             // (one ring: the commands stand outside the options and stay usable; the options
@@ -1894,10 +2028,18 @@ impl Overlay {
             }
         }
         r.rim_on.go(if pointed && r.closing.is_none() { 1.0 } else { 0.0 }, 0.14, anim);
+        if let Some(k) = swap {
+            let t = Tool::ALL[k];
+            self.open_opts(t, t.style(), Some(k));
+        }
     }
 
     /// A tool's options open once the pointer has rested on it (`tick` calls this).
     fn ring_dwell(&mut self) {
+        let Some(r) = self.ring.as_ref() else { return };
+        if r.lingers.map(|(_, at)| crate::ui::anim::since(at).as_secs_f32() >= LINGER).unwrap_or(false) {
+            self.ring_pick(crate::ui::anim::now());
+        }
         let Some(r) = self.ring.as_ref() else { return };
         let Some((k, at)) = r.dwell else { return };
         if k >= 2000 {
@@ -2369,11 +2511,23 @@ impl Overlay {
         Some((x, y, (y + h / 2) < dot.1 as i32))
     }
 
+    /// How far the open ring reaches from its middle now, in units: the commands (stepped out
+    /// or not) or what stands open outside them.
+    #[cfg(test)]
+    pub fn ring_reach(&self) -> Option<f32> {
+        self.ring.as_ref().map(|r| r.reach())
+    }
+
     /// What the ring covers, for repainting.
     pub fn ring_extent(&self) -> Option<R> {
         let r = self.ring.as_ref()?;
         let g = r.g();
-        let reach = r.reach().max(if r.kind == Kind::Two { g.b1 } else { g.a1 }) + 44.0;
+        // (it grows with what opens on the ring and does not shrink again while this ring is
+        // open: a smaller box when the options had folded away meant the blurred picture under
+        // the ring, and with it every band, worked out anew in that one frame, the slowest of
+        // a fold; and the glass changed a trace with it)
+        let reach = (r.reach().max(if r.kind == Kind::Two { g.b1 } else { g.a1 }) + 44.0).max(r.ext_kept.get());
+        r.ext_kept.set(reach);
         let m = (reach * self.ui()).ceil() as i32;
         Some(R { l: r.cx - m, t: r.cy - m, r: r.cx + m, b: r.cy + m })
     }
@@ -2449,7 +2603,8 @@ impl Overlay {
         let quick = r.quick && !reduced;
         let p = match (reduced, r.closing) {
             (true, _) => OPEN + 1.0,
-            (false, Some(c)) => (if quick { OPEN } else { r.opened().min(OPEN) } - crate::ui::anim::since(c).as_secs_f32() * 1.8).max(0.0),
+            // (leaving with the capture: all the way back a moment before the window is gone)
+            (false, Some(c)) => (if quick { OPEN } else { r.opened().min(OPEN) } - crate::ui::anim::since(c).as_secs_f32() * if r.leave { OPEN / (super::LEAVE * 0.9) } else { 1.8 }).max(0.0),
             (false, None) if quick => OPEN + 1.0,
             (false, None) => r.opened(),
         };
@@ -2704,60 +2859,64 @@ impl Overlay {
                 opt_sets.push((o, q, arc, true));
             }
         }
-        let arc_glass = |pm: &mut PixmapMut, r0: f32, r1: f32, a0: f32, a1: f32, o: f32| {
-            // (its shadow, six soft layers, drawn only round the glass: the glass covers all of
-            // its inside, and a hole a pixel and a half in from its edge keeps the soft edge on
-            // the shadow; `glass::shade` lays the six down in one pass)
-            let hole = tile_path(cx, cy, r0 * sc + 1.5, r1 * sc - 1.5, a0, a1, 3.0, (12.0 * sc - 1.5).max(0.0));
-            let layers: Vec<tiny_skia::Path> = (1..=6)
-                .rev()
-                .filter_map(|k| {
-                    let e = k as f32 * 2.0;
-                    let path = tile_path(cx, cy + 9.0 * sc, (r0 - e * 0.4) * sc, (r1 + e) * sc, a0 - e * 0.25, a1 + e * 0.25, 0.0, (12.0 + e) * sc)?;
-                    let Some(hole) = &hole else { return Some(path) };
-                    let mut pb = tiny_skia::PathBuilder::new();
-                    pb.push_path(&path);
-                    pb.push_path(hole);
-                    pb.finish()
-                })
-                .collect();
-            glass::shade(pm, &layers, (6.0 * o) as u8);
-            if let Some(path) = tile_path(cx, cy, r0 * sc, r1 * sc, a0, a1, 0.0, 12.0 * sc) {
-                glass::fill_lit_with(pm, bdl, &path, bx, by, thin, thin, sc, 168, Some((cy - r1 * sc, 2.0 * r1 * sc, sheen_a)));
-                stroke(pm, &path, layer(), hair, 1.0);
+        // The arcs of glass to draw now, each with its shadow: the tools' arc first, then the
+        // options. All their shapes are worked out at once (`glass::covers`) and then laid
+        // down one arc after the other, shadow and glass in one pass (`glass::shade_lit`).
+        let mut arcs: Vec<(f32, f32, f32, f32, f32)> = Vec::new();
+        let arc_first = tool_arc.filter(|_| !look.halo && have < 2);
+        if let Some((a0, a1, r1)) = arc_first {
+            arcs.push((g.b0, r1, a0, a1, (sub / 0.3).clamp(0.0, 1.0)));
+        }
+        if have < 3 {
+            for (o, _, (a0, a1, r1), _) in &opt_sets {
+                arcs.push((r.radii_of(o.cmd.is_some()).0, *r1, *a0, *a1, 1.0));
+            }
+        }
+        let shapes: Vec<(Vec<tiny_skia::Path>, Option<tiny_skia::Path>)> = arcs.iter().map(|(r0, r1, a0, a1, _)| arc_shapes(cx, cy, sc, *r0, *r1, *a0, *a1)).collect();
+        let covers = match bdl {
+            Some(_) if shapes.iter().all(|s| s.1.is_some()) => glass::covers(w, h, &shapes.iter().filter_map(|(l, p)| Some((l.as_slice(), p.as_ref()?))).collect::<Vec<_>>()),
+            _ => Vec::new(),
+        };
+        let arc_glass = |pm: &mut PixmapMut, n: usize| {
+            let ((layers, path), (_, r1, _, _, o)) = (&shapes[n], arcs[n]);
+            match (path, bdl, covers.get(n)) {
+                (Some(path), Some(bd), Some(cover)) => {
+                    glass::shade_lit(pm, cover, (6.0 * o) as u8, bd, bx, by, thin, thin, sc, 168, Some((cy - r1 * sc, 2.0 * r1 * sc, sheen_a)));
+                    stroke(pm, path, layer(), hair, 1.0);
+                }
+                _ => {
+                    glass::shade(pm, layers, (6.0 * o) as u8);
+                    if let Some(path) = path {
+                        glass::fill_lit_with(pm, bdl, path, bx, by, thin, thin, sc, 168, Some((cy - r1 * sc, 2.0 * r1 * sc, sheen_a)));
+                        stroke(pm, path, layer(), hair, 1.0);
+                    }
+                }
             }
         };
-        if let Some((a0, a1, r1)) = tool_arc {
-            if !look.halo && have < 2 {
-                arc_glass(pm, g.b0, r1, a0, a1, (sub / 0.3).clamp(0.0, 1.0));
-                // (kept too, as the bands are: once it has stayed for two frames, and only once
-                // it is all the way open; a picture of it on the way is never put back)
-                if !glint && sub >= 1.0 {
-                    keep(pm, &mut same, 1);
-                }
+        if arc_first.is_some() {
+            arc_glass(pm, 0);
+            // (kept too, as the bands are: once it has stayed for two frames, and only once
+            // it is all the way open; a picture of it on the way is never put back)
+            if !glint && sub >= 1.0 {
+                keep(pm, &mut same, 1);
             }
         }
         if have < 3 && !opt_sets.is_empty() {
-            for (o, _, (a0, a1, r1), _) in &opt_sets {
-                let (c0, _) = r.radii_of(o.cmd.is_some());
-                arc_glass(pm, c0, *r1, *a0, *a1, 1.0);
+            for n in arc_first.iter().count()..arcs.len() {
+                arc_glass(pm, n);
             }
             // (only once nothing in them moves any more: none folding away, the open ones all
             // the way open)
-            if !glint && r.gone.is_none() && r.opt_q().map(|q| q >= 1.0).unwrap_or(true) {
+            if !glint && r.gone.is_none() && r.swap_q() >= 1.0 && r.opt_q().map(|q| q >= 1.0).unwrap_or(true) {
                 keep(pm, &mut same, 2);
             }
         }
         // The lit command: on glass a tile with a glow that glides from one to the next; with
         // the halo look every command has its own outline, and the lit one fills and glows.
-        let tile_lit = |pm: &mut PixmapMut, r0: f32, r1: f32, a0: f32, a1: f32, on: f32, danger: bool, gradient: bool| {
-            if on <= 0.01 {
-                return;
-            }
+        let tile_draw = |pm: &mut PixmapMut, path: &tiny_skia::Path, r0: f32, r1: f32, on: f32, danger: bool, gradient: bool| {
             let (hl, edge, kk) = lit_colors(danger);
-            let Some(path) = tile_path(cx, cy, (r0 + 3.0) * sc, (r1 - 3.0) * sc, a0, a1, 3.0 * sc, 8.0 * sc) else { return };
             for (wd, a) in [(12.0, 5.0), (8.0, 9.0), (5.0, 14.0), (3.0, 22.0)] {
-                stroke(pm, &path, hl, (a * on) as u8, wd * sc);
+                stroke(pm, path, hl, (a * on) as u8, wd * sc);
             }
             if gradient {
                 let stops = vec![tiny_skia::GradientStop::new(r0 / r1, col(hl, (0.12 * 255.0 * on * kk) as u8)), tiny_skia::GradientStop::new(1.0, col(hl, (0.42 * 255.0 * on * kk) as u8))];
@@ -2765,12 +2924,45 @@ impl Overlay {
                     let mut pt = tiny_skia::Paint::default();
                     pt.anti_alias = true;
                     pt.shader = sh;
-                    pm.fill_path(&path, &pt, tiny_skia::FillRule::Winding, id, None);
+                    pm.fill_path(path, &pt, tiny_skia::FillRule::Winding, id, None);
                 }
             } else {
-                fill(pm, &path, hl, (0.3 * 255.0 * on * kk) as u8);
+                fill(pm, path, hl, (0.3 * 255.0 * on * kk) as u8);
             }
-            stroke(pm, &path, edge, (0.65 * 255.0 * on) as u8, 1.0);
+            stroke(pm, path, edge, (0.65 * 255.0 * on) as u8, 1.0);
+        };
+        // (`slot`: which of the kept tiles it is, `tiles_kept`; none for the halo look's)
+        let tile_lit = |pm: &mut PixmapMut, r0: f32, r1: f32, a0: f32, a1: f32, on: f32, danger: bool, gradient: bool, slot: Option<usize>| {
+            if on <= 0.01 {
+                return;
+            }
+            let Some(path) = tile_path(cx, cy, (r0 + 3.0) * sc, (r1 - 3.0) * sc, a0, a1, 3.0 * sc, 8.0 * sc) else { return };
+            let Some(slot) = slot else { return tile_draw(pm, &path, r0, r1, on, danger, gradient) };
+            // (all it can touch: its glow is 6 units wide on each side of its outline)
+            let (b, e) = (path.bounds(), 6.0 * sc + 3.0);
+            let tb = R { l: ((b.left() - e).floor() as i32).clamp(0, w), t: ((b.top() - e).floor() as i32).clamp(0, h), r: ((b.right() + e).ceil() as i32).clamp(0, w), b: ((b.bottom() + e).ceil() as i32).clamp(0, h) };
+            let tkey = {
+                use std::hash::{Hash, Hasher};
+                let mut hs = std::collections::hash_map::DefaultHasher::new();
+                ([r0, r1, a0, a1, on, cx, cy, sc].map(f32::to_bits), danger, gradient, theme(), lit_colors(danger).0).hash(&mut hs);
+                hs.finish()
+            };
+            let under = snapshot(pm, tb);
+            let mut kept = r.tiles_kept[slot].borrow_mut();
+            match kept.as_ref() {
+                Some((k, kb, was, pic)) if *k == tkey && *kb == tb && *was == under => {
+                    let trow = (tb.w() * 4) as usize;
+                    let data = pm.data_mut();
+                    for (i, y) in (tb.t..tb.b).enumerate() {
+                        let a = ((y * w + tb.l) * 4) as usize;
+                        data[a..a + trow].copy_from_slice(&pic[i * trow..(i + 1) * trow]);
+                    }
+                }
+                _ => {
+                    tile_draw(pm, &path, r0, r1, on, danger, gradient);
+                    *kept = Some((tkey, tb, under, snapshot(pm, tb)));
+                }
+            }
         };
         let vis = (p / 0.16).clamp(0.0, 1.0);
         // (the seconds of a red command are red as it is, and it stays lit while they are
@@ -2795,7 +2987,7 @@ impl Overlay {
                     stroke(pm, &path, layer(), (la(46) as f32 * k) as u8, 1.0);
                 }
                 if lit {
-                    tile_lit(pm, g.a0, g.a1, a - sec / 2.0, a + sec / 2.0, vis, red(r.acts[i]), false);
+                    tile_lit(pm, g.a0, g.a1, a - sec / 2.0, a + sec / 2.0, vis, red(r.acts[i]), false, None);
                 }
             }
             if r.kind == Kind::One || tool_arc.is_some() {
@@ -2811,20 +3003,20 @@ impl Overlay {
                     }
                     let lit = r.hover == Some(Slot::Tool(k)) || r.opts.as_ref().map(|o| o.parent == Some(k)).unwrap_or(false);
                     if lit {
-                        tile_lit(pm, g.b0, g.b1, a - g.tstep / 2.0, a + g.tstep / 2.0, vis * tk, false, false);
+                        tile_lit(pm, g.b0, g.b1, a - g.tstep / 2.0, a + g.tstep / 2.0, vis * tk, false, false, None);
                     }
                 }
             }
         } else {
-            tile_lit(pm, g.a0, g.a1, r.wedge.val() - sec / 2.0, r.wedge.val() + sec / 2.0, r.wedge_on.val() * vis, danger, true);
+            tile_lit(pm, g.a0, g.a1, r.wedge.val() - sec / 2.0, r.wedge.val() + sec / 2.0, r.wedge_on.val() * vis, danger, true, Some(0));
             let tw_on = r.twedge_on.val() * vis * if r.kind == Kind::Two { (sub / 0.4).clamp(0.0, 1.0) } else { 1.0 };
-            tile_lit(pm, g.b0, g.b1, r.twedge.val() - g.tstep / 2.0, r.twedge.val() + g.tstep / 2.0, tw_on, false, true);
+            tile_lit(pm, g.b0, g.b1, r.twedge.val() - g.tstep / 2.0, r.twedge.val() + g.tstep / 2.0, tw_on, false, true, Some(1));
         }
         if let (Some((o, q, _, true)), Some(Slot::Opt(j))) = (opt_sets.last(), r.hover) {
             if let Some((b, a0, a1)) = o.segs.get(j) {
                 if *b != Btn::Slider && *q > 0.6 {
                     let (c0, c1) = r.radii_of(o.cmd.is_some());
-                    tile_lit(pm, c0, c1, *a0, *a1, 1.0, o.cmd.map(red).unwrap_or(false), !look.halo);
+                    tile_lit(pm, c0, c1, *a0, *a1, 1.0, o.cmd.map(red).unwrap_or(false), !look.halo, Some(2));
                 }
             }
         }
@@ -2933,17 +3125,33 @@ impl Overlay {
             }
         }
         // The options: the variants, the colours as dots, the size as an arc with a knob.
-        for (o, q, (_, _, r1), live) in &opt_sets {
+        // (after a `SWAP` the new choices fade in and the old ones out, both riding the arc as
+        // it moves over: each lies as far along the arc as drawn now as it does along its
+        // own, so none of them is ever off the glass; `ride` is the arc's middle now and how
+        // much longer or shorter than their own arc it is)
+        let swap_q = r.swap_q();
+        let rides = |o: &Opts, arc: &(f32, f32, f32)| Some(((arc.0 + arc.1) / 2.0, (arc.1 - arc.0) / o.span.max(1.0)));
+        let mut shown: Vec<(&Opts, f32, f32, bool, f32, Option<(f32, f32)>)> = Vec::new();
+        if let (Some((old, _)), Some((_, q, arc, true))) = (r.faded.as_ref().filter(|_| swap_q < 1.0), opt_sets.last()) {
+            shown.push((old, *q, arc.2, false, 1.0 - swap_q, rides(old, arc)));
+        }
+        for (o, q, arc, live) in &opt_sets {
+            let own = *live && o.was.is_some();
+            shown.push((*o, *q, arc.2, *live, if own { swap_q } else { 1.0 }, if own { rides(o, arc) } else { None }));
+        }
+        for (o, q, r1, live, part, ride) in &shown {
             let (c0, c1) = r.radii_of(o.cmd.is_some());
             let rm = (c0 + c1) / 2.0;
             // (with graduated sizes: a tool's options on the compact ring are the smallest
             // step, its seconds a step under the commands)
             let os = if o.cmd.is_some() { g.sd } else { g.so };
             for (j, (b, a0, a1)) in o.segs.iter().enumerate() {
-                let l = r.opt_part(j, *q, *r1);
+                let l = r.opt_part(j, *q, *r1) * part;
                 if l < 0.05 {
                     continue;
                 }
+                let along = |a: f32| ride.map(|(mid, k)| mid + (a - o.mid) * k).unwrap_or(a);
+                let (a0, a1) = (&along(*a0), &along(*a1));
                 let lit = *live && r.hover == Some(Slot::Opt(j));
                 let (x, y) = place((a0 + a1) / 2.0, rm, l, false);
                 let s = (0.4 + 0.6 * pop(l)) * os;
@@ -3609,5 +3817,66 @@ mod tests {
         assert_eq!(turn(-170.0, 170.0), -20.0);
         assert_eq!(turn(0.0, 90.0), 90.0);
     }
-}
 
+    /// Two arcs worked out together and each laid down in one pass, shadow and glass
+    /// (`glass::covers`, `glass::shade_lit`), are the shadow and then the glass laid down one
+    /// after the other, as they were drawn before: over 600 frames of a fold (the arc of
+    /// tools narrowing and drawing in, a ring of options outside it folding back, both
+    /// turning), at two sizes, not one value of one pixel differs.
+    #[test]
+    fn arcs_laid_down_in_one_pass_are_the_arcs_as_they_were_drawn() {
+        // (the theme is everyone's: no test changes it meanwhile)
+        let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (w, h) = (1500u32, 1200u32);
+        let mut page = tiny_skia::Pixmap::new(w, h).unwrap();
+        for (i, q) in page.data_mut().chunks_exact_mut(4).enumerate() {
+            let (x, y) = (i as u32 % w, i as u32 / w);
+            q.copy_from_slice(&[(x * 3 % 251) as u8, (y * 5 % 241) as u8, ((x + y) * 2 % 239) as u8, 255]);
+        }
+        let bd = glass::backdrop(page.data(), w as usize, h as usize, 60, 40, 1380, 1120).unwrap();
+        let st = glass::stats(&bd);
+        let (mut worst, mut differ, mut frames) = (0i32, 0usize, 0);
+        for (sc, cx, cy) in [(3.0f32, 760.3f32, 640.6f32), (1.25, 700.0, 600.0)] {
+            for k in 0..300 {
+                let q = 1.0 - k as f32 / 299.0;
+                // (the arc of tools, then the options outside it: both as `draw_ring` shapes them)
+                let span = 16.0 + (125.0 - 16.0) * pop(q).min(1.04);
+                let mid = -90.0 + k as f32 * 1.2;
+                let shapes = [(138.0, 182.0 - 14.0 * (1.0 - ease_out(q / 0.67)), mid - span / 2.0, mid + span / 2.0, (q / 0.3).clamp(0.0, 1.0)), (188.0, 228.0 - 12.0 * (1.0 - ease_out(q / 0.67)), mid - 7.0 - 60.0 * q, mid + 7.0 + 75.0 * q, 1.0)];
+                // (some tests go through the themes without holding the lock, and the glass
+                // takes its colour from the theme: a frame that differs is drawn once more,
+                // and a real difference is there again)
+                let draw = || {
+                    let (mut a, mut b) = (page.clone(), page.clone());
+                    let made: Vec<_> = shapes.iter().map(|(r0, r1, a0, a1, _)| arc_shapes(cx, cy, sc, *r0, *r1, *a0, *a1)).collect();
+                    let covers = glass::covers(w as i32, h as i32, &made.iter().map(|(l, p)| (l.as_slice(), p.as_ref().unwrap())).collect::<Vec<_>>());
+                    for (n, (_, r1, _, _, o)) in shapes.iter().enumerate() {
+                        let (layers, path) = (&made[n].0, made[n].1.as_ref().unwrap());
+                        let sheen = Some((cy - r1 * sc, 2.0 * r1 * sc, 12));
+                        glass::shade_lit(&mut a.as_mut(), &covers[n], (6.0 * o) as u8, (&bd, st), 60.0, 40.0, 60.0 * sc, 60.0 * sc, sc, 168, sheen);
+                        glass::shade(&mut b.as_mut(), layers, (6.0 * o) as u8);
+                        glass::fill_lit_with(&mut b.as_mut(), Some((&bd, st)), path, 60.0, 40.0, 60.0 * sc, 60.0 * sc, sc, 168, sheen);
+                    }
+                    (a, b)
+                };
+                let (mut a, mut b) = draw();
+                for _ in 0..3 {
+                    if a.data() == b.data() {
+                        break;
+                    }
+                    (a, b) = draw();
+                }
+                assert!(a.data() != page.data(), "something was drawn");
+                frames += 1;
+                for (p, q) in a.data().iter().zip(b.data()) {
+                    let d = (*p as i32 - *q as i32).abs();
+                    if d > 0 {
+                        differ += 1;
+                        worst = worst.max(d);
+                    }
+                }
+            }
+        }
+        assert_eq!((frames, differ, worst), (600, 0, 0), "frames, values that differ, by how much at the most");
+    }
+}
