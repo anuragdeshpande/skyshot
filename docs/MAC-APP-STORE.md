@@ -1,8 +1,9 @@
 # Skyshot in the Mac App Store: plan
 
-Status: agreed with the owner on 13 Dec 2026, after 2.5.0 shipped. Step 1 (a trial sandbox
-build, nothing submitted) is with the Mac session. Nothing goes to Apple without the owner's
-word in chat.
+Status: agreed with the owner on 13 Dec 2026, after 2.5.0 shipped. Step 1 is done: the
+sandboxed trial (`--features appstore`, mac/bundle-appstore.sh, "Skyshot Store Trial.app") ran on
+the owner's Mac on 13 Dec 2026 (f09732d); its results are below. Nothing was sent to Apple, and
+nothing goes there without the owner's word in chat.
 
 ## Why, and what stays as it is
 
@@ -40,8 +41,11 @@ Bundle ID: `com.zoranmod.skyshot`, as today.
    - `com.apple.security.assets.pictures.read-write`: the default folder in Pictures.
    - `com.apple.security.network.client` and `com.apple.security.network.server`: Devices
      (LAN). Also `NSLocalNetworkUsageDescription` and `NSBonjourServices` in Info.plist.
+   - `com.apple.security.print`: without it the sandbox sees no printers (found in the trial).
    - Screen recording works in the sandbox through the system permission (ScreenCaptureKit);
      the permission texts in Info.plist say plainly why.
+   - Devices uses UDP broadcast and TCP, not Bonjour, so `NSBonjourServices` is not needed.
+     The Local Network prompt still needs a real check with the PC.
 2. What the sandbox takes away, and how the app says so instead of failing:
    - **Whole page, Auto**: scrolling for the user needs Accessibility (synthetic scroll
      events), which a sandboxed app can't get. **By hand** stays and becomes Whole page's only
@@ -70,6 +74,45 @@ Bundle ID: `com.zoranmod.skyshot`, as today.
 - Export compliance: Devices uses standard encryption between the user's own computers. Answer
   Apple's questions from that, and set `ITSAppUsesNonExemptEncryption` to match.
 - Age rating 4+, category Productivity (second: Photo & Video).
+
+## Trial results (13 Dec 2026)
+
+**Works in the sandbox:**
+- hotkeys, and every capture kind including Delay and the quick captures;
+- MP4, a delayed MP4, GIF and Trim;
+- the card flight and Mark up from the card;
+- pins;
+- the clipboard history and its Vision search;
+- text recognition and sounds;
+- Settings, presets and the live preview, and the welcome without Accessibility;
+- the login item (SMAppService);
+- Pictures as the default folder, and a picked folder kept across relaunches (a bookmark);
+- Devices between two copies.
+
+**Works differently:**
+- a click in the history copies instead of pasting;
+- Whole page is By hand only;
+- a pinch on a pin works only while Skyshot is active;
+- About says "Updated by the App Store".
+
+**Blockers before a real submission:**
+1. By hand uses event taps for its click, Enter and Esc, and those need Accessibility. It must
+   take its own Done and Cancel clicks and keys as a non-activating key panel, while the page
+   still scrolls under the pointer.
+2. Add `com.apple.security.print`. Printing worked once it was added.
+3. An App Store id for the "Open Store" chip. Until then the chip is hidden.
+4. Reveal in Finder and System Settings links should go through NSWorkspace, not /usr/bin/open.
+5. With the real bundle id, the GitHub copy and the store copy share hotkeys if both run. The
+   store build's welcome says so.
+
+**Not yet checked:**
+- the overlay above full-screen apps;
+- dragging from the card;
+- the Local Network prompt with the PC;
+- a picked folder outside Pictures.
+
+**Estimate:** about 1 day of Mac code. Then about 1 day of signing and packaging once the
+owner is enrolled. Then Apple's review, 1 to 3 days.
 
 ## Review: what Apple looks at most
 
