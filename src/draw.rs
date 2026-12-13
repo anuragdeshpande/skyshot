@@ -1347,7 +1347,8 @@ pub enum Icon {
     Stopwatch,
     /// A camera: takes the picture now (the first of Delay capture's choices).
     Camera,
-    /// A mouse with its wheel: a whole page scrolled by hand.
+    /// A hand with a finger out and a small arrow down: a whole page scrolled by hand. (It
+    /// keeps the name of what it first showed, a mouse with its wheel.)
     Wheel,
     /// A picture lying on a larger ground: Backdrop.
     Backdrop,
@@ -1916,21 +1917,25 @@ pub fn draw_icon_turned(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: 
             }
         }
         Icon::Wheel => {
-            // A mouse with its wheel, and beside it the way the page is moved: down.
-            pb.move_to(4.0, 7.3);
-            pb.cubic_to(4.0, 5.2, 5.7, 3.5, 7.75, 3.5);
-            pb.cubic_to(9.8, 3.5, 11.5, 5.2, 11.5, 7.3);
-            pb.line_to(11.5, 12.7);
-            pb.cubic_to(11.5, 14.8, 9.8, 16.5, 7.75, 16.5);
-            pb.cubic_to(5.7, 16.5, 4.0, 14.8, 4.0, 12.7);
-            pb.close();
-            pb.move_to(7.75, 6.3);
-            pb.line_to(7.75, 8.7);
-            pb.move_to(15.2, 6.2);
-            pb.line_to(15.2, 13.6);
-            pb.move_to(13.2, 11.6);
-            pb.line_to(15.2, 13.6);
-            pb.line_to(17.2, 11.6);
+            // A hand with its first finger out, and beside it the way it moves the page:
+            // down. (It was a mouse with its wheel, which at this size was a pill with a dot.)
+            pb.move_to(5.9, 12.7);
+            pb.line_to(5.9, 5.0);
+            pb.cubic_to(5.9, 3.0, 8.5, 3.0, 8.5, 5.0);
+            pb.line_to(8.5, 9.0);
+            pb.cubic_to(10.3, 8.7, 11.4, 9.6, 11.4, 11.2);
+            pb.line_to(11.4, 13.1);
+            pb.cubic_to(11.4, 15.1, 10.1, 16.5, 8.4, 16.5);
+            pb.line_to(7.9, 16.5);
+            pb.cubic_to(6.4, 16.5, 5.4, 15.9, 4.7, 14.7);
+            pb.line_to(3.4, 12.5);
+            pb.cubic_to(2.9, 11.5, 4.2, 10.7, 4.9, 11.6);
+            pb.line_to(5.9, 12.9);
+            pb.move_to(15.7, 6.6);
+            pb.line_to(15.7, 13.6);
+            pb.move_to(14.1, 12.0);
+            pb.line_to(15.7, 13.6);
+            pb.line_to(17.3, 12.0);
         }
         Icon::Camera => {
             pb.move_to(3.5, 7.2);

@@ -212,7 +212,7 @@ pub mod names {
 }
 
 /// The tooltip of "Now" under Delay capture, and under Record and GIF.
-pub const NOW_RETAKE: &str = "Retake now";
+pub const NOW_RETAKE: &str = "Capture now";
 pub const NOW_START: &str = "Start now";
 
 /// The least a button of the toolbar or of its row measures to press, in the screen's own
@@ -258,7 +258,7 @@ impl Btn {
             Btn::Pin => "Pin: stays above the windows (Ctrl+F)",
             Btn::Record => "Record video (Ctrl+R)",
             Btn::Gif => "Record GIF (Ctrl+G)",
-            Btn::Delay => "Delay capture: choose the seconds (Ctrl+D)",
+            Btn::Delay => "Delay capture: saves and copies after 3, 5 or 10 s (Ctrl+D)",
             Btn::Now => "Now",
             Btn::Secs(3) => "In 3 seconds",
             Btn::Secs(5) => "In 5 seconds",
@@ -418,7 +418,8 @@ pub fn chip_units(b: Btn) -> f32 {
 /// The face of a chip of the command `cmd`, the same on the toolbar's row and on the rings: its
 /// icon, the word beside or under it (none: the icon stands alone, and the tooltip or the
 /// ring's middle names it) and how large the icon is beside a word, in units. "Now" and Auto
-/// are what a plain click on the command does, so they wear its own icon and no word.
+/// are what a plain click on the command does, so they wear its own icon and no word; "By
+/// hand" is a hand, and no word either.
 pub fn chip_face(b: Btn, cmd: Option<Btn>) -> (Icon, String, f32) {
     match b {
         Btn::Secs(n) => (Icon::Stopwatch, format!("{n} s"), 13.0),
@@ -431,7 +432,8 @@ pub fn chip_face(b: Btn, cmd: Option<Btn>) -> (Icon, String, f32) {
             String::new(),
             20.0,
         ),
-        Btn::ByHand => (Icon::Wheel, "By hand".to_string(), 15.0),
+        // (a hand and no word, as Auto: its name shows under the pointer)
+        Btn::ByHand => (Icon::Wheel, String::new(), 20.0),
         // (the margin in use, or the one that would be: `backdrop::Choice::last`)
         Btn::BackPad => (Icon::Margin, backdrop::PADS[backdrop::Choice::last().pad as usize].to_string(), 15.0),
         _ => (Icon::Scroll, String::new(), 20.0),
@@ -685,7 +687,8 @@ pub enum Action {
     /// begun, and the system makes the screen live and shows it (ui/count.rs).
     Count,
     /// "Now" under Delay capture: the system takes the screen again at once and gives the new
-    /// picture to `Overlay::retake`; the area and the marks stay.
+    /// picture to `Overlay::retake_with`; the area and the marks stay, and the capture then
+    /// finishes by itself, as at zero of a countdown (saved, copied, the overlay goes).
     Retake,
 }
 
@@ -2931,8 +2934,7 @@ impl Overlay {
                 // (no shorter than their words need at their least size)
                 let least = |units: f32| self.ux(k * units).max(self.px(CHIP_LEAST * units));
                 let len = match b {
-                    Btn::Now | Btn::Auto => bs,
-                    Btn::ByHand => least(76.0),
+                    Btn::Now | Btn::Auto | Btn::ByHand => bs,
                     Btn::Back(_) => cw,
                     Btn::BackPad => least(82.0),
                     _ => least(52.0),

@@ -6152,8 +6152,7 @@ fn every_countdown_look_draws_its_frames() {
                 assert!(o.count_shot(Some(other_shot())));
                 o.count_age(300.0);
                 let (back, buf) = pane_of(&o);
-                // (Big bang's picture has room for its shock line, which runs out past the menu)
-                assert!(if style == count::Style::Bang { back.w() >= big.w() } else { back.w() == big.w() } && shown_and_red(&buf).0 > 1000, "{what}: the menu grows back");
+                assert!(back.w() == big.w() && shown_and_red(&buf).0 > 1000, "{what}: the menu grows back");
                 assert!(o.count_veil() > 0.99);
             }
         }
@@ -6379,9 +6378,9 @@ fn countdown_frame_time() {
                 };
                 let (m1, w1) = time(&mut o, 0.0, 760.0);
                 let (m2, w2) = time(&mut o, 800.0, 2600.0);
-                // (the last second, with its beats, its tremble and the number punched in)
+                // (the last second, with its kick and its tremble)
                 let (m3, w3) = time(&mut o, 1960.0, 2860.0);
-                // (and the return over the new picture: Big bang's flash, shock line and sparks)
+                // (and the return over the new picture, with Big bang's shock line)
                 o.count_age(3001.0);
                 assert!(o.count_shot(Some(Shot { x: 0, y: 0, w, h, px: o.shot.px.clone() })));
                 let (m4, w4) = time(&mut o, 0.0, 690.0);
@@ -6510,8 +6509,8 @@ fn whole_page_opens_auto_and_by_hand_and_a_plain_click_scrolls_by_itself() {
         // (each word fits its chip beside its icon)
         for (b, r) in &row.items {
             let (_, word, size) = chip_face(*b, Some(Btn::Scroll));
-            // (Auto is Whole page's own icon alone, a button as any; "By hand" keeps its word)
-            assert_eq!(word.is_empty(), *b == Btn::Auto);
+            // (Auto is Whole page's own icon alone, a button as any; "By hand" a hand alone)
+            assert!(word.is_empty(), "{b:?} has a word");
             let tw = if word.is_empty() { 0 } else { 4 + crate::text::measure(&word, crate::text::Font::Small, o.scale).0 };
             assert!(size as i32 + tw + 8 <= r.w(), "{b:?}: {tw} in {}", r.w());
             assert!(!o.tip(*b).is_empty());
@@ -6690,15 +6689,15 @@ fn every_name_of_the_toolbar_and_its_rows_is_one_line_at_every_size() {
 // ---------------------------------------------------------------- after the first live trial of 2.5.0
 
 /// "Now" is the command's own icon and no word (a camera under Delay capture), Auto is Whole
-/// page's own icon; the seconds keep their numbers and "By hand" its words. Each still has
-/// its name under the pointer.
+/// page's own icon, "By hand" a hand; the seconds keep their numbers. Each still has its name
+/// under the pointer.
 #[test]
 fn now_and_auto_are_icons_alone_and_the_rest_keep_their_words() {
     assert!(chip_face(Btn::Now, Some(Btn::Delay)) == (Icon::Camera, String::new(), 20.0));
     assert!(chip_face(Btn::Now, Some(Btn::Record)).0 == Icon::Video);
     assert!(chip_face(Btn::Now, Some(Btn::Gif)).0 == Icon::Gif);
     assert!(chip_face(Btn::Auto, Some(Btn::Scroll)) == (Icon::Scroll, String::new(), 20.0));
-    assert_eq!(chip_face(Btn::ByHand, Some(Btn::Scroll)).1, "By hand");
+    assert!(chip_face(Btn::ByHand, Some(Btn::Scroll)) == (Icon::Wheel, String::new(), 20.0));
     for n in count::SECS {
         assert!(chip_face(Btn::Secs(n), Some(Btn::Gif)) == (Icon::Stopwatch, format!("{n} s"), 13.0));
     }
@@ -7400,7 +7399,7 @@ fn now_says_retake_or_start() {
     if !DELAYS {
         return;
     }
-    assert_eq!((NOW_RETAKE, NOW_START), ("Retake now", "Start now"));
+    assert_eq!((NOW_RETAKE, NOW_START), ("Capture now", "Start now"));
     for (cmd, want) in [(Btn::Delay, NOW_RETAKE), (Btn::Record, NOW_START), (Btn::Gif, NOW_START)] {
         let mut o = ov();
         let p = spot(&o, cmd);
@@ -7448,7 +7447,8 @@ fn the_words_of_the_choices_fit_their_tiles_at_the_smallest_menu() {
                         o.open_ring(700, 330);
                         o.ring_secs(*cmd, true);
                         let laid = o.chip_layout();
-                        assert!(!laid.is_empty() || *cmd != Btn::Scroll, "{what}: no words under {cmd:?}");
+                        // (Whole page's two are icons alone: no word to fit)
+                        assert!(laid.is_empty() || *cmd != Btn::Scroll, "{what}: a word under {cmd:?}");
                         for (b, (a0, a1, c0, c1), pts) in laid {
                             for (x, y) in pts {
                                 let d = x.hypot(y);
