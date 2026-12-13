@@ -1321,6 +1321,8 @@ fn the_round_menu_has_the_same_palette_and_a_colour_from_it_starts_the_tool() {
 
 #[test]
 fn the_palette_fades_away_when_it_closes_and_only_with_frames() {
+    // (two frames are compared pixel for pixel: no other test may switch the theme meanwhile)
+    let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut o = palette_at(1.0);
     let open = o.palette_parts().unwrap().rect;
     o.key_down(Key::Esc, false, false);
