@@ -133,6 +133,97 @@ pub fn open(video: bool) {
     }
 }
 
+/// Opens the overlay on a picture captured earlier, to mark it up again (ui/laid.rs): it lies
+/// over the screen, in the middle of the visible part of the screen the pointer is on (without
+/// the menu bar and the Dock), selected, with the menu open on it. False when it did not open;
+/// nothing is said then (`try_open_picture` says why, for the one who asked to say it).
+pub fn open_picture(img: output::Image) -> bool {
+    try_open_picture(img).is_ok()
+}
+
+/// Whether the overlay can open now: not while it is open, nor while a recording or a page is
+/// being taken, nor without leave to see the screen. Asked before whatever opens it steps
+/// aside, so that a refusal changes nothing on the screen (src/mac/markup.rs).
+pub fn can_open() -> Result<(), super::markup::Refused> {
+    use super::markup::Refused;
+    if is_open() || super::rec::active() || super::scroll::active() {
+        return Err(Refused::Busy);
+    }
+    // (no question of its own here, unlike a capture: the one who asked says it, once)
+    if !capture::allowed() {
+        return Err(Refused::NotAllowed);
+    }
+    Ok(())
+}
+
+/// The same as `open_picture`, and when it did not open: why, and the picture back, untouched,
+/// for whatever it came from to keep (the history, a card, a pin: each stays for another try).
+/// Says nothing itself. The place it is laid in is not an area the user chose: it is never kept
+/// as the last area nor as the last capture (`close`, `remember_shot`).
+pub fn try_open_picture(img: output::Image) -> Result<(), (super::markup::Refused, output::Image)> {
+    use super::markup::Refused;
+    if img.w == 0 || img.h == 0 {
+        return Err((Refused::Empty, img));
+    }
+    if let Err(why) = can_open() {
+        return Err((why, img));
+    }
+    crate::ui::anim::set_reduced(super::settings::reduce_motion());
+    let cfg = config::get();
+    // The screen the pointer is on, as it is (never with the pointer drawn in it: it was on the
+    // window the picture came from, not on what is to be marked up).
+    let (mx, my) = capture::mouse();
+    let Some(screen) = capture::screen_at(mx, my) else { return Err((Refused::Screen, img)) };
+    let Some((w, h, px)) = capture::capture_points(screen.x, screen.y, screen.w, screen.h) else { return Err((Refused::Screen, img)) };
+    let shot = Shot { x: 0, y: 0, w, h, px };
+    let screen = Screen { scale: w as f64 / screen.w, ..screen };
+    let k = screen.scale;
+    output::PNG_SCALE.store((k * 100.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
+    let bounds = R { l: 0, t: 0, r: shot.w, b: shot.h };
+    // (the visible part of that screen, in the shot's pixels: the picture lies in its middle)
+    let (vx, vy, vw, vh) = screen.visible;
+    let px_of = |v: f64| (v * k).round() as i32;
+    let area = R { l: px_of(vx - screen.x), t: px_of(vy - screen.y), r: px_of(vx + vw - screen.x), b: px_of(vy + vh - screen.y) };
+    let Some(mut surface) = Surface::new(Kind::Overlay, screen.x, screen.y, screen.w, screen.h, k, LEVEL_OVERLAY, true, true) else { return Err((Refused::Window, img)) };
+    let wins = windows_on_screen(&screen, surface.number(), bounds);
+    let scale = k as f32;
+    let mut ov = Overlay::with_picture(shot, img, area, scale, wins, vec![bounds], cfg.arrow_color, cfg.arrow_width.clamp(1.0, crate::ui::overlay::SIZE_MAX));
+    ov.animate = true;
+    ov.compose(&mut surface.buf, bounds);
+    ov.prev_ext = ov.extent();
+    let before: Option<Retained<AnyObject>> = unsafe {
+        let ws: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
+        msg_send![&*ws, frontmostApplication]
+    };
+    let cross = cross_cursor(scale);
+    OV.with(|o| *o.borrow_mut() = Some(Host { surface, ov, screen, wheel: 0.0, before, cross, dropper: None, ticking: false, held: false }));
+    OV.with(|o| {
+        if let Some(h) = o.borrow_mut().as_mut() {
+            h.surface.show(true);
+            h.set_cursor();
+            // (the menu opens on the picture at once: its frames start now)
+            if h.ov.animating() && !h.ticking {
+                super::start_timer(super::Timer::OverlayFrame, 0.015);
+                h.ticking = true;
+            }
+        }
+    });
+    super::log(&format!("overlay: opened on a picture to mark it up, laid at {:?}", OV.with(|o| o.borrow().as_ref().and_then(|h| h.ov.sel))));
+    Ok(())
+}
+
+/// The app the keyboard goes back to when the overlay closes, when that is not the one that
+/// was in front as it opened: the history's own window had the keyboard then, and it is gone.
+pub fn give_keys_back_to(app: Option<Retained<AnyObject>>) {
+    OV.with(|o| {
+        if let Ok(mut g) = o.try_borrow_mut() {
+            if let (Some(h), Some(app)) = (g.as_mut(), app) {
+                h.before = Some(app);
+            }
+        }
+    });
+}
+
 /// The selection cursor (see `cross_pixmap`) as the system's cursor.
 fn cross_cursor(scale: f32) -> Option<Retained<AnyObject>> {
     let pix = cross_pixmap(scale)?;
@@ -397,7 +488,8 @@ fn close() -> Option<Host> {
     // (a text reading still under way belongs to this picture, not to the next)
     OCR_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     super::stop_timer(super::Timer::OverlayFrame);
-    let (color, width, rect) = (host.ov.color, host.ov.width, host.ov.sel.map(|s| [s.l, s.t, s.r, s.b]));
+    // (the place of a picture marked up again is not an area the user chose: `open_picture`)
+    let (color, width, rect) = (host.ov.color, host.ov.width, host.ov.sel.filter(|_| host.ov.laid.is_none()).map(|s| [s.l, s.t, s.r, s.b]));
     config::update(|c| {
         c.arrow_color = color;
         c.arrow_width = width;
@@ -835,7 +927,8 @@ fn remember_shot() {
     let Some((rect, display)) = OV.with(|o| {
         let g = o.try_borrow().ok()?;
         let h = g.as_ref()?;
-        let s = h.ov.sel?;
+        // (nor is the place of a picture marked up again: "Repeat last area" never takes it)
+        let s = h.ov.sel.filter(|_| h.ov.laid.is_none())?;
         Some(([s.l, s.t, s.r, s.b], h.screen.id))
     }) else {
         return;
@@ -1061,6 +1154,17 @@ pub fn test_draws() -> (usize, f32, f32) {
 /// For the live test: closes the overlay as Esc does.
 pub fn test_close() {
     perform(Action::Close);
+}
+
+/// For the live test of Mark up: where the picture marked up lies (left, top, right, bottom in
+/// the screen's pixels), its own size, and whether it is the selection.
+pub fn test_laid() -> Option<([i32; 4], (u32, u32), bool)> {
+    OV.with(|o| {
+        let g = o.borrow();
+        let h = g.as_ref()?;
+        let p = h.ov.laid.as_ref()?;
+        Some(([p.rect.l, p.rect.t, p.rect.r, p.rect.b], (p.full.w, p.full.h), h.ov.sel == Some(p.rect)))
+    })
 }
 
 /// For the scroll test: the window of the app called `owner` whose title has `title` in it

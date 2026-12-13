@@ -97,6 +97,44 @@ pub fn read(img: Image) -> Read {
     }
 }
 
+extern "C" {
+    /// Sets the calling thread's quality of service (what macOS gives it of the processor).
+    fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
+}
+
+/// The lowest quality of service: work nobody waits for, done when nothing else wants the
+/// processor (QOS_CLASS_BACKGROUND).
+const QOS_BACKGROUND: u32 = 0x09;
+
+/// The words on a picture (its PNG), in reading order with a space between them, for the
+/// search of the history's window (src/history.rs `read_pictures`): empty when it holds none,
+/// None when it could not be read. The same recognition as `read`, on a thread of its own that
+/// macOS runs only while nothing else wants the processor. What was read is told to nobody but
+/// the caller: not to a log, not to a file.
+#[cfg_attr(test, allow(dead_code))]
+pub fn read_quietly(png: &[u8]) -> Option<String> {
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            // SAFETY: a quality of service macOS knows, for the calling thread itself.
+            unsafe {
+                pthread_set_qos_class_self_np(QOS_BACKGROUND, 0);
+            }
+            // (Vision's objects let go of here, picture by picture, not at the end of the pass)
+            objc2::rc::autoreleasepool(|_| {
+                let img = crate::output::decode_png(png).filter(|i| i.w > 0 && i.h > 0)?;
+                match read(img) {
+                    Read::Words(words) => Some(Words::arrange(words).all()),
+                    Read::Nothing => Some(String::new()),
+                    Read::Unavailable => None,
+                }
+            })
+        })
+        .join()
+        .ok()
+        .flatten()
+    })
+}
+
 /// The words of a line (split at white space), with where each begins (in bytes).
 fn split_words(line: &str) -> Vec<(usize, &str)> {
     let mut out = Vec::new();

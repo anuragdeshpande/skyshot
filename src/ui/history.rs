@@ -134,14 +134,15 @@ const FOOT_H: f32 = 56.0;
 pub const PINS: bool = true;
 
 /// Whether this system opens a picture of the history in the capture overlay to mark it up
-/// again (ui/laid.rs; src/win/overlay.rs `open_picture`). Where it does not yet, the rows have
-/// no "Mark up" and a right click on a picture copies it, as on a text.
-pub const MARK_UP: bool = cfg!(windows);
+/// again (ui/laid.rs; src/win/overlay.rs `open_picture`, src/mac/overlay.rs
+/// `try_open_picture`). Where it does not, the rows have no "Mark up" and a right click on a
+/// picture copies it, as on a text.
+pub const MARK_UP: bool = cfg!(any(windows, target_os = "macos"));
 
 /// Whether this system's window has the search field, and reads the words on the pictures for
-/// it (src/history.rs `read_pictures`; the window's keys: src/win/history.rs). Where it does
-/// not yet, the window is as it was.
-pub const SEARCH: bool = cfg!(windows);
+/// it (src/history.rs `read_pictures`; the window's keys: src/win/history.rs,
+/// src/mac/history.rs). Where it does not, the window is as it was.
+pub const SEARCH: bool = cfg!(any(windows, target_os = "macos"));
 
 /// What the empty search field says it finds. Not "pictures": one too large to read (see
 /// src/history.rs `MAX_READ_PIXELS`) has no words, and so has one whose words could not be read.
@@ -503,7 +504,7 @@ pub fn showing(picture: bool) -> bool {
 
 /// The entries the list shows: those of the kinds whose pill is on, newest first. (A window
 /// with the search field asks `Found::shown`.)
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 pub fn shown() -> Vec<Entry> {
     crate::history::entries().into_iter().filter(|e| showing(e.is_image())).collect()
 }

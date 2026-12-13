@@ -2,7 +2,8 @@
 //! stays above the other windows, where it was taken, and never takes the keyboard nor brings
 //! Skyshot forward. Dragged, it moves; the wheel or a pinch makes it larger or smaller about
 //! the pointer; a double click or the middle button closes it; its buttons copy it, save it and
-//! close it.
+//! close it. Its pen (Mark up) opens the picture in the capture overlay (markup.rs): the pin
+//! steps aside meanwhile and goes once the overlay is open.
 
 use super::capture;
 use super::surface::{Ev, Kind, Surface, LEVEL_FLOAT, NONACTIVATING};
@@ -67,6 +68,8 @@ enum Act {
     Send,
     /// Skyshot's print window opens on it; it stays pinned.
     Print,
+    /// Opened in the capture overlay to be marked up; the pin goes once it is open.
+    MarkUp,
 }
 
 /// Where the pointer is (points); a test puts it somewhere of its own instead.
@@ -465,6 +468,24 @@ fn close(id: u32) {
     }
 }
 
+/// Mark up from a pin: it steps aside (out of the screen the overlay is opened over), the
+/// overlay opens on a copy of its picture, and once that is open the pin goes. When it does not
+/// open, or cannot now (asked first, so nothing even flickers), the pin is back exactly as it
+/// was: its picture, its place, its size. The reason comes back, to be said once.
+fn mark_up(id: u32) -> Result<(), super::markup::Refused> {
+    use super::markup::Refused;
+    super::overlay::can_open()?;
+    let Some(img) = PINS.with(|p| p.try_borrow().ok()?.iter().find(|x| x.id == id).map(|x| x.img.clone())) else { return Err(Refused::Empty) };
+    let with = |f: &dyn Fn(&Surface)| {
+        PINS.with(|p| {
+            if let Some(x) = p.borrow().iter().find(|x| x.id == id) {
+                f(&x.surface);
+            }
+        })
+    };
+    super::markup::mark_up(img, || with(&super::markup::step_aside), super::overlay::try_open_picture, || close(id), |_| with(&|s| super::markup::step_back(s, false, false)))
+}
+
 fn perform(id: u32, act: Act) {
     // (with the density it was taken at: the PNG says it, whatever the last capture was)
     let copy = || {
@@ -478,6 +499,11 @@ fn perform(id: u32, act: Act) {
     match act {
         Act::None => {}
         Act::Close => close(id),
+        Act::MarkUp => {
+            if let Err(why) = mark_up(id) {
+                crate::notify("Skyshot", why.words());
+            }
+        }
         Act::Print => {
             let Some((img, _)) = copy() else { return };
             // (a freeform area on white)
@@ -675,8 +701,7 @@ pub fn event(id: u32, ev: Ev) {
                     Some(Item::Close) => Act::Close,
                     Some(Item::Send) => Act::Send,
                     Some(Item::Print) => Act::Print,
-                    // (not on the Mac yet: `ui::pin::MARK_UP` is off here, so there is no such button)
-                    Some(Item::MarkUp) => Act::None,
+                    Some(Item::MarkUp) => Act::MarkUp,
                     None => Act::None,
                 }
             }
@@ -971,5 +996,26 @@ pub fn test_last(save: Option<&std::path::Path>) -> Option<(bool, f64, f64, u32,
 pub fn test_copy_save(copy: bool) {
     if let Some(id) = PINS.with(|p| p.borrow().last().map(|x| x.id)) {
         perform(id, if copy { Act::Copy } else { Act::Save });
+    }
+}
+
+/// For the live tests (markup.rs): a click on the pen of the last picture pinned. False when
+/// none is pinned.
+pub fn test_mark_up() -> bool {
+    let Some(id) = PINS.with(|p| p.borrow().last().map(|p| p.id)) else { return false };
+    perform(id, Act::MarkUp);
+    true
+}
+
+/// For the live tests: whether the last picture pinned is on the screen now.
+pub fn test_shown() -> bool {
+    PINS.with(|p| p.borrow().last().map(|p| unsafe { objc2::msg_send![&*p.surface.win, isVisible] }).unwrap_or(false))
+}
+
+/// For the live tests: every pinned picture closes.
+pub fn close_all() {
+    let ids: Vec<u32> = PINS.with(|p| p.borrow().iter().map(|p| p.id).collect());
+    for id in ids {
+        close(id);
     }
 }

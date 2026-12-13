@@ -6,6 +6,7 @@ pub mod devices;
 pub mod ffi;
 pub mod files;
 pub mod history;
+pub mod markup;
 pub mod flyout;
 pub mod overlay;
 pub mod rec;
@@ -1171,6 +1172,14 @@ fn tests(args: &[String]) {
             // (`SKYSHOT_HISTORY_AFTER=seconds`: later, e.g. once a test group is joined)
             let after = test_env("SKYSHOT_HISTORY_AFTER").and_then(|v| v.parse().ok()).unwrap_or(1.5);
             later(after, move || history::test_drive(dir));
+        }
+        // `SKYSHOT_HISTORY_SEARCH_TEST=1`: the history's search, typed into (markup.rs).
+        if test_env("SKYSHOT_HISTORY_SEARCH_TEST").is_some() {
+            later(1.0, markup::test_search);
+        }
+        // `SKYSHOT_MARKUP_TEST=history|card|pin`: Mark up from there (markup.rs).
+        if let Some(from) = test_env("SKYSHOT_MARKUP_TEST") {
+            later(1.0, move || markup::test_mark_up(from));
         }
         if let Ok(what) = test_env("SKYSHOT_DEVICES_TEST").ok_or(()) {
             let dir = test_env("SKYSHOT_DEVICES_SHOTS").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
