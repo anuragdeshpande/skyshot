@@ -1,9 +1,9 @@
 //! The countdown of a delayed capture or recording. A seconds chip under Delay capture, Record
 //! or GIF starts it: the menu shrinks into a small shape that counts, the frozen picture and
 //! its dimming go so that the screen is live and usable, and at zero the recording starts, or
-//! the same area is taken again (the marks drawn before stay on the new picture), the system
-//! saves and copies it, and the menu grows back over the new picture (`Phase::Back`), for
-//! more; the capture's card waits until the menu has settled (`count_settles_in`).
+//! the same area is taken again (the marks drawn before stay on the new picture), the shutter
+//! is heard, and the menu grows back over the new picture (`Phase::Back`): nothing is saved or
+//! copied by itself, the user goes on from there.
 //!
 //! While it counts nothing of it lies in the overlay's own picture: the overlay's window fades
 //! away (`count_veil`) and lets the mouse through, and the countdown is drawn into small
@@ -1220,12 +1220,6 @@ impl Overlay {
         Some(Handoff { x: self.shot.x + cx.round() as i32, y: self.shot.y + cy.round() as i32, w, h, r, scale: sc, red, red_r, reduced: c.reduced })
     }
 
-    /// How long until the menu that grows back after a countdown has settled (ms, rounded
-    /// up); 0 when none is growing back.
-    pub fn count_settles_in(&self) -> u32 {
-        self.count.as_ref().filter(|c| c.phase != Phase::Go).map(|c| (c.back_len() - c.ms()).max(0.0).ceil() as u32).unwrap_or(0)
-    }
-
     /// Draws the countdown into `buf` (premultiplied BGRA, the size of `count_pane`).
     pub fn count_paint(&self, buf: &mut [u8]) {
         buf.fill(0);
@@ -1857,11 +1851,10 @@ mod tests {
         assert!(back_out(0.0).abs() < 1e-6 && (back_out(1.0) - 1.0).abs() < 1e-6);
     }
 
-    /// After the shot the menu grows back over the new picture in every look, and says how
-    /// long it has left to settle (the capture's card waits that long): all of it at first,
-    /// nothing once it is back; nothing while it counts.
+    /// After the shot the menu grows back over the new picture in every look, and is all
+    /// there once that is done.
     #[test]
-    fn the_menu_comes_back_after_the_shot_and_says_when_it_has_settled() {
+    fn the_menu_comes_back_after_the_shot() {
         for kind in [None, Some(radial::Kind::One), Some(radial::Kind::Two)] {
             for (style, animate, len) in [(Style::Bang, true, 700), (Style::Follow, true, 580), (Style::Edge, true, 680), (Style::Bang, false, 200)] {
                 let what = format!("{kind:?} {style:?} {animate}");
@@ -1869,20 +1862,14 @@ mod tests {
                 o.animate = animate;
                 assert!(o.count_start(Btn::Delay, 3));
                 o.count.as_mut().unwrap().style = style;
-                o.count_age(1000.0);
-                assert_eq!(o.count_settles_in(), 0, "{what}");
                 o.count_age(3001.0);
                 assert_eq!(o.count_tick(), Step::Shoot, "{what}");
                 assert!(o.count_shot(Some(again(&o))));
                 assert_eq!(o.count.as_ref().map(|c| c.phase), Some(Phase::Back), "{what}");
-                // (the clock runs on between two lines: a few ms either way)
-                let near = |o: &Overlay, ms: u32| o.count_settles_in().abs_diff(ms) <= 3;
-                o.count_age(0.0);
-                assert!(near(&o, len), "{what}: {}", o.count_settles_in());
                 o.count_age(len as f32 / 2.0);
-                assert!(near(&o, len - len / 2), "{what}: {}", o.count_settles_in());
+                assert_eq!(o.count_tick(), Step::Run, "{what}");
                 o.count_age(len as f32 + 1.0);
-                assert_eq!((o.count_tick(), o.count_settles_in(), o.menu_shows()), (Step::Done, 0, true), "{what}");
+                assert_eq!((o.count_tick(), o.menu_shows()), (Step::Done, true), "{what}");
             }
         }
     }
