@@ -23,12 +23,12 @@ use crate::output::Image;
 /// Whether this system offers Backdrop: its host must treat a picture with see-through pixels
 /// that is not a freeform area as one (`Overlay::clear`, not `Overlay::shaped`) wherever it
 /// copies, saves, pins and prints, and say where the larger picture lies on the screen.
-pub const BACKDROPS: bool = cfg!(windows);
+pub const BACKDROPS: bool = cfg!(any(windows, target_os = "macos"));
 
 /// Whether this system can give a captured window its rounded corners and shadow: its host
 /// says how round each window's corners are (`Overlay::win_round`) and has the switch in its
 /// Settings window.
-pub const WIN_SHADOW: bool = cfg!(windows);
+pub const WIN_SHADOW: bool = cfg!(any(windows, target_os = "macos"));
 
 /// How many grounds there are: the gradients, then the plain one, then none.
 pub const KINDS: u8 = 8;
@@ -635,7 +635,6 @@ impl Overlay {
     /// What goes out (copied, saved, pinned, printed): `picture(true)`, made once. None when
     /// there is no picture, or its backdrop would take more than the budget: then nothing goes
     /// out and the picture stays open, to be told so (`TOO_LARGE`) and given a smaller margin.
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn picture_out(&self) -> Option<Image> {
         self.dress(self.picture_bare(true)?).ok()
     }
@@ -1155,7 +1154,8 @@ mod tests {
             let acts = o.ring_acts(kind);
             let i = acts.iter().position(|b| *b == Btn::Backdrop).expect("Backdrop on the ring");
             assert_eq!(acts[i - 1], Btn::Print);
-            assert_eq!(acts.iter().rev().take(4).rev().copied().collect::<Vec<_>>(), vec![Btn::Delay, Btn::Record, Btn::Gif, Btn::Close]);
+            // (without Delay capture, a scrolling capture stands before the recordings)
+            assert_eq!(acts.iter().rev().take(4).rev().copied().collect::<Vec<_>>(), vec![if DELAYS { Btn::Delay } else { Btn::Scroll }, Btn::Record, Btn::Gif, Btn::Close]);
             o.key_down(Key::Letter(b'B'), true, false);
             assert_eq!(o.chips_of(), Some(Btn::Backdrop));
             o.key_down(Key::Right, false, false);
