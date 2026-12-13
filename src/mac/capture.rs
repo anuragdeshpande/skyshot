@@ -192,6 +192,14 @@ fn filter_without(x: f64, y: f64, w: f64, h: f64, out: &[u32]) -> Option<(Retain
 /// not be named (not on the screen yet: it might be by the next picture). Like
 /// `capture_points`, it never gives a picture with one of those windows in it: off the main
 /// thread, where they cannot be hidden for a moment, no filter means no picture.
+///
+/// It looks through a filter even when no window is kept out: every picture then comes the
+/// same way, in sRGB at eight bits as asked for. A picture of a rectangle as the screen shows
+/// it (`captureImageInRect`) comes in the screen's own colours and is turned into sRGB
+/// afterwards; in the first live trial on the Mac, Auto's pictures taken that way did not line
+/// up after the page had moved (while By hand's, through a filter for its control, did, over
+/// the same page): rows that moved may not come out the very same bytes, and the joining
+/// looks for the very same bytes.
 pub struct Lens {
     rect: (f64, f64, f64, f64),
     out: Vec<u32>,
@@ -203,14 +211,16 @@ impl Lens {
         Lens { rect: (x, y, w, h), out: Vec::new(), made: None }
     }
 
+    /// Whether pictures are taken through the filter kept (else, for now, as `capture_points`
+    /// takes them).
+    pub fn filtered(&self) -> bool {
+        self.made.is_some()
+    }
+
     /// A picture of the rectangle, as `capture_points` gives it.
     pub fn shoot(&mut self) -> Option<(i32, i32, Vec<u8>)> {
         let (x, y, w, h) = self.rect;
         let out = kept_out();
-        if out.is_empty() {
-            self.made = None;
-            return capture_points(x, y, w, h);
-        }
         if self.made.is_none() || out != self.out {
             self.out = out.clone();
             self.made = match filter_without(x, y, w, h, &out) {
