@@ -367,7 +367,7 @@ pub const EXTRAS: bool = true;
 /// the screen live under the overlay, show the countdown in a window of its own that is left
 /// out of what is captured, and take the area again. Where it cannot yet, Delay capture and
 /// the seconds of Record and GIF are not shown at all.
-pub const DELAYS: bool = cfg!(windows);
+pub const DELAYS: bool = cfg!(any(windows, target_os = "macos"));
 
 /// Whether this system can take a whole page while the user scrolls it (ui/hand.rs): it must
 /// keep photographing the area without scrolling it, show the small control in a window that
