@@ -18,6 +18,7 @@ pub mod pin;
 pub mod print;
 pub mod secret;
 pub mod settings;
+pub mod setside;
 pub mod welcome;
 pub mod selftest;
 pub mod setup;
@@ -484,6 +485,7 @@ pub fn dispatch(kind: Kind, ev: Ev) {
         Kind::Devices => devices::event(ev),
         Kind::History => history::event(ev),
         Kind::Settings => settings::event(ev),
+        Kind::SettingsLive => settings::side_event(ev),
         Kind::Welcome => welcome::event(ev),
         Kind::Pinned(id) => pin::event(id, ev),
         Kind::Thumb => thumb::event(ev),
@@ -1354,6 +1356,10 @@ fn tests(args: &[String]) {
                 log(&format!("settings keys: nothing changed by it {}", config::get().guides == c.guides && config::get().capture_menu == c.capture_menu));
             });
             later(2.5, quit);
+        }
+        // `SKYSHOT_SETTINGS_LIVE_TEST=1`: the live preview beside Settings (setside.rs `test`).
+        if test_env("SKYSHOT_SETTINGS_LIVE_TEST").is_some() {
+            later(1.0, setside::test);
         }
         if let Some(dir) = test_env("SKYSHOT_LIVE_TEST") {
             live_test(std::path::PathBuf::from(dir));

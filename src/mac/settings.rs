@@ -1,11 +1,14 @@
 //! The Settings window on a Mac. What it shows is the shared ui/settings.rs; what its rows do
 //! is what the panel's rows did (flyout.rs). Here: the window, the mouse and keys, and its
 //! motion: it fades in, switches slide, the highlight under the pointer fades, and a tab's
-//! content slides in over the old one. It is moved by its header.
+//! content slides in over the old one. It is moved by its header. Beside it on the
+//! Appearance tab, the live preview (setside.rs); both are drawn at the screen's own rate
+//! while something of either moves, and not at all otherwise.
 
 use super::capture;
 use super::flyout;
-use super::surface::{Ev, Kind, Surface, LEVEL_FLOAT};
+use super::setside::{self, Side};
+use super::surface::{Ev, Kind, SkyWindow, Surface, LEVEL_FLOAT};
 use crate::glass;
 use crate::ui::anim;
 use crate::ui::panel::{capturing, Item as PItem};
@@ -30,7 +33,13 @@ struct Win {
     /// The picture before the tab changed, and how far the new one has come over it.
     old: Option<Vec<u8>>,
     cross: f32,
+    /// The frame timer runs: something of the window itself (`own_moving`) or of the live
+    /// preview (`side_moving`) moved at the last frame.
     ticking: bool,
+    own_moving: bool,
+    side_moving: bool,
+    /// The live preview's window, once the Appearance tab was shown where there is room.
+    side: Option<Side>,
     /// Dragging by the header: where the pointer and the window were when it began.
     drag: Option<((f64, f64), NSPoint)>,
     /// The history's size slider is held: it follows the pointer until the button is let go.
@@ -53,7 +62,7 @@ impl Win {
     fn render(&mut self) {
         // (the first frame of a motion is one frame long, not the time since the last drawing:
         // otherwise what starts to move would jump most of its way at once)
-        let dt = if self.ticking { self.last.elapsed().as_secs_f32().min(0.05) } else { 1.0 / 60.0 };
+        let dt = if self.own_moving { self.last.elapsed().as_secs_f32().min(0.05) } else { 1.0 / 60.0 };
         self.last = Instant::now();
         let mut moving = false;
         for (k, t) in self.view.knobs.iter_mut().zip(knob_targets()) {
@@ -77,6 +86,8 @@ impl Win {
         moving |= crate::update::checking();
         let (lw, lh) = (self.surface.w, self.surface.h);
         draw(&mut self.surface.buf, lw, lh, self.s, &self.view, self.bd.as_ref());
+        // (options of the Appearance tab are opening or shutting, or a preset's picture plays)
+        moving |= crate::ui::settings::animating();
         if self.cross < 1.0 {
             if let Some(old) = &self.old {
                 anim::blend_from(&mut self.surface.buf, old, anim::ease_out(self.cross));
@@ -88,6 +99,25 @@ impl Win {
             let _: () = msg_send![&*self.surface.win, setAlphaValue: anim::ease_out(self.shown) as f64];
         }
         self.surface.invalidate(None);
+        self.own_moving = moving;
+        self.render_side();
+    }
+
+    /// One frame of whatever moves: all of the window while something of its own does, else
+    /// the preview alone.
+    fn frame(&mut self) {
+        if self.own_moving {
+            self.render();
+        } else {
+            self.render_side();
+        }
+    }
+
+    /// The live preview's frame (setside.rs), and the frame timer kept running for exactly as
+    /// long as either window has something moving.
+    fn render_side(&mut self) {
+        self.side_moving = setside::frame(&mut self.side, &self.surface, &self.view, anim::ease_out(self.shown));
+        let moving = self.own_moving || self.side_moving;
         if moving && !self.ticking {
             super::start_timer(super::Timer::SettingsFrame, 0.015);
             self.ticking = true;
@@ -164,9 +194,11 @@ pub fn open(tab: Option<usize>) {
     let tab = tab.unwrap_or_else(|| LAST_TAB.with(|t| t.get())).min(TABS.len() - 1);
     let view = View { tab, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0, focus: None };
     let shown = if anim::reduced() { 1.0 } else { 0.0 };
-    let mut w = Win { surface, bd, s, view, last: Instant::now(), shown, old: None, cross: 1.0, ticking: false, drag: None, sliding: false };
+    let mut w = Win { surface, bd, s, view, last: Instant::now(), shown, old: None, cross: 1.0, ticking: false, own_moving: false, side_moving: false, side: None, drag: None, sliding: false };
     w.render();
     w.surface.show(true);
+    // (the live preview, when it opens on Appearance: put beside it now that it is on screen)
+    w.render_side();
     WIN.with(|c| *c.borrow_mut() = Some(w));
     // (a slow look at what may change outside: the devices, the switches)
     super::start_timer(super::Timer::Settings, 0.5);
@@ -178,12 +210,16 @@ pub fn close() {
     crate::ui::settings::end_slide();
     super::stop_timer(super::Timer::Settings);
     super::stop_timer(super::Timer::SettingsFrame);
-    if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
+    if let Some(mut w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
         LAST_TAB.with(|t| t.set(w.view.tab));
         if capturing().is_some() {
             flyout::end_capture();
         }
+        // (the preview's window first, while the one it is a child of is still there)
+        w.side = None;
         w.surface.close();
+        // (nothing plays any more, and nothing is kept for the next window)
+        crate::ui::settings::closed();
     }
 }
 
@@ -200,7 +236,25 @@ pub fn refresh() {
 
 /// The frame timer: draws while something moves.
 pub fn frame() {
-    refresh();
+    WIN.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            if let Some(w) = g.as_mut() {
+                w.frame();
+            }
+        }
+    });
+}
+
+/// An event of the live preview's window (setside.rs): the pointer trying the menu in it.
+pub fn side_event(ev: Ev) {
+    WIN.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return };
+        let Some(w) = g.as_mut() else { return };
+        let Some(side) = w.side.as_mut() else { return };
+        if setside::event(side, ev) {
+            w.frame();
+        }
+    });
 }
 
 /// The slow timer: draws when the devices or the switches may show something new.
@@ -208,7 +262,8 @@ pub fn watch() {
     WIN.with(|c| {
         if let Ok(mut g) = c.try_borrow_mut() {
             if let Some(w) = g.as_mut() {
-                if w.view.tab == DEVICES_TAB || w.view.knobs != knob_targets() || crate::update::checking() {
+                // (and now and then while something is still to be made ahead)
+                if w.view.tab == DEVICES_TAB || w.view.knobs != knob_targets() || crate::update::checking() || crate::ui::settings::warming() {
                     w.render();
                 }
             }
@@ -288,7 +343,7 @@ fn perform(act: Act) {
                 }
                 Item::OpenDevices => super::devices::open(),
                 Item::HistoryKeep => crate::ui::settings::toggle_history_keep(),
-                Item::Menu(_) | Item::Look(_) | Item::Focus(_) | Item::Far(_) => crate::ui::settings::pick_menu(item),
+                Item::Menu(_) | Item::Look(_) | Item::Focus(_) | Item::Far(_) | Item::Count(_) | Item::Grad | Item::Preset(_) => crate::ui::settings::pick_menu(item),
                 Item::MenuSw(i) => crate::ui::settings::toggle_menu_switch(i),
                 Item::Welcome => {
                     close();
@@ -367,6 +422,9 @@ pub fn event(ev: Ev) {
                     unsafe {
                         let _: () = msg_send![&*w.surface.win, setFrameOrigin: p];
                     }
+                    // (the preview goes with it, as its child; on another side where the room
+                    // is there)
+                    w.render_side();
                 }
                 Act::None
             }
@@ -403,6 +461,21 @@ pub fn event(ev: Ev) {
             }
             // Esc and Cmd+W close; the arrows and Ctrl+Tab go through the tabs.
             Ev::Key(k) => match k.code {
+                // (a slider that Tab has reached: Left and Right move it, Home and End to its
+                // ends; before anything else the keys do)
+                123 | 124 | 115 | 119 if w.view.focus.map(crate::ui::settings::is_slider).unwrap_or(false) => {
+                    let step = match k.code {
+                        123 => -1,
+                        124 => 1,
+                        115 => -2,
+                        _ => 2,
+                    };
+                    if let Some(f) = w.view.focus {
+                        crate::ui::settings::slider_key(f, step);
+                    }
+                    w.render();
+                    Act::None
+                }
                 53 => Act::Close,
                 13 if k.cmd => Act::Close,
                 125 => Act::Tab((w.view.tab + 1) % TABS.len()),
@@ -435,12 +508,12 @@ pub fn test_key(code: u16, shift: bool, ctrl: bool) -> (Option<Item>, usize) {
     WIN.with(|c| c.borrow().as_ref().map(|w| (w.view.focus, w.view.tab)).unwrap_or((None, 0)))
 }
 
-/// For the tests: as if that part of the open window was clicked.
 /// For the tests: the panel's height now and the one its tab needs (design units).
 pub fn test_height() -> Option<(f32, f32)> {
     WIN.with(|c| c.borrow().as_ref().map(|w| (w.view.height, crate::ui::settings::tab_height(&w.view, w.s))))
 }
 
+/// For the tests: as if that part of the open window was clicked.
 pub fn test_click(item: Item) {
     perform(match item {
         Item::Close => Act::Close,
@@ -486,4 +559,21 @@ pub fn test_history_settings() {
     let once = config::get().history_keep;
     test_click(Item::HistoryKeep);
     super::log(&format!("history settings test: keep {keep} -> {once} -> {}", config::get().history_keep));
+}
+
+/// For the live preview's test (setside.rs): what its window is, beside this one, and the
+/// window itself.
+pub fn test_side() -> Option<(String, Option<objc2::rc::Retained<SkyWindow>>)> {
+    WIN.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|w| (setside::probe(&w.surface, w.side.as_ref()), w.side.as_ref().map(setside::window)))))
+}
+
+/// For the tests: what Tab has reached (`focus`) and what the pointer is on (`hover`), set as
+/// if so; drawn.
+pub fn test_focus(focus: Option<Item>, hover: Option<Item>) {
+    WIN.with(|c| {
+        if let Some(w) = c.borrow_mut().as_mut() {
+            (w.view.focus, w.view.hover) = (focus, hover);
+            w.render();
+        }
+    });
 }

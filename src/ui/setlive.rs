@@ -38,7 +38,7 @@ use tiny_skia::{FillRule, PathBuilder, Pixmap, PixmapMut, Stroke, Transform};
 /// Whether this system's Settings window shows the panel: it must make the second window
 /// beside its own, slide it (`shown`), draw it for every frame while `animating()` says so,
 /// and pass the pointer on (`pointer`). Where it does not yet, there is no live preview.
-pub const LIVE_HERE: bool = cfg!(windows);
+pub const LIVE_HERE: bool = cfg!(any(windows, target_os = "macos"));
 
 // Design units (multiplied by the display scaling).
 /// How wide the panel is at most and at least, and how far it stands from the Settings window.

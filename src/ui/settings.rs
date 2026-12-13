@@ -37,7 +37,7 @@ const GAP: f32 = 12.0;
 /// Whether this system's Settings window works the presets (a click on `Item::Preset` must
 /// reach `pick_menu`, and the window must draw again for every frame while `animating()` says
 /// so, for the pictures that play). Where it does not yet, there is no Presets tab.
-pub const PRESETS_HERE: bool = cfg!(windows);
+pub const PRESETS_HERE: bool = cfg!(any(windows, target_os = "macos"));
 const N_TABS: usize = if PRESETS_HERE { 7 } else { 6 };
 pub const TABS: [(&str, Icon); N_TABS] = {
     let all = [("General", Icon::Gear), ("Capture", Icon::Area), ("Presets", Icon::Tiles), ("Appearance", Icon::Look), ("Shortcuts", Icon::Keys), ("Devices", Icon::Monitor), ("About", Icon::Info)];
@@ -74,7 +74,7 @@ pub const PRESET_FOOT: [&str; 2] = ["A preset sets the menu again: its look and 
 /// Whether this system's Settings window gives frames while something of it moves (it must
 /// draw again for every frame while `animating()` says so): the options of the Appearance tab
 /// then slide open and shut. Where it does not yet, they are there or gone at once.
-pub const PREVIEWS_MOVE: bool = cfg!(windows);
+pub const PREVIEWS_MOVE: bool = cfg!(any(windows, target_os = "macos"));
 /// The switch for the guide lines (after the panel's six).
 pub const GUIDES: usize = 6;
 /// The two switches of sharing, on the Devices tab while in a group.
