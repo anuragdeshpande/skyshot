@@ -786,8 +786,9 @@ pub fn selftest_flight(out: &str) {
         BLIND.with(|b| b.set(Some(scale.unwrap_or_else(|| crate::scale_at(at.x, at.y)))));
         fly_from(area[0], area[1], area[2], area[3]);
         let t = Instant::now();
-        show_of("Copied", img, Kind::Shot, None, false);
-        said.push(format!("picture {w} x {h}, from {area:?}; shown in {:.1} ms", t.elapsed().as_secs_f32() * 1000.0));
+        let clear = crate::test_env("SKYSHOT_FLIGHT_CLEAR").is_some();
+        show_of("Copied", img, Kind::Shot, None, clear);
+        said.push(format!("picture {w} x {h} (see-through {clear}), from {area:?}; shown in {:.1} ms", t.elapsed().as_secs_f32() * 1000.0));
         // where a window's picture lies on the screen (inside its room for the shadow)
         let lies = |f: &Fly| {
             let mut rc: RECT = zeroed();

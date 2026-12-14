@@ -29,6 +29,8 @@ pub const M: f32 = 30.0;
 pub const EDGE: f32 = 18.0;
 /// The picture's inset in its part of the card.
 const INSET: f32 = 8.0;
+/// How much taller than wide a picture is before the card shows only its top (a page).
+const PAGE_TALL: f32 = 2.0;
 /// How long the card stays, in milliseconds, once it is fully shown (it stays for as long as
 /// the pointer is over it).
 pub const HOLD_MS: u128 = 3000;
@@ -190,7 +192,10 @@ pub fn fit(w: u32, h: u32, s: f32) -> (u32, u32) {
 /// at. None for any other picture (see `fit`).
 fn page_size(w: u32, h: u32, s: f32) -> Option<(u32, u32, f32)> {
     let (room_w, room_h) = ((W - 2.0 * INSET) * s, (PIC_H - 2.0 * INSET) * s);
-    if (h as f32 / w.max(1) as f32) <= 1.6 * room_h / room_w {
+    // (only a page at least twice as tall as it is wide: a square or upright window, half a
+    // screen wide, is a picture, shown whole, and its card flies in like any other. Measured
+    // against the card's own shape, those too were taken for pages, and did not fly)
+    if (h as f32 / w.max(1) as f32) <= PAGE_TALL {
         return None;
     }
     let k = (room_w / w.max(1) as f32).min(1.0);
@@ -1141,6 +1146,11 @@ mod tests {
         // where it was taken is not known
         assert_eq!(flight(None, img, to, false), None);
         assert_eq!(flight(Some([0.0, 0.0, 0.0, 0.0]), img, to, false), None);
+        // an upright or square window, half a screen wide, is shown whole and flies in
+        for win in [(776u32, 733u32), (1382, 1502), (900, 1600)] {
+            let (w, h) = shown_size(win.0, win.1, 2.0);
+            assert!(flight(Some([100.0, 50.0, win.0 as f32, win.1 as f32]), win, [2214.0, 1152.0, w as f32, h as f32], false).is_some(), "{win:?}");
+        }
         // a tall page shows its top on the card, not the whole picture: nothing to fly
         let page = (1200u32, 6000u32);
         let (w, h) = shown_size(page.0, page.1, 1.0);
