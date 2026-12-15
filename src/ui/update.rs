@@ -230,7 +230,7 @@ pub fn draw_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<
         // Header: the feather, what this window does, the version in use.
         draw_logo(&mut pm, u(P + 4.0), u(P + 6.0), 52.0 * s);
         labels.push(("Screenshots and screen recording", P + 70.0, P + 40.0, Font::Small, muted()));
-        labels.push((have, W - P - 4.0 - tw(have, Font::Small), P + 40.0, Font::Small, faint()));
+        labels.push((have, W - P - 4.0 - tw(have, Font::Small), P + 40.0, Font::Small, quiet()));
 
         // The card in the middle.
         let top = u(CARD_Y).round();
@@ -257,7 +257,7 @@ pub fn draw_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<
                 let (bx, bw, by) = (P + 48.0, W - 2.0 * P - 96.0, CARD_Y + 94.0);
                 fill_rrect(&mut pm, u(bx), u(by), bw * s, 4.0 * s, 2.0 * s, layer(), la(30));
                 let part = bw * 0.3;
-                let at = bx + (bw - part) * (0.5 - 0.5 * (v.phase * std::f32::consts::TAU).cos());
+                let at = bx + (bw - part) * crate::ui::anim::to_and_fro(v.phase);
                 fill_rrect(&mut pm, u(at), u(by), part * s, 4.0 * s, 2.0 * s, ACCENT, 255);
             }
             Page::Failed => {
@@ -293,7 +293,7 @@ pub fn draw_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<
                 for (t, bold, x) in &l.runs {
                     if l.head {
                         // (the version the points under it came in, from the box's edge)
-                        news_labels.push((t.clone(), P + 12.0 + x, ly + dy, Font::Strong, ACCENT));
+                        news_labels.push((t.clone(), P + 12.0 + x, ly + dy, Font::Strong, tool_ink()));
                         continue;
                     }
                     news_labels.push((t.clone(), P + NEWS_TEXT_X + x, ly + dy, if *bold { Font::Strong } else { Font::Body }, if *bold { ink() } else { soft() }));

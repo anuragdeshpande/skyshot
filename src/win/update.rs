@@ -490,8 +490,9 @@ fn start_work() {
         w.view.hover = None;
         w.started = Instant::now();
         w.render();
-        unsafe {
-            SetTimer(w.hwnd, 1, 30, None);
+        // (frames for the travelling bar; with less motion it stands still: none)
+        if !crate::ui::anim::reduced() {
+            unsafe { SetTimer(w.hwnd, 1, 30, None) };
         }
         Some(w.release.clone())
     });

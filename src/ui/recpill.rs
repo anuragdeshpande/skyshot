@@ -28,6 +28,20 @@ pub fn button_at(px: i32, scale: f32) -> Option<Button> {
     }
 }
 
+/// The button under a mouse position (window pixels, both axes): within the round button's
+/// 14 units, and `HIT_SLACK` more, up and down as well as across, so that a click in the
+/// see-through margin around the capsule (its shadow) is no Stop. (`button_at` looks at x only.)
+pub fn button_at_xy(px: i32, py: i32, scale: f32) -> Option<Button> {
+    let y = (py as f32 - (PM * scale).round()) / scale;
+    if (y - PH / 2.0).abs() > 14.0 + HIT_SLACK {
+        return None;
+    }
+    button_at(px, scale)
+}
+
+/// How far outside a round button of the control a click still counts, in units.
+pub const HIT_SLACK: f32 = 2.0;
+
 /// The red frame just outside the recorded area of w x h pixels, in a buffer that is `g`
 /// pixels larger on every side.
 pub fn render_frame(buf: &mut [u8], lw: i32, lh: i32, g: i32, w: i32, h: i32, s: f32) {
@@ -70,7 +84,8 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, secs: u64, paused: bool,
             if paused {
                 fill_circle(&mut pm, u(20.0), u(PH / 2.0), 5.0 * s, 0xf3c969, 255);
             } else {
-                fill_circle(&mut pm, u(20.0), u(PH / 2.0), 5.0 * s, RED, if blink { 255 } else { 90 });
+                // (with less motion it does not blink: steady red)
+                fill_circle(&mut pm, u(20.0), u(PH / 2.0), 5.0 * s, RED, if blink || crate::ui::anim::reduced() { 255 } else { 90 });
             }
             let (cx, cy) = (u(PW - 54.0), u(PH / 2.0));
             // (pointed at: the round glowing tile of the rest of Skyshot, red on Stop)
@@ -92,4 +107,28 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, secs: u64, paused: bool,
     // "Saving…" sits in the middle; the time sits beside the red dot.
     let tx = if stopping { o + (PW * s - tw as f32) / 2.0 } else { o + 34.0 * s };
     text::draw(buf, lw, lh, tx.round() as i32, (o + PH * s / 2.0).round() as i32 - th / 2, &label, Font::Strong, ink(), 255, s);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A click counts on Pause or Stop only on the round button, not anywhere in its column:
+    /// above or below it, in the capsule's shadow, it is nothing.
+    #[test]
+    fn a_click_hits_the_round_buttons_only_where_they_are() {
+        for s in [1.0f32, 1.5, 2.0] {
+            let o = (PM * s).round();
+            let px = |v: f32| (o + v * s).round() as i32;
+            let (stop, pause, mid) = (px(PW - 20.0), px(PW - 54.0), px(PH / 2.0));
+            assert!(button_at_xy(stop, mid, s) == Some(Button::Stop), "{s}");
+            assert!(button_at_xy(pause, mid, s) == Some(Button::Pause), "{s}");
+            // (on the button's edge: still it)
+            assert!(button_at_xy(stop, px(PH / 2.0 + 14.0), s) == Some(Button::Stop), "{s}");
+            // (in the shadow above and below the capsule, at the same x: nothing)
+            assert!(button_at_xy(stop, px(-6.0), s).is_none(), "{s}");
+            assert!(button_at_xy(stop, px(PH + 6.0), s).is_none(), "{s}");
+            assert!(button_at_xy(pause, (o - 10.0 * s) as i32, s).is_none(), "{s}");
+        }
+    }
 }

@@ -42,6 +42,14 @@ pub fn faint() -> u32 {
     pick(0x959ca6, 0x6b7480, 0x8e959f)
 }
 
+/// Secondary words that must still read at 4.5 to 1 wherever the glass is (a status line, a
+/// hint, a version, an expiry): `muted` on the dark themes; on the light one `soft`, as its
+/// glass takes on what lies behind it and can be as dark as #b0b5c4, where `muted` and
+/// `faint` read at 2.2 to 3.8 to 1 (the audit of 15 Dec 2026, ideas/audit-anim).
+pub fn quiet() -> u32 {
+    if theme() == 1 { soft() } else { muted() }
+}
+
 /// Text and icons that cannot be used right now.
 pub fn dimmed() -> u32 {
     pick(0x7a8492, 0x9aa2ad, 0x6f7781)

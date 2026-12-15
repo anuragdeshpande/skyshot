@@ -391,7 +391,7 @@ fn draw_chrome(buf: &mut [u8], lw: i32, lh: i32, s: f32, ph: f32, devices: bool,
             }
             fill_rect(&mut pm, u(0.0) + 1.0, u(y_foot).round(), W * s - 2.0, 1.0, layer(), la(20));
         }
-        labels.push((concat!("Skyshot ", env!("CARGO_PKG_VERSION")), P + 10.0, y_foot + (FOOT_H - th(Font::Small)) / 2.0, Font::Small, faint()));
+        labels.push((concat!("Skyshot ", env!("CARGO_PKG_VERSION")), P + 10.0, y_foot + (FOOT_H - th(Font::Small)) / 2.0, Font::Small, quiet()));
 
         // Header: the logo lines up with the icon tiles, the text with the row text.
         draw_logo(&mut pm, u(P + 6.0), u(P + 6.0), 40.0 * s);
@@ -589,7 +589,7 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
                 Item::Toggle(i) if *i == UPDATES => {
                     // Two lines: the switch's name, and when Skyshot last looked.
                     labels.push((TOGGLES[*i], x + 12.0, y + 3.0, Font::Body, soft()));
-                    labels.push((update_fit.as_str(), x + 12.0, y + 21.0, Font::Small, if crate::update::checking() { ACCENT } else { muted() }));
+                    labels.push((update_fit.as_str(), x + 12.0, y + 21.0, Font::Small, if crate::update::checking() { tool_ink() } else { muted() }));
                     switch(&mut pm, x, y, w, h, on[*i]);
                 }
                 Item::Toggle(i) => {

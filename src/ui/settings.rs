@@ -1792,7 +1792,7 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
         pm.push(Op::Ground(hh), 0.0, lh as f32);
         labels.push(("Skyshot".into(), 56.0, 16.0, Font::Title, ink()));
         labels.push(("Settings".into(), 56.0, 35.0, Font::Small, muted()));
-        labels.push((concat!("Version ", env!("CARGO_PKG_VERSION")).into(), 22.0, hh - 30.0, Font::Small, faint()));
+        labels.push((concat!("Version ", env!("CARGO_PKG_VERSION")).into(), 22.0, hh - 30.0, Font::Small, quiet()));
         for (i, (name, icon)) in TABS.iter().enumerate() {
             let [x, y, w, h] = [12.0, TOP + i as f32 * 40.0, SIDE - 24.0, 36.0];
             let chosen = v.tab == i;
@@ -1974,7 +1974,7 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                     if *i == UPDATES {
                         labels.push((TOGGLES[*i].into(), x + 12.0, y + 6.0, Font::Body, soft()));
                         let room = its.iter().find(|(it, _)| *it == Item::P(PItem::CheckNow)).map(|(_, r)| r[0] + dx - 8.0 - (x + 12.0)).unwrap_or(w);
-                        labels.push((fit_end(&crate::update::status(), room, Font::Small, s), x + 12.0, y + 25.0, Font::Small, if crate::update::checking() { ACCENT } else { muted() }));
+                        labels.push((fit_end(&crate::update::status(), room, Font::Small, s), x + 12.0, y + 25.0, Font::Small, if crate::update::checking() { tool_ink() } else { muted() }));
                     } else if *i == AUTOSTART && crate::config::portable().is_some() {
                         // (a portable copy: the one thing here that is not kept in its folder)
                         labels.push((TOGGLES[*i].into(), x + 12.0, y + 5.0, Font::Body, soft()));

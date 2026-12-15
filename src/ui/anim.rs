@@ -108,6 +108,21 @@ pub fn blend_from(dst: &mut [u8], old: &[u8], t: f32) {
     }
 }
 
+/// Where the travelling part of a bar whose length is not known stands, `phase` (0 to 1) of
+/// its way to and fro: 0 at one end, 1 at the other, gentle at both. With less motion it does
+/// not travel: it stands in the middle (the words beside it say that work goes on).
+pub fn to_and_fro(phase: f32) -> f32 {
+    to_and_fro_with(phase, reduced())
+}
+
+pub fn to_and_fro_with(phase: f32, reduced: bool) -> f32 {
+    if reduced {
+        0.5
+    } else {
+        0.5 - 0.5 * (phase * std::f32::consts::TAU).cos()
+    }
+}
+
 /// Between two values.
 pub fn mix(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t

@@ -277,6 +277,10 @@ fn click(w: &mut Win, item: Item) -> Act {
             w.view.error.clear();
             w.started = Instant::now();
             w.go(Page::Joining);
+            // (its bar travels on the frames, not on the half-second look: smooth)
+            if !crate::ui::anim::reduced() {
+                unsafe { SetTimer(w.hwnd, T_FRAME, 15, None) };
+            }
             return Act::Join(w.view.typed.clone());
         }
         (Item::Secondary, Page::Main) if w.view.sync.in_group => {
@@ -466,8 +470,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some(Act::None)
             }
             WM_TIMER if wp == T_FRAME => {
+                let joining = w.view.page == Page::Joining && !crate::ui::anim::reduced();
+                if joining {
+                    w.view.phase = (w.started.elapsed().as_millis() % 1600) as f32 / 1600.0;
+                }
                 w.render();
-                if !crate::ui::devices::animating() {
+                if !crate::ui::devices::animating() && !joining {
                     KillTimer(hwnd, T_FRAME);
                 }
                 Some(Act::None)

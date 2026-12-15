@@ -7,7 +7,7 @@
 use crate::glass::Layer;
 use super::overlay::Again;
 use crate::ui::overlay::count::{self, Handoff};
-use crate::ui::recpill::{self, button_at, Button, PH, PM, PW};
+use crate::ui::recpill::{self, button_at_xy, Button, PH, PM, PW};
 use crate::{output, wide};
 use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
@@ -566,7 +566,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_LBUTTONUP => {
             // Which of the two round buttons was clicked, in design units from the control's
             // left edge.
-            let over = REC.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|r| button_at((lp & 0xffff) as i16 as i32, r.scale))));
+            let over = REC.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|r| button_at_xy((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32, r.scale))));
             match over.flatten() {
                 Some(Button::Stop) => stop(),
                 Some(Button::Pause) => toggle_pause(),
@@ -579,7 +579,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if let Ok(mut g) = c.try_borrow_mut() {
                     if let Some(r) = g.as_mut() {
                         if msg == WM_MOUSEMOVE {
-                            r.hover = button_at((lp & 0xffff) as i16 as i32, r.scale);
+                            r.hover = button_at_xy((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32, r.scale);
                         } else if r.hover.is_some() {
                             // The pointer left when it is no longer over the control.
                             let mut pt: POINT = zeroed();

@@ -894,3 +894,48 @@ fn the_new_icons_draw() {
         assert!((0..40).all(|i| !inked(i, 0) && !inked(i, 39) && !inked(0, i) && !inked(39, i)));
     }
 }
+
+/// The words the animation audit of 15 Dec 2026 found under 4.5 to 1 read at 4.5 or more now,
+/// on the very backgrounds it measured under them (ideas/audit-anim/contrast.csv: the colour
+/// most often under the words, at 100 %, in the dark, the light and the OLED theme): the
+/// secondary words (`quiet`), the lit row's words (`soft`), counts and errors (`ink`) and the
+/// link and busy words (`tool_ink`).
+#[test]
+fn the_words_the_audit_measured_read_at_4_5_to_1() {
+    let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let before = theme();
+    // (what, its colour by theme, the backgrounds measured in the dark, light and OLED theme)
+    type Role = fn() -> u32;
+    let cases: [(&str, Role, [u32; 3]); 13] = [
+        ("history count", ink, [0x344665, 0xbfd0ee, 0x122036]),
+        ("history search hint", quiet, [0x363d4b, 0xd3d7e5, 0x141518]),
+        ("history lit row's source and age", soft, [0x3b4f72, 0xbdcce8, 0x22314a]),
+        ("history footer", quiet, [0x252a35, 0xc4c8d3, 0x050507]),
+        ("pairing error", ink, [0x40495e, 0xc0c9dc, 0x17181b]),
+        ("rename hint", soft, [0x525a6e, 0xb7bfd2, 0x333436]),
+        ("pairing expiry", quiet, [0x40495e, 0xc0c9dc, 0x17181b]),
+        ("Devices footer", quiet, [0x282e3e, 0xb0b5c4, 0x040506]),
+        ("sharing help", quiet, [0x3f485c, 0xbfc7d9, 0x17181a]),
+        ("Settings version", quiet, [0x2d3445, 0xb6bccc, 0x050507]),
+        ("panel version", quiet, [0x262b39, 0xaeb2bf, 0x040405]),
+        ("installed version", quiet, [0x474951, 0xe8e8f0, 0x080809]),
+        ("Printer settings", tool_ink, [0x2a2e35, 0xf8f9fb, 0x0b0b0c]),
+    ];
+    let mut low = Vec::new();
+    for t in 0..3u8 {
+        set_theme(t);
+        for (what, role, under) in cases {
+            let c = contrast(role(), under[t as usize]);
+            if c < 4.5 {
+                low.push(format!("{what}, theme {t}: {c:.2}"));
+            }
+        }
+        // (the print hint on the print window's plain surface)
+        let c = contrast(muted(), solid_rgb());
+        if c < 4.5 {
+            low.push(format!("print hint, theme {t}: {c:.2}"));
+        }
+    }
+    set_theme(before);
+    assert!(low.is_empty(), "{low:?}");
+}
