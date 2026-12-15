@@ -37,6 +37,10 @@ pub struct Look {
 pub const SPEC: Look = Look { peak: PEAK, w_tail: 0.32, w_head: 0.34, white: 0.45 };
 /// A little clearer, to compare: stronger, a touch wider, a whiter core.
 pub const CLEARER: Look = Look { peak: 0.32, w_tail: 0.42, w_head: 0.48, white: 0.62 };
+/// Clear: plainly seen, still a thin line.
+pub const CLEAR: Look = Look { peak: 0.6, w_tail: 0.6, w_head: 0.9, white: 0.75 };
+/// Strong: near SkyGlide's own strength.
+pub const STRONG: Look = Look { peak: 0.9, w_tail: 0.8, w_head: 1.2, white: 0.9 };
 /// It grows in over this many milliseconds from the start of the flight...
 pub const FADE_IN_MS: f32 = 35.0;
 /// ...and fades out over this many before the flight's end (`FADE_OUT_AT` to its end).
@@ -350,7 +354,7 @@ mod tests {
 
     /// The preview for the owner: every frame of a flight at 120 Hz on a made-up desktop at
     /// 200 % (no real screen), as PNGs into the folder `DUMP`; `TRAIL_WARM=1` for the Mac's
-    /// colour, `TRAIL_LIGHT=1` for a light desktop, `TRAIL_CLEARER=1` for the clearer look.
+    /// colour, `TRAIL_LIGHT=1` for a light desktop, `TRAIL_LOOK=clearer|clear|strong` for the other looks.
     #[test]
     #[ignore]
     fn dump_trail_preview() {
@@ -406,7 +410,7 @@ mod tests {
             }
             let mut frame = desk.clone();
             layer.data_mut().fill(0);
-            let _ = tr.draw(layer.data_mut(), sw as i32, sh as i32, (0, 0), t.min(FLY_MS as f32), s, if warm { WARM } else { BLUE }, if std::env::var("TRAIL_CLEARER").is_ok() { CLEARER } else { SPEC }, false);
+            let _ = tr.draw(layer.data_mut(), sw as i32, sh as i32, (0, 0), t.min(FLY_MS as f32), s, if warm { WARM } else { BLUE }, match std::env::var("TRAIL_LOOK").as_deref() { Ok("clearer") => CLEARER, Ok("clear") => CLEAR, Ok("strong") => STRONG, _ => SPEC }, false);
             frame.draw_pixmap(0, 0, layer.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
             // (the card in the corner grows in under the landing picture)
             let grown = crate::ui::thumb::grown(t);
