@@ -150,6 +150,37 @@ pub enum Item {
     Secondary,
 }
 
+thread_local! {
+    /// The page drawn last and since when it shows (None: from the first frame on, so nothing
+    /// of it plays).
+    static SHOWN: std::cell::Cell<Option<(Page, Option<std::time::Instant>)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Seconds since `page` came up in this window; large when it showed from the first frame.
+fn page_age(page: Page) -> f32 {
+    use crate::ui::anim;
+    SHOWN.with(|c| {
+        let at = match c.get() {
+            Some((p, at)) if p == page => at,
+            Some(_) => Some(anim::now()),
+            None => None,
+        };
+        c.set(Some((page, at)));
+        at.map(|t| anim::since(t).as_secs_f32()).unwrap_or(f32::MAX)
+    })
+}
+
+/// True while the failure's words fade in (D13): the window asks for frames meanwhile.
+pub fn animating() -> bool {
+    use crate::ui::anim;
+    !anim::reduced() && SHOWN.with(|c| matches!(c.get(), Some((Page::Failed, Some(t))) if anim::since(t).as_secs_f32() < anim::HOVER_IN))
+}
+
+/// The window closed: the next one starts afresh.
+pub fn closed() {
+    SHOWN.with(|c| c.set(None));
+}
+
 /// What the window shows at this moment.
 #[derive(Clone, Copy)]
 pub struct View {
@@ -196,8 +227,12 @@ pub fn draw_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<
     let found = format!("Skyshot {version} is available");
     let yours = concat!("You have ", env!("CARGO_PKG_VERSION"));
     let loading = format!("Downloading Skyshot {version}…");
-    // Text is laid on afterwards: (text, x, y, font, colour), in design units.
+    let age = page_age(v.page);
+    // Text is laid on afterwards: (text, x, y, font, colour), in design units; the two from
+    // `fading` on are the failure's words, which fade in over `anim::HOVER_IN` (Try again
+    // works from the first frame).
     let mut labels: Vec<(&str, f32, f32, Font, u32)> = Vec::new();
+    let mut fading = usize::MAX;
     let mut news_labels: Vec<(String, f32, f32, Font, u32)> = Vec::new();
     let th = |f: Font| text::measure("Ag", f, s).1 as f32 / s;
     let tw = |t: &str, f: Font| text::measure(t, f, s).0 as f32 / s;
@@ -263,6 +298,7 @@ pub fn draw_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<
             Page::Failed => {
                 // (what went wrong: the one colour and icon of every failure)
                 draw_icon(&mut pm, Icon::Warn, u(mid), u(CARD_Y + 38.0), 38.0 * s, warn());
+                fading = labels.len();
                 let t = "Skyshot could not be updated";
                 labels.push((t, mid - tw(t, Font::Strong) / 2.0, CARD_Y + 68.0, Font::Strong, ink()));
                 let t = "The download failed, or was not Skyshot's own";
@@ -338,8 +374,10 @@ pub fn draw_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<
         }
     }
     let o = M * s;
-    for (t, x, y, font, rgb) in labels {
-        text::draw(buf, lw, lh, (o + x * s).round() as i32, (o + y * s).round() as i32, t, font, rgb, 255, s);
+    let fade_a = (crate::ui::anim::progress(age, crate::ui::anim::HOVER_IN) * 255.0).round() as u8;
+    for (i, (t, x, y, font, rgb)) in labels.into_iter().enumerate() {
+        let a = if (fading..fading.saturating_add(2)).contains(&i) { fade_a } else { 255 };
+        text::draw(buf, lw, lh, (o + x * s).round() as i32, (o + y * s).round() as i32, t, font, rgb, a, s);
     }
     for (t, x, y, font, rgb) in &news_labels {
         text::draw(buf, lw, lh, (o + x * s).round() as i32, (o + y * s).round() as i32, t, *font, *rgb, 255, s);
@@ -351,6 +389,42 @@ pub fn draw_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The failure's words fade in over 90 ms when the page turns to it (D13), Try again works
+    /// from the first frame; a window that opens on it shows them whole; less motion too.
+    #[test]
+    fn the_failure_fades_in_and_try_again_is_there_at_once() {
+        use crate::ui::anim::{test_clock, test_reduced};
+        test_clock(Some(60_000_000));
+        closed();
+        let s = 1.0;
+        let (lw, lh) = (((W + 2.0 * M) * s) as i32, ((H + 2.0 * M) * s) as i32);
+        let mut buf = vec![0u8; (lw * lh * 4) as usize];
+        let mut v = View { page: Page::Working, hover: None, phase: 0.0 };
+        draw(&mut buf, lw, lh, s, &v, None, "9.9.9");
+        assert!(!animating());
+        v.page = Page::Failed;
+        draw(&mut buf, lw, lh, s, &v, None, "9.9.9");
+        assert!(animating(), "frames while the words fade in");
+        assert!(items(&v).iter().any(|(i, _)| *i == Item::Primary), "Try again is there at once");
+        test_clock(Some(60_100_000));
+        draw(&mut buf, lw, lh, s, &v, None, "9.9.9");
+        assert!(!animating());
+        // (opened on it: nothing plays)
+        closed();
+        draw(&mut buf, lw, lh, s, &v, None, "9.9.9");
+        assert!(!animating());
+        test_reduced(Some(true));
+        closed();
+        v.page = Page::Working;
+        draw(&mut buf, lw, lh, s, &v, None, "9.9.9");
+        v.page = Page::Failed;
+        draw(&mut buf, lw, lh, s, &v, None, "9.9.9");
+        assert!(!animating());
+        test_reduced(None);
+        test_clock(None);
+        closed();
+    }
 
     fn points(n: usize) -> Vec<(String, Vec<Vec<(String, bool)>>)> {
         vec![("9.9.9".to_string(), (0..n).map(|i| vec![(format!("Point {i}."), true), (" A longer sentence that tells what it does, long enough to need a second line in the box and perhaps a third one.".to_string(), false)]).collect())]

@@ -5,6 +5,7 @@
 use crate::draw::*;
 use crate::glass;
 use crate::text::{self, Font};
+use crate::ui::anim::{self, mix, spring, Glide};
 use tiny_skia::{FillRule, PathBuilder, Pixmap, PixmapMut, Transform};
 
 /// The words that differ between the systems.
@@ -64,6 +65,77 @@ pub struct View {
     pub phase: f32,
 }
 
+/// The switch's knob slides as Settings' do (D06).
+const KNOB_S: f32 = 0.14;
+/// The check of "installed" pops as the welcome's do (D13).
+const POP_S: f32 = 0.26;
+
+thread_local! {
+    /// Where the switch's knob is on its way (D06).
+    static KNOB: std::cell::Cell<Option<Glide>> = const { std::cell::Cell::new(None) };
+    /// The page drawn last and since when it shows (None: it showed from the first frame, so
+    /// nothing of it plays).
+    static SHOWN: std::cell::Cell<Option<(Page, Option<std::time::Instant>)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Where the knob of "Start with Windows" is, 0 (off) to 1 (on): it slides over `KNOB_S`
+/// when clicked, at once with less motion.
+fn knob(on: bool) -> f32 {
+    let to = on as u8 as f32;
+    KNOB.with(|k| {
+        let mut g = k.get().unwrap_or_else(|| Glide::at(to));
+        g.go(to, KNOB_S, !anim::reduced());
+        k.set(Some(g));
+        g.val()
+    })
+}
+
+/// Seconds since `page` came up in this window; large when it showed from the first frame.
+fn page_age(page: Page) -> f32 {
+    SHOWN.with(|c| {
+        let at = match c.get() {
+            Some((p, at)) if p == page => at,
+            Some(_) => Some(anim::now()),
+            None => None,
+        };
+        c.set(Some((page, at)));
+        at.map(|t| anim::since(t).as_secs_f32()).unwrap_or(f32::MAX)
+    })
+}
+
+/// True while something in the window moves by its own clock (the switch's knob, the check
+/// that pops, the failure's words fading in): the window asks for frames meanwhile.
+pub fn animating() -> bool {
+    if anim::reduced() {
+        return false;
+    }
+    let knob = KNOB.with(|k| k.get().is_some_and(|g| g.busy()));
+    let page = SHOWN.with(|c| match c.get() {
+        Some((Page::Done, Some(t))) => anim::since(t).as_secs_f32() < POP_S,
+        Some((Page::Failed, Some(t))) => anim::since(t).as_secs_f32() < anim::HOVER_IN,
+        _ => false,
+    });
+    knob || page
+}
+
+/// The window closed: the next one starts afresh.
+pub fn closed() {
+    KNOB.with(|k| k.set(None));
+    SHOWN.with(|c| c.set(None));
+}
+
+/// How far the check of "installed" has popped (`age` seconds after the page came), 0.6 to a
+/// little past 1 and back: whole at once with less motion.
+fn pop_at(age: f32) -> f32 {
+    mix(0.6, 1.0, spring(anim::progress(age, POP_S)))
+}
+
+/// How much of the failure's words show `age` seconds after the page came: they fade in over
+/// `anim::HOVER_IN` (the button to try again works from the first frame).
+fn fail_alpha(age: f32) -> u8 {
+    (anim::progress(age, anim::HOVER_IN) * 255.0).round() as u8
+}
+
 fn primary_label(v: &View) -> &'static str {
     match (v.mode, v.page) {
         (_, Page::Done) => "Done",
@@ -93,8 +165,11 @@ pub fn items(v: &View) -> Vec<(Item, [f32; 4])> {
 pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixmap>, place: &str) {
     buf.fill(0);
     let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
-    // Text is laid on afterwards: (text, x, y, font, colour), in design units.
+    let age = page_age(v.page);
+    // Text is laid on afterwards: (text, x, y, font, colour), in design units; those from
+    // `fading` on are the failure's words, as far as they have faded in.
     let mut labels: Vec<(&str, f32, f32, Font, u32)> = Vec::new();
+    let mut fading = usize::MAX;
     let th = |f: Font| text::measure("Ag", f, s).1 as f32 / s;
     let tw = |t: &str, f: Font| text::measure(t, f, s).0 as f32 / s;
     let title = match (v.mode, v.update) {
@@ -157,14 +232,14 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 labels.push((sys("Start with Windows", "Start at login"), P + 12.0, CARD_Y + 96.0 + (40.0 - th(Font::Body)) / 2.0, Font::Body, soft()));
                 let (sw, sh) = (36.0, 20.0);
                 let (sx, sy) = (W - P - 12.0 - sw, CARD_Y + 96.0 + (40.0 - sh) / 2.0);
-                if v.autostart {
-                    fill_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, ACCENT, 255);
-                    fill_circle(&mut pm, u(sx + sw - 10.0), u(sy + 10.0), 6.5 * s, 0xffffff, 255);
-                } else {
-                    fill_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, layer(), la(30));
-                    stroke_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, 1.0, layer(), la(36));
-                    fill_circle(&mut pm, u(sx + 10.0), u(sy + 10.0), 6.0 * s, muted(), 255);
-                }
+                // (the knob slides and the track's colour crosses over, as in Settings)
+                let k = knob(v.autostart);
+                fill_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, layer(), la(30));
+                stroke_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, 1.0, layer(), (la(36) as f32 * (1.0 - k)) as u8);
+                fill_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, ACCENT, (255.0 * k) as u8);
+                let kx = mix(sx + 10.0, sx + sw - 10.0, k);
+                fill_circle(&mut pm, u(kx), u(sy + 10.0), mix(6.0, 6.5, k) * s, muted(), 255);
+                fill_circle(&mut pm, u(kx), u(sy + 10.0), mix(6.0, 6.5, k) * s, 0xffffff, (255.0 * k) as u8);
             }
             (Mode::Remove, Page::Ask) | (Mode::Remove, Page::Failed) => {
                 draw_icon(&mut pm, Icon::Trash, u(P + 26.0), u(CARD_Y + 34.0), 18.0 * s, muted());
@@ -188,8 +263,10 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 fill_rrect(&mut pm, u(at), u(by), part * s, 4.0 * s, 2.0 * s, ACCENT, 255);
             }
             (_, Page::Done) => {
-                fill_circle(&mut pm, u(mid), u(CARD_Y + 38.0), 19.0 * s, ACCENT, 255);
-                draw_icon(&mut pm, Icon::Check, u(mid), u(CARD_Y + 38.0), 20.0 * s, 0xffffff);
+                // (the check pops: from 60 %, a little past, and back)
+                let k = pop_at(age);
+                fill_circle(&mut pm, u(mid), u(CARD_Y + 38.0), 19.0 * k * s, ACCENT, 255);
+                draw_icon(&mut pm, Icon::Check, u(mid), u(CARD_Y + 38.0), 20.0 * k * s, 0xffffff);
                 let t = if v.update { "Skyshot is updated" } else { "Skyshot is installed" };
                 labels.push((t, mid - tw(t, Font::Strong) / 2.0, CARD_Y + 68.0, Font::Strong, ink()));
                 let t = sys("Look for the feather in the tray, or press PrtSc", "Look for the feather in the menu bar");
@@ -198,6 +275,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             (Mode::Install, Page::Failed) => {
                 // (what went wrong: the one colour and icon of every failure)
                 draw_icon(&mut pm, Icon::Warn, u(mid), u(CARD_Y + 38.0), 38.0 * s, warn());
+                fading = labels.len();
                 let t = "Skyshot could not be installed";
                 labels.push((t, mid - tw(t, Font::Strong) / 2.0, CARD_Y + 68.0, Font::Strong, ink()));
                 let t = if BUSY.load(std::sync::atomic::Ordering::SeqCst) { "A recording is still being written. Stop it, then try again." } else { sys("Program Files could not be written to", "Applications could not be written to") };
@@ -240,8 +318,11 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         }
     }
     let o = M * s;
-    for (t, x, y, font, rgb) in labels {
-        text::draw(buf, lw, lh, (o + x * s).round() as i32, (o + y * s).round() as i32, t, font, rgb, 255, s);
+    // (the failure's words are the card's two lines: those after them are the footer's again)
+    let fade_to = fading.saturating_add(2);
+    for (i, (t, x, y, font, rgb)) in labels.into_iter().enumerate() {
+        let a = if (fading..fade_to).contains(&i) { fail_alpha(age) } else { 255 };
+        text::draw(buf, lw, lh, (o + x * s).round() as i32, (o + y * s).round() as i32, t, font, rgb, a, s);
     }
     // (the title is larger than any of the interface's fonts)
     text::draw_px(buf, lw, lh, (o + (P + 70.0) * s).round() as i32, (o + (P + 8.0) * s).round() as i32, title, 22.0 * s, ink());
@@ -251,3 +332,72 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
 /// Set by a system's installer when it gave up because a recording was still being written:
 /// the failure page then says that, and not that the folder could not be written to.
 pub static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::anim::{test_clock, test_reduced};
+
+    fn frame(v: &View) {
+        let s = 1.0;
+        let (lw, lh) = (((W + 2.0 * M) * s) as i32, ((H + 2.0 * M) * s) as i32);
+        let mut buf = vec![0u8; (lw * lh * 4) as usize];
+        draw(&mut buf, lw, lh, s, v, None, "C:\\Program Files\\Skyshot");
+    }
+
+    /// "Start with Windows" slides its knob over 140 ms as Settings' switches do (D06); the
+    /// check of "installed" pops from 60 % with a little overshoot over 260 ms, the failure's
+    /// words fade in over 90 ms (D13); a window that opens on a page, and less motion, show
+    /// it as it ends.
+    #[test]
+    fn the_switch_slides_the_check_pops_and_the_failure_fades_in() {
+        test_clock(Some(70_000_000));
+        closed();
+        let mut v = View { mode: Mode::Install, page: Page::Ask, update: false, autostart: false, hover: None, phase: 0.0 };
+        frame(&v);
+        assert_eq!(knob(false), 0.0);
+        assert!(!animating());
+        v.autostart = true;
+        frame(&v);
+        assert!(animating(), "the knob is on its way");
+        test_clock(Some(70_070_000));
+        let k = knob(true);
+        assert!(k > 0.5 && k < 1.0, "half the time, past half the way (eased): {k}");
+        test_clock(Some(70_150_000));
+        assert_eq!(knob(true), 1.0);
+        assert!(!animating());
+        // the outcome
+        v.page = Page::Working;
+        frame(&v);
+        v.page = Page::Done;
+        frame(&v);
+        assert!(animating(), "the check pops");
+        assert!((pop_at(0.0) - 0.6).abs() < 1e-3);
+        assert!(pop_at(0.2) > 1.0, "a little past: {}", pop_at(0.2));
+        assert_eq!(pop_at(0.3), 1.0);
+        test_clock(Some(70_420_000));
+        assert!(!animating());
+        assert_eq!(fail_alpha(0.0), 0);
+        assert_eq!(fail_alpha(0.045), 128);
+        assert_eq!(fail_alpha(0.1), 255);
+        // opened on Done: whole at once
+        closed();
+        frame(&v);
+        assert!(!animating());
+        // less motion: the knob is there at once, the check whole, the words too
+        test_reduced(Some(true));
+        assert_eq!(pop_at(0.0), 1.0);
+        assert_eq!(fail_alpha(0.0), 255);
+        closed();
+        v.page = Page::Ask;
+        v.autostart = false;
+        frame(&v);
+        v.autostart = true;
+        frame(&v);
+        assert_eq!(knob(true), 1.0);
+        assert!(!animating());
+        test_reduced(None);
+        test_clock(None);
+        closed();
+    }
+}
