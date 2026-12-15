@@ -784,6 +784,71 @@ pub fn paint(buf: &mut [u8], bw: i32, win: (i32, i32), pic: [i32; 4], src: &Pixm
     });
 }
 
+// The sign that something was done on the card (ui/signal.rs): Copy and Save pulse on their
+// button, while the strip says what was done. A picture that came from another computer of
+// the group slides in from the screen's right edge with "From <its name>" on it, and the
+// whole card pulses once it is in.
+
+/// How long a card from another computer takes to slide in, in milliseconds.
+/// (the Mac's card does none of this yet: docs/FEATURES.md)
+#[allow(dead_code)]
+pub const SLIDE_MS: f32 = 460.0;
+
+/// How far left of its place a card that slides in from `dist` pixels to the right is, `ms`
+/// milliseconds after it began (fast at first, settling: ease out); None once it is in. With
+/// less motion it is in at once.
+#[allow(dead_code)]
+pub fn slide_at(ms: f32, dist: f32, reduced: bool) -> Option<f32> {
+    if reduced || ms >= SLIDE_MS || dist <= 0.0 {
+        return None;
+    }
+    Some(dist * (1.0 - crate::ui::anim::ease_out(ms.max(0.0) / SLIDE_MS)))
+}
+
+/// How see-through a card is while it slides in (0.2 at the edge to whole).
+#[allow(dead_code)]
+pub fn slide_alpha(ms: f32) -> f32 {
+    0.2 + 0.8 * crate::ui::anim::ease_out((ms / SLIDE_MS).clamp(0.0, 1.0))
+}
+
+/// What the card of a picture from another computer says on it: where it is from.
+#[allow(dead_code)]
+pub fn from_words(name: &str) -> String {
+    if name.trim().is_empty() {
+        "From another computer".to_string()
+    } else {
+        format!("From {}", name.trim())
+    }
+}
+
+/// The badge "From <name>" at the top left of the picture's part of the card (`words` from
+/// `from_words`, cut to fit), drawn over what `draw_of` drew.
+#[allow(dead_code)]
+pub fn draw_from(buf: &mut [u8], lw: i32, lh: i32, s: f32, words: &str) {
+    let o = (M * s).round();
+    let words = crate::ui::panel::fit_end(words, W - 2.0 * INSET - 36.0, Font::Small, s);
+    let (tw, th) = text::measure(&words, Font::Small, s);
+    let (tw, th) = (tw as f32 / s, th as f32 / s);
+    let (x, y, w, h) = (INSET + 8.0, INSET + 6.0, tw + 16.0, 20.0);
+    if let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) {
+        fill_rrect(&mut pm, o + x * s, o + y * s, w * s, h * s, h / 2.0 * s, 0x0f141e, 205);
+        stroke_rrect(&mut pm, o + x * s, o + y * s, w * s, h * s, h / 2.0 * s, 1.0, ACCENT, 128);
+    }
+    text::draw(buf, lw, lh, (o + (x + 8.0) * s).round() as i32, (o + (y + (h - th) / 2.0) * s).round() as i32, &words, Font::Small, 0xffffff, 255, s);
+}
+
+/// Draws the pulse `t` seconds after a click over what `draw_of` drew: on a button of the
+/// strip (`on`), or with None on the whole card.
+#[allow(clippy::too_many_arguments, dead_code)]
+pub fn draw_signal(buf: &mut [u8], lw: i32, lh: i32, s: f32, kind: Kind, on: Option<Item>, t: f32) {
+    let o = (M * s).round();
+    let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
+    match on.and_then(|it| items_of(kind).into_iter().find(|(i, _)| *i == it)) {
+        Some((_, [x, y, w, h])) => crate::ui::signal::draw_pulse(&mut pm, o + x * s, o + y * s, w * s, h * s, 7.0 * s, s, t),
+        None => crate::ui::signal::draw_pulse(&mut pm, o, o, W * s, H * s, CARD_R * s, s, t),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1505,5 +1570,65 @@ mod tests {
         println!("the card at 200 %: {best:.2} ms a frame");
         // (generous for a slow test machine; a frame of the way in has 8.3 ms)
         assert!(best < 6.0, "{best:.2} ms a frame");
+    }
+
+    #[test]
+    fn a_card_from_another_computer_slides_in_and_says_where_from() {
+        // (from the edge, fast at first, in by 460 ms; at once with less motion)
+        assert_eq!(slide_at(0.0, 300.0, false), Some(300.0));
+        let half = slide_at(SLIDE_MS / 2.0, 300.0, false).unwrap();
+        assert!(half > 0.0 && half < 60.0, "{half}");
+        let mut last = 301.0;
+        for ms in (0..460).step_by(20) {
+            let d = slide_at(ms as f32, 300.0, false).unwrap();
+            assert!(d < last);
+            last = d;
+        }
+        assert_eq!(slide_at(SLIDE_MS, 300.0, false), None);
+        assert_eq!(slide_at(0.0, 300.0, true), None);
+        assert!((slide_alpha(0.0) - 0.2).abs() < 1e-6 && (slide_alpha(SLIDE_MS) - 1.0).abs() < 1e-6);
+        assert_eq!(from_words("MacBook Pro"), "From MacBook Pro");
+        assert_eq!(from_words(" "), "From another computer");
+        // (the badge lies on the picture's part, a long name cut short)
+        let s = 1.0;
+        let (lw, lh) = (((W + 2.0 * M) * s) as i32, ((H + 2.0 * M) * s) as i32);
+        let mut buf = vec![0u8; (lw * lh * 4) as usize];
+        draw_from(&mut buf, lw, lh, s, &from_words("A computer with a very long name indeed, longer than any card"));
+        let o = M as i32;
+        for y in 0..lh {
+            for x in 0..lw {
+                if buf[((y * lw + x) * 4 + 3) as usize] > 0 {
+                    assert!(x >= o && x < o + W as i32 && y >= o && (y as f32) < o as f32 + PIC_H, "{x},{y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_button_pulses_in_its_place_and_the_card_within_its_room() {
+        let s = 1.5;
+        let (lw, lh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
+        let o = (M * s).round();
+        for (on, rect) in [(Some(Item::Copy), None), (Some(Item::Save), None), (None, Some([0.0, 0.0, W, H]))] {
+            let r = rect.unwrap_or_else(|| items().into_iter().find(|(i, _)| Some(*i) == on).unwrap().1);
+            let mut buf = vec![0u8; (lw * lh * 4) as usize];
+            draw_signal(&mut buf, lw, lh, s, Kind::Shot, on, 0.1);
+            if crate::ui::anim::reduced() {
+                assert!(buf.iter().all(|b| *b == 0));
+                continue;
+            }
+            let [bx, by, bw, bh] = crate::ui::signal::pulse_bounds(o + r[0] * s, o + r[1] * s, r[2] * s, r[3] * s, s);
+            assert!(bx >= 0.0 && by >= 0.0 && bx + bw <= lw as f32 && by + bh <= lh as f32, "the pulse fits the window");
+            let mut inked = 0;
+            for y in 0..lh {
+                for x in 0..lw {
+                    if buf[((y * lw + x) * 4 + 3) as usize] > 0 {
+                        inked += 1;
+                        assert!(x as f32 >= bx - 1.0 && (x as f32) < bx + bw + 1.0 && y as f32 >= by - 1.0 && (y as f32) < by + bh + 1.0, "{x},{y} for {on:?}");
+                    }
+                }
+            }
+            assert!(inked > 0);
+        }
     }
 }

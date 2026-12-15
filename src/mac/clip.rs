@@ -215,7 +215,8 @@ fn tell_once() {
 }
 
 /// A clip arrived from another computer (on a connection's thread): to the main thread.
-fn arrived(text: String) {
+/// (`_from`: that computer's name, for the sign of it; see docs/FEATURES.md)
+fn arrived(text: String, _from: String) {
     // (only the newest waits: the clipboard holds one thing, so older ones are let go)
     let was = PENDING_TEXT.lock().map(|mut p| p.replace(text).is_some()).unwrap_or(true);
     if !was {
@@ -239,7 +240,7 @@ fn prepare_local(pb: &AnyObject) {
 
 /// A screenshot arrived from another computer (on a connection's thread; sync has already put
 /// it in the history): to the main thread.
-fn arrived_picture(png: Vec<u8>) {
+fn arrived_picture(png: Vec<u8>, _from: String) {
     let was = PENDING_PICTURE.lock().map(|mut p| p.replace(png).is_some()).unwrap_or(true);
     if !was {
         super::picture_arrived(0);

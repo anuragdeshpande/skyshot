@@ -50,10 +50,11 @@ pub const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 const CF_UNICODETEXT: u32 = 13;
 
 static TRAY: AtomicIsize = AtomicIsize::new(0);
-/// Clips that came in, waiting for the main thread (a few at most: older ones go).
-static INBOX: std::sync::Mutex<std::collections::VecDeque<String>> = std::sync::Mutex::new(std::collections::VecDeque::new());
-/// The newest screenshot that came in, waiting for the main thread.
-static PICTURE: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
+/// Clips that came in, waiting for the main thread (a few at most: older ones go), each with
+/// the name of the computer it came from.
+static INBOX: std::sync::Mutex<std::collections::VecDeque<(String, String)>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+/// The newest screenshot that came in, waiting for the main thread, and where it came from.
+static PICTURE: std::sync::Mutex<Option<(Vec<u8>, String)>> = std::sync::Mutex::new(None);
 /// The clipboard's sequence number right after Skyshot itself put a clip there: that change
 /// is not sent back.
 static OURS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -74,16 +75,17 @@ pub fn start(tray: HWND) {
 }
 
 /// (on a connection's thread) Hands the screenshot to the main thread.
-fn arrived_picture(png: Vec<u8>) {
-    *PICTURE.lock().unwrap_or_else(|e| e.into_inner()) = Some(png);
+fn arrived_picture(png: Vec<u8>, from: String) {
+    *PICTURE.lock().unwrap_or_else(|e| e.into_inner()) = Some((png, from));
     unsafe {
         PostMessageW(TRAY.load(Ordering::SeqCst) as HWND, WM_SYNC_PICTURE, 0, 0);
     }
 }
 
-/// (main thread) A screenshot that came in goes on the clipboard, as a picture and as a PNG.
+/// (main thread) A screenshot that came in goes on the clipboard, as a picture and as a PNG;
+/// with the notes on, its card slides in at the corner and says where it came from.
 pub fn deliver_picture() {
-    let Some(png) = PICTURE.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    let Some((png, from)) = PICTURE.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
     if !config::get().share_pictures || !sync::active() {
         return;
     }
@@ -96,6 +98,10 @@ pub fn deliver_picture() {
         // made here right after it is not taken for it)
         if let Some(seq) = super::files::copy_marked(tray, &img, Some(&png), true) {
             OURS.store(seq, Ordering::SeqCst);
+            if config::get().toasts && super::signal::may_show() {
+                crate::sound::play(crate::sound::Sound::TextCopied);
+                super::thumb::show_from(img, &from);
+            }
         }
     }
 }
@@ -108,10 +114,10 @@ pub fn share_picture(png: Vec<u8>) {
 }
 
 /// (on a connection's thread) Hands the text to the main thread.
-fn arrived(text: String) {
+fn arrived(text: String, from: String) {
     {
         let mut q = INBOX.lock().unwrap_or_else(|e| e.into_inner());
-        q.push_back(text);
+        q.push_back((text, from));
         while q.len() > 4 {
             q.pop_front();
         }
@@ -122,12 +128,15 @@ fn arrived(text: String) {
     }
 }
 
-/// (main thread) A clip that arrived goes on the clipboard, with Windows' line ends.
+/// (main thread) A clip that arrived goes on the clipboard, with Windows' line ends; with the
+/// notes on, a small chip near the corner says where it came from (nothing more: text comes
+/// often, and must not be in the way).
 pub fn deliver() {
     // (the newest one: the clipboard holds one thing)
-    let Some(text) = INBOX.lock().unwrap_or_else(|e| e.into_inner()).drain(..).last() else { return };
-    if config::get().share_clip && sync::active() {
-        set_text(&text.replace('\n', "\r\n"), false);
+    let Some((text, from)) = INBOX.lock().unwrap_or_else(|e| e.into_inner()).drain(..).last() else { return };
+    if config::get().share_clip && sync::active() && set_text(&text.replace('\n', "\r\n"), false) && config::get().toasts {
+        crate::sound::play(crate::sound::Sound::TextCopied);
+        super::signal::chip_near_corner(&super::signal::text_from(&from));
     }
 }
 

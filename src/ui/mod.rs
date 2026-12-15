@@ -19,6 +19,7 @@ pub mod setlive;
 pub mod welcome;
 pub mod words;
 pub mod setup;
+pub mod signal;
 pub mod stitch;
 pub mod thumb;
 pub mod trim;

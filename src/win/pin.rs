@@ -22,6 +22,8 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const FADE_TIMER: usize = 7;
 /// The timer that draws the picture properly once a zoom has come to rest.
 const SETTLE_TIMER: usize = 8;
+/// The frames of the sign of what was just done (`sign`).
+const SIGN_TIMER: usize = 9;
 
 struct Pin {
     hwnd: HWND,
@@ -59,6 +61,10 @@ struct Pin {
     drawn: (i32, i32),
     /// While a zoom goes on: the last drawing stretched, and where its window stands.
     quick: Option<(Layer, i32, i32)>,
+    /// The sign of what was just done (ui/signal.rs: the picture pulses, a chip with the word
+    /// on it), and since when; with the drawing under it, which each of its frames starts from.
+    sign: Option<(&'static str, std::time::Instant)>,
+    base: Option<Vec<u8>>,
 }
 
 enum Act {
@@ -125,6 +131,54 @@ impl Pin {
         pin::draw_with(layer.bytes(), lw, lh, self.s, pw, ph, &v, self.clear);
         self.drawn = (pw, ph);
         self.quick = None;
+        // (the sign over it: the drawing is kept, for its next frames to start from)
+        self.base = None;
+        if let Some((word, at)) = self.sign {
+            self.base = Some(layer.bytes().to_vec());
+            pin::draw_signal(layer.bytes(), lw, lh, self.s, pw, ph, word, crate::ui::anim::since(at).as_secs_f32());
+        }
+        self.present();
+    }
+
+    /// Shows the sign of what was just done (`word`: "Copied") on the picture.
+    fn sign(&mut self, word: &'static str) {
+        self.sign = Some((word, crate::ui::anim::now()));
+        self.show();
+        unsafe {
+            SetTimer(self.hwnd, SIGN_TIMER, 15, None);
+        }
+    }
+
+    /// A frame of the sign: the drawing under it, and the sign as it is now; once over, the
+    /// drawing alone. (The picture itself is not drawn again: a large one would be slow.)
+    fn sign_frame(&mut self) {
+        let Some((word, at)) = self.sign else {
+            unsafe { KillTimer(self.hwnd, SIGN_TIMER) };
+            return;
+        };
+        let t = crate::ui::anim::since(at).as_secs_f32();
+        let over = !crate::ui::signal::busy(t);
+        if over {
+            self.sign = None;
+            unsafe { KillTimer(self.hwnd, SIGN_TIMER) };
+        }
+        // (while a zoom goes on, its stretched drawing shows: the proper one comes after it)
+        if self.quick.is_some() {
+            return;
+        }
+        let (pw, ph) = self.drawn;
+        let s = self.s;
+        let (Some(layer), Some(base)) = (self.layer.as_mut(), self.base.as_ref()) else { return self.show() };
+        if base.len() != layer.bytes().len() {
+            return self.show();
+        }
+        let (lw, lh) = (layer.w, layer.h);
+        layer.bytes().copy_from_slice(base);
+        if over {
+            self.base = None;
+        } else {
+            pin::draw_signal(layer.bytes(), lw, lh, s, pw, ph, word, t);
+        }
         self.present();
     }
 
@@ -317,7 +371,7 @@ pub fn open_with(img: Image, x: i32, y: i32, clear: bool) -> bool {
                 (1.0, x, y)
             }
         };
-        let mut p = Pin { hwnd, img, pm, zoom, x, y, s, layer: None, over: false, hover: None, press: None, drag: None, resize: None, send: false, sent: Vec::new(), clear, alpha: 1.0, fade: None, drawn: (0, 0), quick: None };
+        let mut p = Pin { hwnd, img, pm, zoom, x, y, s, layer: None, over: false, hover: None, press: None, drag: None, resize: None, send: false, sent: Vec::new(), clear, alpha: 1.0, fade: None, drawn: (0, 0), quick: None, sign: None, base: None };
         p.show();
         if p.layer.is_none() {
             DestroyWindow(hwnd);
@@ -334,6 +388,49 @@ pub fn open_with(img: Image, x: i32, y: i32, clear: bool) -> bool {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
     true
+}
+
+/// Does `f` with the pin of that window, when it is there and free.
+fn with_pin(hwnd: HWND, f: impl FnOnce(&mut Pin)) {
+    PINS.with(|p| {
+        if let Ok(mut p) = p.try_borrow_mut() {
+            if let Some(x) = p.iter_mut().find(|x| x.hwnd == hwnd) {
+                f(x);
+            }
+        }
+    });
+}
+
+/// The picture pinned last shows the sign of what was done (`word`: "Pinned", from the card),
+/// with the quiet click.
+pub fn sign_newest(word: &'static str) {
+    crate::sound::play(crate::sound::Sound::TextCopied);
+    if !super::signal::may_show() {
+        return;
+    }
+    PINS.with(|p| {
+        if let Ok(mut p) = p.try_borrow_mut() {
+            if let Some(x) = p.last_mut() {
+                x.sign(word);
+            }
+        }
+    });
+}
+
+/// (before the screen is taken) Every sign on a pinned picture goes at once: it is never in
+/// a screenshot. True when there was one.
+pub fn hush() -> bool {
+    PINS.with(|p| {
+        let Ok(mut p) = p.try_borrow_mut() else { return false };
+        let mut any = false;
+        for x in p.iter_mut().filter(|x| x.sign.is_some()) {
+            x.sign = None;
+            unsafe { KillTimer(x.hwnd, SIGN_TIMER) };
+            x.show();
+            any = true;
+        }
+        any
+    })
 }
 
 fn close(hwnd: HWND) {
@@ -400,8 +497,10 @@ fn perform(hwnd: HWND, act: Act) {
             let Some(img) = copy() else { return };
             let copied = if clear { crate::overlay::copy_clear(&img) } else { crate::overlay::copy_out(img) };
             if copied {
-                if config::get().toasts {
-                    crate::notify("Copied to the clipboard", "");
+                // (said on the picture itself: it pulses, "Copied" on it, and the quiet click)
+                crate::sound::play(crate::sound::Sound::TextCopied);
+                if super::signal::may_show() {
+                    with_pin(hwnd, |p| p.sign("Copied"));
                 }
             } else {
                 crate::sound::play(crate::sound::Sound::Error);
@@ -566,6 +665,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if p.quick.is_some() || p.over {
                     p.show();
                 }
+                Some((0, Act::None))
+            }
+            WM_TIMER if wp == SIGN_TIMER => {
+                p.sign_frame();
                 Some((0, Act::None))
             }
             WM_TIMER if wp == FADE_TIMER => {
@@ -798,7 +901,7 @@ mod tests {
     fn pinned(hwnd: HWND) {
         let img = Image { w: 6, h: 4, px: [9u8, 8, 7, 255].repeat(24) };
         let pm = pin::prepare(&img).unwrap();
-        PINS.with(|p| p.borrow_mut().push(Pin { hwnd, img, pm, zoom: 1.5, x: 30, y: 40, s: 1.0, layer: None, over: true, hover: Some(Item::MarkUp), press: None, drag: None, resize: None, send: false, sent: vec!["a".into()], clear: false, alpha: 1.0, fade: None, drawn: (0, 0), quick: None }));
+        PINS.with(|p| p.borrow_mut().push(Pin { hwnd, img, pm, zoom: 1.5, x: 30, y: 40, s: 1.0, layer: None, over: true, hover: Some(Item::MarkUp), press: None, drag: None, resize: None, send: false, sent: vec!["a".into()], clear: false, alpha: 1.0, fade: None, drawn: (0, 0), quick: None, sign: None, base: None }));
     }
 
     /// What of a pin must be the same after a Mark up that did not open.
@@ -856,7 +959,7 @@ mod tests {
             let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class.as_ptr(), std::ptr::null(), WS_POPUP, x, y, 10, 10, null_mut(), null_mut(), hinst, null_mut());
             assert!(!hwnd.is_null());
             let pm = pin::prepare(&img).expect("a picture");
-            let mut p = Pin { hwnd, img, pm, zoom, x, y, s, layer: None, over: false, hover: None, press: None, drag: None, resize: None, send: false, sent: Vec::new(), clear: false, alpha: 1.0, fade: None, drawn: (0, 0), quick: None };
+            let mut p = Pin { hwnd, img, pm, zoom, x, y, s, layer: None, over: false, hover: None, press: None, drag: None, resize: None, send: false, sent: Vec::new(), clear: false, alpha: 1.0, fade: None, drawn: (0, 0), quick: None, sign: None, base: None };
             p.show();
             PINS.with(|pins| pins.borrow_mut().push(p));
             hwnd

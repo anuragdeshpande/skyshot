@@ -71,6 +71,14 @@ struct Thumb {
     excluded: bool,
     /// Hidden for a moment: while the screen is taken, or while Mark up opens on its picture.
     hidden: bool,
+    /// The sign of what was just done (ui/signal.rs): a pulse on that button, or with None on
+    /// the whole card, and since when.
+    pulse: Option<(Option<Item>, Instant)>,
+    /// A picture that came from another computer: "From <its name>" on it (`show_from`)...
+    from: Option<String>,
+    /// ...and it slides in from the screen's right edge: since when, and from how far to the
+    /// right of its place (pixels).
+    slide: Option<(Instant, f32)>,
 }
 
 /// The picture on its way to the card: a window of its own, as large as the picture is at
@@ -203,6 +211,12 @@ impl Thumb {
     fn render(&mut self) {
         let (lw, lh) = (self.layer.w, self.layer.h);
         thumb::draw_of(self.layer.bytes(), lw, lh, self.s, &self.view, self.kind, self.bd.as_ref(), &self.small);
+        if let Some(words) = &self.from {
+            thumb::draw_from(self.layer.bytes(), lw, lh, self.s, words);
+        }
+        if let Some((on, at)) = self.pulse {
+            thumb::draw_signal(self.layer.bytes(), lw, lh, self.s, self.kind, on, anim::since(at).as_secs_f32());
+        }
         // (on its way in, only what has grown in around the picture so far)
         if self.grown < 1.0 {
             let (x, y) = thumb::slot(self.small.width(), self.small.height(), self.s);
@@ -275,8 +289,30 @@ impl Thumb {
                 }
             }
         }
+        // (a card from another computer slides in from the screen's edge, and pulses once in)
+        let mut slid = 1.0;
+        if let Some((at, dist)) = self.slide {
+            let ms = anim::since(at).as_secs_f32() * 1000.0;
+            match thumb::slide_at(ms, dist, anim::reduced()) {
+                Some(d) => {
+                    off += d;
+                    slid = thumb::slide_alpha(ms);
+                }
+                None => {
+                    self.slide = None;
+                    self.pulse = Some((None, anim::now()));
+                }
+            }
+        }
+        // (the frames of the pulse; once over, drawn without it)
+        if let Some((_, at)) = self.pulse {
+            if anim::since(at).as_secs_f32() >= crate::ui::signal::PULSE_S || anim::reduced() {
+                self.pulse = None;
+            }
+            self.render();
+        }
         let Some(a) = note::alpha_at(self.start.elapsed().as_millis(), thumb::hold_ms(self.kind)) else { return false };
-        let a = (a as f32 * thumb::swipe_alpha(off / self.s)).round() as u8;
+        let a = (a as f32 * thumb::swipe_alpha(off / self.s) * slid).round() as u8;
         self.shown = off.round() as i32;
         self.layer.present(self.hwnd, self.pos.0 + self.shown, self.pos.1, a);
         true
@@ -303,6 +339,24 @@ pub fn show_pdf(img: Image, file: &std::path::Path) {
 /// its folder.
 pub fn show_film(label: &str, img: Image, file: &std::path::Path) {
     show_of(label, img, Kind::Film, Some(file.to_path_buf()), false)
+}
+
+/// The card of a screenshot that came from another computer of the group and is on the
+/// clipboard now: it slides in from the screen's right edge, says where it is from, and
+/// pulses once it is in. (With less motion it is simply there.)
+pub fn show_from(img: Image, from: &str) {
+    // (it flies from nowhere: a capture made a moment ago is not where it comes from)
+    FROM.with(|f| f.set(None));
+    show_of("On the clipboard", img, Kind::Shot, None, false);
+    THUMB.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return };
+        let Some(t) = g.as_mut() else { return };
+        t.from = Some(thumb::from_words(from));
+        // (from just past the edge of its screen: its window's left side on that edge)
+        let dist = (t.area.right - t.pos.0).max(0) as f32;
+        t.slide = (!anim::reduced()).then(|| (anim::now(), dist));
+        t.render();
+    });
 }
 
 fn show_of(label: &str, img: Image, kind: Kind, file: Option<std::path::PathBuf>, clear: bool) {
@@ -359,7 +413,7 @@ fn show_of(label: &str, img: Image, kind: Kind, file: Option<std::path::PathBuf>
         let path = thumb::flight(from, (img.w, img.h), to, anim::reduced() || crate::test_env("SKYSHOT_FLIGHT_REDUCED").is_some());
         let fly = path.filter(|_| excluded).and_then(|path| fly_window(hinst, hwnd, path, thumb::Sprite::new(full, small.width(), clear), s));
         let flies = fly.is_some();
-        let mut t = Thumb { hwnd, layer, bd, s, pos: (x, y), area: wa, img, clear, small, view: View { label: label.to_string(), hover: None }, start: Instant::now(), tracking: false, inside: false, kind, file, press: None, swipe: None, settle: None, shown: 0, enter: None, fly, grown: if flies { 0.0 } else { 1.0 }, excluded, hidden: false };
+        let mut t = Thumb { hwnd, layer, bd, s, pos: (x, y), area: wa, img, clear, small, view: View { label: label.to_string(), hover: None }, start: Instant::now(), tracking: false, inside: false, kind, file, press: None, swipe: None, settle: None, shown: 0, enter: None, fly, grown: if flies { 0.0 } else { 1.0 }, excluded, hidden: false, pulse: None, from: None, slide: None };
         t.render();
         t.layer.present(hwnd, x, y, 0);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -551,14 +605,17 @@ fn perform(act: Act) {
             let edge = (EDGE * t.s).round() as i32;
             let x = (t.area.right - edge - t.img.w as i32).max(t.area.left + edge);
             let y = (t.area.bottom - edge - t.img.h as i32).max(t.area.top + edge);
-            if !super::pin::open_with(t.img, x, y, t.clear) {
+            if super::pin::open_with(t.img, x, y, t.clear) {
+                // (the card is gone: the picture it became says so)
+                super::pin::sign_newest("Pinned");
+            } else {
                 crate::notify("Skyshot", "Pin limit reached. Close a pinned picture and try again.");
             }
         }
         Act::Copy => {
             let Some((img, clear)) = THUMB.with(|t| t.borrow().as_ref().map(|t| (t.img.clone(), t.clear))) else { return };
             let ok = if clear { super::overlay::copy_clear(&img) } else { super::overlay::copy_out(img) };
-            said(if ok { "Copied" } else { "Could not copy" });
+            said_on(if ok { "Copied" } else { "Could not copy" }, ok.then_some(Item::Copy));
         }
         Act::Save => {
             let Some((img, clear)) = THUMB.with(|t| t.borrow().as_ref().map(|t| (t.img.clone(), t.clear))) else { return };
@@ -569,7 +626,7 @@ fn perform(act: Act) {
             if !ok && std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
                 let _ = std::fs::remove_file(&path);
             }
-            said(if ok { "Saved" } else { "Could not save" });
+            said_on(if ok { "Saved" } else { "Could not save" }, ok.then_some(Item::Save));
         }
     }
 }
@@ -873,14 +930,27 @@ fn drag_file_in(dir: &std::path::Path, img: &Image, clear: bool) -> Option<std::
 
 /// The card says what was just done, and stays a few seconds more.
 fn said(what: &str) {
-    THUMB.with(|c| {
-        if let Some(t) = c.borrow_mut().as_mut() {
-            t.view.label = what.to_string();
-            t.view.hover = None;
-            t.start = Instant::now() - std::time::Duration::from_millis(note::FADE_IN as u64);
-            t.render();
+    said_on(what, None)
+}
+
+/// The same; when it was done (`on`: the button pressed), that button pulses and the quiet
+/// click is heard (ui/signal.rs).
+fn said_on(what: &str, on: Option<Item>) {
+    let done = THUMB.with(|c| {
+        let mut g = c.borrow_mut();
+        let Some(t) = g.as_mut() else { return false };
+        t.view.label = what.to_string();
+        t.view.hover = None;
+        t.start = Instant::now() - std::time::Duration::from_millis(note::FADE_IN as u64);
+        if on.is_some() && super::signal::may_show() {
+            t.pulse = Some((on, anim::now()));
         }
+        t.render();
+        true
     });
+    if done && on.is_some() {
+        crate::sound::play(crate::sound::Sound::TextCopied);
+    }
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1108,7 +1178,7 @@ mod tests {
 
     /// A card with no window on the screen (its window handle is none: nothing is shown).
     fn card(excluded: bool) {
-        let t = Thumb { hwnd: null_mut(), layer: Layer::new(20, 20).unwrap(), bd: None, s: 1.0, pos: (0, 0), area: unsafe { zeroed() }, img: pic(), clear: false, small: Pixmap::new(8, 5).unwrap(), view: View { label: "Copied".into(), hover: None }, start: Instant::now(), tracking: false, inside: false, kind: Kind::Shot, file: None, press: None, swipe: None, settle: None, shown: 0, enter: None, fly: None, grown: 1.0, excluded, hidden: false };
+        let t = Thumb { hwnd: null_mut(), layer: Layer::new(20, 20).unwrap(), bd: None, s: 1.0, pos: (0, 0), area: unsafe { zeroed() }, img: pic(), clear: false, small: Pixmap::new(8, 5).unwrap(), view: View { label: "Copied".into(), hover: None }, start: Instant::now(), tracking: false, inside: false, kind: Kind::Shot, file: None, press: None, swipe: None, settle: None, shown: 0, enter: None, fly: None, grown: 1.0, excluded, hidden: false, pulse: None, from: None, slide: None };
         THUMB.with(|c| *c.borrow_mut() = Some(t));
     }
 

@@ -549,8 +549,8 @@ pub struct View {
     pub this: &'static str,
     /// The window is pinned: it stays open, above everything.
     pub pinned: bool,
-    /// Something was just done with an entry: which one, how far the sign of it has faded
-    /// (0 to 1), and what.
+    /// Something was just done with an entry: which one, how far its sign (ui/signal.rs: a
+    /// pulse and a chip) has come (0 to 1 over `signal::CHIP_S`; see `flash_secs`), and what.
     pub flash: Option<(usize, f32, Did)>,
 }
 
@@ -715,6 +715,8 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         CHROME.with(|c| *c.borrow_mut() = Some((key, buf.to_vec())));
     }
     let mut labels: Vec<(String, f32, f32, Font, u32)> = Vec::new();
+    // (the middle of the row that shows what was just done, in units: its chip)
+    let mut chip: Option<(f32, f32)> = None;
     let field = FIELD.with(|f| f.borrow().clone());
     let words = terms(&field.query);
     let th = |f: Font| text::measure("Ag", f, s).1 as f32 / s;
@@ -869,10 +871,11 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 fill_rect(&mut pm, u(P + 12.0), u(y).round(), (W - 2.0 * P - 24.0) * s, 1.0, layer(), la(14));
             }
             let on_row = v.hover == Some(item) || v.hover == Some(Item::RowPin(i)) || v.hover == Some(Item::RowEdit(i));
-            // Just pasted or copied: the row lights up and says so, and both fade.
-            let flash = v.flash.filter(|(row, _, _)| *row == i).map(|(_, p, did)| (1.0 - p.clamp(0.0, 1.0), did));
-            if let Some((a, _)) = flash {
-                fill_rrect(&mut pm, u(x), u(y + 2.0), w * s, (h - 4.0) * s, 7.0 * s, ACCENT, (70.0 * a) as u8);
+            // Just pasted or copied (pinned, unpinned): the row pulses, and a chip on it says
+            // what was done (ui/signal.rs; drawn over the words, below).
+            if let Some((_, p, _)) = v.flash.filter(|(row, _, _)| *row == i) {
+                crate::ui::signal::draw_pulse(&mut pm, u(x), u(y + 2.0), w * s, (h - 4.0) * s, 7.0 * s, s, flash_secs(p));
+                chip = Some((x + w / 2.0, y + h / 2.0));
             }
             // The entry's pin, at the far right, on every row: coloured on a pinned entry,
             // faint on the others, clearer under the pointer.
@@ -906,19 +909,15 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 let rgb = if e.pinned { ACCENT } else if hot { ink() } else if on_row { soft() } else { faint() };
                 draw_icon(&mut pm, Icon::Pin, u(x + w - 18.0), u(y + h / 2.0), 13.0 * s, rgb);
             }
-            // Right: where it came from and how long ago (or what was just done with it);
-            // left: the text, up to them.
-            let (meta, meta_rgb) = match flash {
-                Some((a, did)) if a > 0.25 => (did.word().to_string(), ACCENT),
-                // (a picture in a searched list: the room is for the words found on it)
-                _ if !words.is_empty() && e.is_image() => (String::new(), muted()),
-                _ => (came(if e.from.is_empty() { v.this } else { e.from.as_str() }, &age(e.at), meta_room(e), s), muted()),
+            // Right: where it came from and how long ago; left: the text, up to them.
+            // (a picture in a searched list: the room is for the words found on it)
+            let (meta, meta_rgb) = if !words.is_empty() && e.is_image() {
+                (String::new(), muted())
+            } else {
+                (came(if e.from.is_empty() { v.this } else { e.from.as_str() }, &age(e.at), meta_room(e), s), muted())
             };
             let meta = crate::ui::panel::fit_end(&meta, meta_room(e), Font::Small, s);
             let mw = tw(&meta, Font::Small);
-            if let Some((a, _)) = flash.filter(|(a, _)| *a > 0.25) {
-                draw_icon(&mut pm, Icon::Check, u(x + w - 10.0 - side - mw - 12.0), u(y + h / 2.0), 13.0 * s * (0.7 + 0.3 * a.min(1.0)), ACCENT);
-            }
             let (x, w) = (x, w - side);
             labels.push((meta, x + w - 10.0 - mw, y + (h - th(Font::Small)) / 2.0, Font::Small, meta_rgb));
             let mut left = x + 10.0;
@@ -1013,6 +1012,16 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
     }
     // (the title is larger than any of the interface's fonts)
     text::draw_px(buf, lw, lh, (o + (P + 62.0) * s).round() as i32, (o + (P + 4.0) * s).round() as i32, "Clipboard history", 22.0 * s, ink());
+    // The chip of what was just done, over its row.
+    if let (Some((cx, cy)), Some((_, p, did))) = (chip, v.flash) {
+        crate::ui::signal::draw_chip(buf, lw, lh, o + cx * s, o + cy * s, did.word(), s, flash_secs(p));
+    }
+}
+
+/// The seconds into the sign of what was done with an entry, from how far it has come (the
+/// view's `flash`, 0 to 1 over `signal::CHIP_S`).
+pub fn flash_secs(p: f32) -> f32 {
+    p.clamp(0.0, 1.0) * crate::ui::signal::CHIP_S
 }
 
 /// Keeps the selected entry in view.

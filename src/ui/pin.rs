@@ -391,6 +391,21 @@ pub fn draw_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: 
     crate::text::draw(buf, lw, lh, (x + lx + (lwd - tw as f32) / 2.0).round() as i32, (y + ly + (lht - th as f32) / 2.0).round() as i32, words, crate::text::Font::Body, soft(), 255, s);
 }
 
+/// The sign that something was done with the pinned picture (Copy; and a picture that was
+/// just pinned from the card): the whole picture pulses and a chip with `word` stands in its
+/// middle, `t` seconds after the click (ui/signal.rs). Drawn over what `draw_with` drew, into
+/// the same buffer: the picture is pw x ph pixels, `M` units in.
+/// (the Mac's pin does not call it yet: docs/FEATURES.md)
+#[allow(clippy::too_many_arguments, dead_code)]
+pub fn draw_signal(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, word: &str, t: f32) {
+    let o = (M * s).round();
+    let (w, h) = (pw as f32, ph as f32);
+    if let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) {
+        crate::ui::signal::draw_pulse(&mut pm, o, o, w, h, (5.0 * s).min(w.min(h) / 4.0), s, t);
+    }
+    crate::ui::signal::draw_chip(buf, lw, lh, o + w / 2.0, o + h / 2.0, word, s, t);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -632,5 +647,27 @@ mod tests {
         assert_eq!((nx + nw, ny), (x + pw, y));
         let (nx, ny) = anchored(Corner::TopRight, x, y, pw, ph, nw, nh);
         assert_eq!((nx, ny + nh), (x, y + ph));
+    }
+
+    #[test]
+    fn the_sign_of_a_copy_lies_on_the_picture_and_its_room() {
+        let (pw, ph, s) = (200, 120, 1.0);
+        let m = (M * s).round() as i32;
+        let (lw, lh) = (pw + 2 * m, ph + 2 * m);
+        let mut buf = vec![0u8; (lw * lh * 4) as usize];
+        draw_signal(&mut buf, lw, lh, s, pw, ph, "Copied", 0.15);
+        // (the band reaches out from the picture's edge, within the room around it)
+        let a = |x: i32, y: i32| buf[((y * lw + x) * 4 + 3) as usize];
+        // (with less motion asked of the system there is no pulse, only the chip)
+        if !crate::ui::anim::reduced() {
+            assert!(a(m + pw / 2, m - 3) > 0, "the band above the picture");
+        }
+        assert_eq!(a(2, 2), 0, "nothing in the far corner");
+        // (the chip in the middle)
+        assert!(a(m + pw / 2, m + ph / 2) > 200);
+        // (over: nothing)
+        let mut none = vec![0u8; buf.len()];
+        draw_signal(&mut none, lw, lh, s, pw, ph, "Copied", crate::ui::signal::CHIP_S);
+        assert!(none.iter().all(|b| *b == 0));
     }
 }
