@@ -66,73 +66,7 @@ struct Motion {
     hot: Hot<Item>,
 }
 
-/// One window's buttons under the pointer (DESIGN "Motion": 90 ms): the one pointed at fades
-/// in over `anim::HOVER_IN`, the one left fades out over `anim::HOVER_OUT` (`anim::Leave`), and
-/// one held down is firmer at once, easing back when let go (`anim::Press`). The panel, Devices
-/// and the list to pick from keep one each in their shared drawing, so that every system's
-/// window gets it by drawing; only the press needs the window to say when the button goes down
-/// and up.
-#[derive(Clone, Copy)]
-pub struct Hot<T: Copy + PartialEq> {
-    item: Option<T>,
-    since: Option<std::time::Instant>,
-    leave: crate::ui::anim::Leave<T>,
-    press: crate::ui::anim::Press<T>,
-}
-
-impl<T: Copy + PartialEq> Hot<T> {
-    pub const fn new() -> Hot<T> {
-        Hot { item: None, since: None, leave: crate::ui::anim::Leave::new(), press: crate::ui::anim::Press::new() }
-    }
-
-    /// What the pointer is on at this frame.
-    pub fn track(&mut self, item: Option<T>) {
-        if item != self.item {
-            self.item = item;
-            self.since = Some(crate::ui::anim::now());
-        }
-        self.leave.track(self.item, self.in_a());
-    }
-
-    fn in_a(&self) -> f32 {
-        match (self.item, self.since) {
-            (Some(_), Some(t)) => crate::ui::anim::progress(crate::ui::anim::since(t).as_secs_f32(), crate::ui::anim::HOVER_IN),
-            (Some(_), None) => 1.0,
-            _ => 0.0,
-        }
-    }
-
-    /// How lit `item` is by its hover alone, 0 to 1.
-    pub fn hover(&self, item: T) -> f32 {
-        if self.item == Some(item) { self.in_a() } else { self.leave.of(item) }
-    }
-
-    /// How pressed `item` looks, 0 to 1 (held down but with the pointer gone off it: not, as
-    /// letting go there does nothing).
-    pub fn down_of(&self, item: T) -> f32 {
-        if self.press.held() == Some(item) && self.item != Some(item) { 0.0 } else { self.press.of(item) }
-    }
-
-    /// How lit `item` is: 0 to 1 by its hover, up to 1.5 held down (`anim::lit`).
-    pub fn of(&self, item: T) -> f32 {
-        crate::ui::anim::lit(self.hover(item), self.down_of(item))
-    }
-
-    /// The button goes down (`None`: nothing pressable there).
-    pub fn down(&mut self, item: Option<T>) {
-        self.press.down(item);
-    }
-
-    /// The button is let go, or the press given up (the pointer left the window).
-    pub fn up(&mut self) {
-        self.press.release();
-    }
-
-    /// Still fading or easing back.
-    pub fn busy(&self) -> bool {
-        (self.item.is_some() && self.in_a() < 1.0) || self.leave.busy() || self.press.busy()
-    }
-}
+pub use crate::ui::lit::Hot;
 
 thread_local! {
     static MOTION: std::cell::RefCell<Option<Motion>> = const { std::cell::RefCell::new(None) };
