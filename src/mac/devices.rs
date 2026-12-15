@@ -19,6 +19,9 @@ struct Win {
     s: f32,
     view: View,
     started: Instant,
+    /// Where the pointer is on the window while it is there (pixels): what it is on is looked
+    /// at again whenever the window is drawn, as the list can change under a still pointer.
+    mouse: Option<(i32, i32)>,
 }
 
 thread_local! {
@@ -35,9 +38,17 @@ impl Win {
             self.view.caret = None;
             self.view.removing = None;
         }
+        // (the computers can come, go or change places under a still pointer: what it is on
+        // is what is there now)
+        if let Some((mx, my)) = self.mouse {
+            self.view.hover = self.item_at(mx, my);
+        }
+        // (always into the same buffer: a new page fades in over what it showed last)
         let (lw, lh) = (self.surface.w, self.surface.h);
         draw(&mut self.surface.buf, lw, lh, self.s, &self.view, self.bd.as_ref());
         self.surface.invalidate(None);
+        // (a new page, a row that moves or comes, a hover or a press: frames meanwhile)
+        glide();
     }
 
     fn item_at(&self, mx: i32, my: i32) -> Option<Item> {
@@ -76,7 +87,7 @@ pub fn open() {
     let m = M as f64;
     let Some(surface) = Surface::new(Kind::Devices, x - m, y - m, W as f64 + 2.0 * m, H as f64 + 2.0 * m, screen.scale, LEVEL_FLOAT, true, false) else { return };
     let view = View { page: Page::Main, hover: None, sync: sync::view(), typed: String::new(), share_clip: crate::config::get().share_clip, share_pictures: crate::config::get().share_pictures, clip_note: None, error: String::new(), phase: 0.0, editing: None, caret: None, removing: None };
-    let mut w = Win { surface, bd, s, view, started: Instant::now() };
+    let mut w = Win { surface, bd, s, view, started: Instant::now(), mouse: None };
     // (the tile under the pointer glides from row to row)
     crate::ui::devices::opened();
     w.render();
@@ -231,9 +242,8 @@ fn click(w: &mut Win, item: Item) -> Act {
             w.view.share_clip = crate::config::get().share_clip;
             // (off: text from the others is refused here too)
             crate::sync::take_text(w.view.share_clip);
-            w.render();
             // (its knob travels in the shared drawing: frames while it does)
-            glide();
+            w.render();
         }
         (Item::SharePictures, _) => {
             crate::config::update(|c| c.share_pictures = !c.share_pictures);
@@ -241,7 +251,6 @@ fn click(w: &mut Win, item: Item) -> Act {
             // (off: screenshots from the others are refused here too)
             sync::take_pictures(w.view.share_pictures);
             w.render();
-            glide();
         }
         (Item::Primary, Page::Main) => {
             if sync::open_pairing().is_some() {
@@ -293,22 +302,34 @@ pub fn event(ev: Ev) {
                 Act::None
             }
             Ev::MouseMove(x, y) => {
+                w.mouse = Some((x, y));
                 let h = w.item_at(x, y);
                 if h != w.view.hover {
                     w.view.hover = h;
                     w.render();
-                    glide();
                 }
                 Act::None
             }
             Ev::Exited => {
-                if w.view.hover.take().is_some() {
-                    w.render();
-                    glide();
-                }
+                w.mouse = None;
+                // (a button held down while the pointer left: given up, it eases back)
+                crate::ui::devices::release();
+                w.view.hover = None;
+                w.render();
                 Act::None
             }
-            Ev::MouseUp(x, y) => match w.item_at(x, y) {
+            // A button held down shows so at once; it acts when let go, as before.
+            Ev::MouseDown(x, y) => {
+                crate::ui::devices::press(w.item_at(x, y));
+                w.render();
+                Act::None
+            }
+            // (let go: what was held eases back, drawn and given frames, before it acts)
+            Ev::MouseUp(x, y) => match {
+                crate::ui::devices::release();
+                w.render();
+                w.item_at(x, y)
+            } {
                 // (a click in the name being typed puts the caret there)
                 Some(Item::Name(n)) if w.view.editing.is_some() && crate::ui::devices::row_of(&w.view, n).map(|r| r.0) == w.view.editing.as_ref().map(|e| e.0.clone()) => {
                     w.view.caret = Some(crate::ui::devices::caret_at(&w.view, x as f32 / w.s - M, w.s));
@@ -470,9 +491,10 @@ pub fn joined(ptr: usize) {
     });
 }
 
-/// Frames while the tile under the pointer is on its way.
+/// Frames while something in the window moves (the tile, a switch's knob, a press easing
+/// back, a row gliding or coming, a new page arriving); a timer already running is left be.
 fn glide() {
-    if crate::ui::devices::animating() {
+    if crate::ui::devices::animating() && !super::timer_on(super::Timer::DevicesFrame) {
         super::start_timer(super::Timer::DevicesFrame, 0.015);
     }
 }

@@ -293,6 +293,8 @@ impl Flyout {
                 Act::None
             }
             Ev::Exited => {
+                // (a button held down while the pointer left: given up, it eases back)
+                panel::release();
                 if self.hover.is_some() {
                     self.hover = None;
                     self.render();
@@ -302,7 +304,17 @@ impl Flyout {
             // (the window is larger than the panel by the room of its shadow, which reaches up
             // over the menu bar and its icon: a click there is meant for the icon, and closes)
             Ev::MouseDown(x, y) | Ev::RightUp(x, y) if !self.on_panel(x, y) => Act::Close,
-            Ev::MouseUp(x, y) => panel::item_at(self.scale, x, y).map(Act::Click).unwrap_or(Act::None),
+            // A row or button held down shows so at once (it acts when let go, as before).
+            Ev::MouseDown(x, y) => {
+                panel::press(panel::item_at(self.scale, x, y));
+                self.render();
+                Act::None
+            }
+            Ev::MouseUp(x, y) => {
+                panel::release();
+                self.render();
+                panel::item_at(self.scale, x, y).map(Act::Click).unwrap_or(Act::None)
+            }
             // Waiting for a shortcut: the first key that is not a modifier, with the modifiers
             // held.
             Ev::Key(k) if capturing().is_some() => {
