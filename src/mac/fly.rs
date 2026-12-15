@@ -218,11 +218,15 @@ pub fn live_test() {
                 if let (Some(a), Some(p)) = (area, pic) {
                     let k = sc.map(|s| s.scale).unwrap_or(2.0);
                     if a[2] * a[3] * k * k > (thumb::FROM_POINTER as f64) * k * k {
-                        // (a large area sets off from the pointer, small: its middle there)
+                        // (a large area sets off small, on the part of the area nearest the
+                        // pointer: its middle on the pointer where that is well inside)
                         let (mx, my) = capture::mouse();
-                        let off = ((p[0] + p[2] / 2.0 - mx).abs()).max((p[1] + p[3] / 2.0 - my).abs());
+                        let near = |v: f64, lo: f64, len: f64, size: f64| if len > size { v.clamp(lo + size / 2.0, lo + len - size / 2.0) } else { lo + len / 2.0 };
+                        let (ex, ey) = (near(mx, a[0], a[2], p[2]), near(my, a[1], a[3], p[3]));
+                        let off = ((p[0] + p[2] / 2.0 - ex).abs()).max((p[1] + p[3] / 2.0 - ey).abs());
                         let fits = p[2] <= thumb::POINTER_BOX[0] as f64 + 0.01 && p[3] <= thumb::POINTER_BOX[1] as f64 + 0.01;
-                        say(format!("a large area: starts at the pointer ({mx:.1}, {my:.1}), its middle off by {off:.2} points, {:.1} x {:.1} points: {}", p[2], p[3], if off <= 1.0 && fits { "ok" } else { "FAILED" }));
+                        let inside = p[0] >= a[0] - 0.5 && p[1] >= a[1] - 0.5 && p[0] + p[2] <= a[0] + a[2] + 0.5 && p[1] + p[3] <= a[1] + a[3] + 0.5;
+                        say(format!("a large area: the pointer at ({mx:.1}, {my:.1}), the start's middle should be ({ex:.1}, {ey:.1}): off by {off:.2} points, {:.1} x {:.1} points, inside the area {inside}: {}", p[2], p[3], if off <= 1.0 && fits && inside { "ok" } else { "FAILED" }));
                     } else {
                         let off = a.iter().zip(p.iter()).map(|(a, p)| (a - p).abs()).fold(0.0, f64::max);
                         say(format!("start against the area: off by {off:.2} points at most: {}", if off <= 1.0 { "ok" } else { "FAILED" }));
@@ -306,16 +310,22 @@ mod tests {
     }
 
     /// A large area (a window copied, a whole screen) sets off from the pointer, small and in
-    /// its own shape, centred on it; a small one still from where it lies. As on Windows.
+    /// its own shape: centred on it where that is well inside the area, else on the part of
+    /// the area nearest it; a small one still from where it lies. As on Windows.
     #[test]
     fn a_large_area_sets_off_from_the_pointer() {
         let k = 2.0;
         // (a window 691 x 751 points: 1382 x 1502 px, more than FROM_POINTER at 100 %)
-        let f = flight_of(Some([40.0, 30.0, 691.0, 751.0]), (1382, 1502), (1200.0, 700.0), (190, 206), k, false, Some((700.0, 400.0))).expect("a flight");
+        let f = flight_of(Some([40.0, 30.0, 691.0, 751.0]), (1382, 1502), (1200.0, 700.0), (190, 206), k, false, Some((400.0, 400.0))).expect("a flight");
         let mid = (f.from[0] + f.from[2] / 2.0, f.from[1] + f.from[3] / 2.0);
-        assert!((mid.0 - 1400.0).abs() < 0.5 && (mid.1 - 800.0).abs() < 0.5, "{:?}", f.from);
+        assert!((mid.0 - 800.0).abs() < 0.5 && (mid.1 - 800.0).abs() < 0.5, "{:?}", f.from);
         assert!(f.from[2] <= thumb::POINTER_BOX[0] * 2.0 + 0.01 && f.from[3] <= thumb::POINTER_BOX[1] * 2.0 + 0.01, "{:?}", f.from);
         assert!(((f.from[2] / f.from[3]) - 1382.0 / 1502.0).abs() < 0.01, "its own shape");
+        // (the pointer below the area, as on a toolbar under it: from the area's bottom edge,
+        // nearest the pointer, never from outside the area)
+        let f = flight_of(Some([40.0, 30.0, 691.0, 751.0]), (1382, 1502), (1200.0, 700.0), (190, 206), k, false, Some((300.0, 900.0))).expect("a flight");
+        assert!((f.from[1] + f.from[3] - (30.0 + 751.0) * 2.0).abs() < 0.5, "{:?}", f.from);
+        assert!((f.from[0] + f.from[2] / 2.0 - 600.0).abs() < 0.5, "{:?}", f.from);
         // (a small area: from where it lies, wherever the pointer is)
         let small = flight_of(Some([100.0, 50.0, 400.0, 250.0]), (800, 500), (1200.0, 700.0), (412, 258), k, false, Some((700.0, 400.0))).expect("a flight");
         assert_eq!(small.from, [200.0, 100.0, 800.0, 500.0]);
