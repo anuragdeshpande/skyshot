@@ -319,7 +319,12 @@ struct Hand {
     spot: Spot,
     scale: f32,
     since: Instant,
-    drawn: Option<(Says, bool)>,
+    /// What it shows now: what it says and how lit Done is (in hundredths).
+    drawn: Option<(Says, u8)>,
+    /// How lit Done is, eased in 90 ms and out in 120 (`anim::HOVER_IN`, `HOVER_OUT`), and
+    /// when that was last worked out.
+    hot: f32,
+    last: Instant,
     lost_since: Option<Instant>,
     ended: Option<Instant>,
     mouse: HHOOK,
@@ -500,7 +505,9 @@ impl Start for Parts {
             spot: self.spot,
             scale,
             since: self.since,
-            drawn: Some((Says::Preparing, false)),
+            drawn: Some((Says::Preparing, 0)),
+            hot: 0.0,
+            last: Instant::now(),
             lost_since: None,
             ended: None,
             mouse: std::mem::replace(&mut self.mouse, null_mut()),
@@ -545,6 +552,7 @@ impl Start for Parts {
 
 /// Starts a whole page scrolled by the user, of the rectangle (screen coordinates).
 pub fn start_hand(l: i32, t: i32, r: i32, b: i32) {
+    hush_tail();
     let (w, h) = (r - l, b - t);
     if w < 60 || h < 120 {
         crate::notify("Skyshot", "Select a taller area of the page to scroll through.");
@@ -737,18 +745,25 @@ fn hand_frame() {
             GetCursorPos(&mut pt);
         }
         let hover = end == 0 && hand::on_done(pt.x - hd.pos.0, pt.y - hd.pos.1, s);
+        // (Done lights up and goes out eased, on this frame clock; the words change at once)
+        let dt = hd.last.elapsed().as_secs_f32().min(0.05);
+        hd.last = Instant::now();
+        let (want, time) = if hover { (1.0, crate::ui::anim::HOVER_IN) } else { (0.0, crate::ui::anim::HOVER_OUT) };
+        crate::ui::anim::approach(&mut hd.hot, want, dt, time);
+        let lit = (hd.hot * 100.0).round() as u8;
         let age = crate::ui::anim::since(hd.since).as_secs_f32();
         let arriving = age < hand::ARRIVE + 0.05;
-        if hd.drawn == Some((says, hover)) && !arriving {
+        if hd.drawn == Some((says, lit)) && !arriving {
             return;
         }
-        let fresh = hd.drawn != Some((says, hover));
-        hd.drawn = Some((says, hover));
+        let fresh = hd.drawn != Some((says, lit));
+        hd.drawn = Some((says, lit));
         let (alpha, dy) = hand::arrive(age, s, crate::ui::anim::reduced());
+        let hot = hd.hot;
         hd.pane.show(hd.pos.0, hd.pos.1 + dy, ww, wh, alpha, |buf| {
             // (on its way in only its place and its strength change)
             if fresh {
-                hand::render(buf, ww, wh, s, says, hover);
+                hand::render_with(buf, ww, wh, s, says, hot);
             }
         });
     });
@@ -758,7 +773,11 @@ unsafe extern "system" fn hand_tick(_: HWND, _: u32, _: usize, _: u32) {
     hand_frame();
 }
 
-/// Scrolling by hand is over: the control and the watch go. Whether there was one.
+/// Scrolling by hand is over: the control and the watch go. Whether there was one. The
+/// control of a page that was put together (Done, not Esc) fades out over `hand::LEAVE` as the
+/// card comes in, as the recording's does: its last picture, "Saving…", only fading; the page is
+/// taken already, and nothing is looked at with it on (`hush_tail`, before every capture). At
+/// once with less motion, or when it was off the screen.
 fn hand_close() -> bool {
     let Some(hd) = HAND.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) else { return false };
     unsafe {
@@ -771,6 +790,57 @@ fn hand_close() -> bool {
             KillTimer(hd.pane.hwnd, T_HAND);
         }
     }
+    let done = HAND_END.load(Ordering::SeqCst) == 1;
+    let from = hand::arrive(crate::ui::anim::since(hd.since).as_secs_f32(), hd.scale, crate::ui::anim::reduced()).0;
+    if done && hd.pane.is_shown() && hand::leave(0.0, crate::ui::anim::reduced()).is_some() {
+        hush_tail();
+        let hwnd = hd.pane.hwnd;
+        TAIL.with(|t| *t.borrow_mut() = Some(Tail { pane: hd.pane, pos: hd.pos, from, t0: Instant::now() }));
+        unsafe {
+            SetTimer(hwnd, T_HAND, 8, Some(tail_tick));
+        }
+    }
+    true
+}
+
+/// The control of a page put together, on its way out (`hand_close`).
+struct Tail {
+    pane: super::count::Pane,
+    pos: (i32, i32),
+    from: u8,
+    t0: Instant,
+}
+
+thread_local! {
+    static TAIL: RefCell<Option<Tail>> = const { RefCell::new(None) };
+}
+
+unsafe extern "system" fn tail_tick(_: HWND, _: u32, _: usize, _: u32) {
+    let going = TAIL.with(|t| {
+        let Ok(g) = t.try_borrow() else { return true };
+        let Some(tl) = g.as_ref() else { return false };
+        match hand::leave(tl.t0.elapsed().as_secs_f32(), crate::ui::anim::reduced()) {
+            Some(a) => {
+                tl.pane.fade(tl.pos.0, tl.pos.1, (a as u32 * tl.from as u32 / 255) as u8);
+                true
+            }
+            None => false,
+        }
+    });
+    if !going {
+        hush_tail();
+    }
+}
+
+/// The control still on its way out goes at once (a capture is about to look at the screen, or
+/// another page begins). Whether there was one.
+pub fn hush_tail() -> bool {
+    let Some(tl) = TAIL.with(|t| t.try_borrow_mut().ok().and_then(|mut g| g.take())) else { return false };
+    unsafe {
+        KillTimer(tl.pane.hwnd, T_HAND);
+    }
+    // (the window goes with it)
+    drop(tl);
     true
 }
 

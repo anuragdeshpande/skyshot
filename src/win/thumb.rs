@@ -1290,6 +1290,34 @@ mod tests {
         assert!(!step_aside());
     }
 
+    /// Every still picture of the screen (`capture::still`, through which `capture` takes each:
+    /// the overlay, Capture again, a window, Shift+PrtSc) is taken with a card that Windows
+    /// would not keep out of captures off the screen, and the card is back after, also when no
+    /// picture came; a card kept out stays. Inside the overlay's own step aside (its retake) it
+    /// comes back only at the outer end (C05).
+    #[test]
+    fn every_still_is_taken_with_a_card_in_captures_aside() {
+        use super::super::capture::still;
+        let hidden = || state().map(|s| s.0);
+        card(false);
+        let got = still(|| {
+            assert_eq!(hidden(), Some(true), "the card is on the screen as it is taken");
+            None::<u8>
+        });
+        assert!(got.is_none());
+        assert_eq!(hidden(), Some(false), "back after a look that found nothing");
+        card(true);
+        still(|| assert_eq!(hidden(), Some(false), "a card kept out stays"));
+        assert_eq!(hidden(), Some(false));
+        card(false);
+        assert!(step_aside());
+        still(|| assert_eq!(hidden(), Some(true)));
+        assert_eq!(hidden(), Some(true), "the outer step aside still holds it");
+        step_back();
+        assert_eq!(hidden(), Some(false));
+        close();
+    }
+
     /// A drag's PNG of a portable copy is written in its "Skyshot data", never in the
     /// computer's temporary folder; only Skyshot's own old drag files are ever taken away.
     #[test]

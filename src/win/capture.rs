@@ -38,11 +38,33 @@ pub unsafe fn draw_cursor(dc: HDC, ox: i32, oy: i32) {
     }
 }
 
+/// A still picture of the screen is taken with `take`: a corner card that Windows would not keep
+/// out of captures steps aside first (thumb.rs `step_aside`) and comes back after, however
+/// `take` ends. Every still goes through here (`capture`): the overlay, Capture again, a window,
+/// the whole screen to a file; so that a card is in none of them (the audit's C05: the quick
+/// ones took the screen with the card on it).
+pub fn still<T>(take: impl FnOnce() -> T) -> T {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            if self.0 {
+                super::thumb::step_back();
+            }
+        }
+    }
+    let _back = Back(super::thumb::step_aside());
+    take()
+}
+
 /// Every monitor in one picture. (In test mode `SKYSHOT_SELFTEST_SCREEN=file.png`, a made-up
 /// picture, stands in for the screen: for pictures of the overlay that are published.)
 pub fn capture(with_cursor: bool) -> Option<Shot> {
     // (the sign of something just done is never in the picture: ui/signal.rs)
     super::signal::hush();
+    still(|| screen(with_cursor))
+}
+
+fn screen(with_cursor: bool) -> Option<Shot> {
     // (a made-up screen asked for but not readable, a wrong path or a broken file: nothing at
     // all, never the real screen in its place)
     if let Some(f) = crate::test_env("SKYSHOT_SELFTEST_SCREEN") {
@@ -67,7 +89,8 @@ pub fn capture_rect(x: i32, y: i32, w: i32, h: i32, with_cursor: bool) -> Option
     }
     // (a window still on its way out is never in it: not in a screenshot, nor in the glass
     // of the window that opens as it goes)
-    if super::fade::hush() {
+    // (nor the control of a page put together, fading as its card comes: scroll.rs)
+    if super::fade::hush() | super::scroll::hush_tail() {
         unsafe {
             windows_sys::Win32::Graphics::Dwm::DwmFlush();
             windows_sys::Win32::Graphics::Dwm::DwmFlush();
