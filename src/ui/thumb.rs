@@ -559,6 +559,25 @@ pub struct Flight {
 /// (`reduced`: the card only fades in), or the card does not show the whole picture (a tall
 /// page shows its top).
 pub fn flight(area: Option<[f32; 4]>, img: (u32, u32), to: [f32; 4], reduced: bool) -> Option<Flight> {
+    flight_at(area, img, to, reduced, None)
+}
+
+/// An area larger than this many pixels at 100 % (about a 600 x 600 window) does not fly
+/// from where it lies: its picture starts small, at the pointer (owner's choice, 15 Dec 2026).
+/// A picture that large, flown at its own size, is a heavy window redrawn every frame and does
+/// not glide; and it starts from the very spot the eye is on.
+pub const FROM_POINTER: f32 = 360_000.0;
+/// How large the picture is when it sets off from the pointer, at most, at 100 %: about the
+/// size of an ordinary selection.
+pub const POINTER_BOX: [f32; 2] = [360.0, 240.0];
+
+/// The same, knowing where the pointer is (`pointer`: its place in screen pixels and the
+/// scale there): a large area's picture sets off from the pointer (`FROM_POINTER`).
+pub fn flight_at(area: Option<[f32; 4]>, img: (u32, u32), to: [f32; 4], reduced: bool, pointer: Option<([f32; 2], f32)>) -> Option<Flight> {
+    let area = match (area, pointer) {
+        (Some(a), Some((p, s))) if a[2] * a[3] > FROM_POINTER * s * s => Some(at_pointer(img, p, s)),
+        (a, _) => a,
+    };
     let [ax, ay, aw, ah] = area?;
     if reduced || aw < 1.0 || ah < 1.0 || img.0 == 0 || img.1 == 0 || to[2] < 4.0 || to[3] < 4.0 {
         return None;
@@ -574,6 +593,15 @@ pub fn flight(area: Option<[f32; 4]>, img: (u32, u32), to: [f32; 4], reduced: bo
     let k = (aw / iw).min(ah / ih).min((FLY_MAX_PX / (iw * ih)).sqrt()).max(to[2] / iw);
     let (w, h) = (iw * k, ih * k);
     Some(Flight { from: [ax + (aw - w) / 2.0, ay + (ah - h) / 2.0, w, h], to })
+}
+
+/// Where a large area's picture sets off: in its own shape, no larger than `POINTER_BOX`, its
+/// middle on the pointer `p` (screen pixels, at scale `s`).
+fn at_pointer(img: (u32, u32), p: [f32; 2], s: f32) -> [f32; 4] {
+    let (iw, ih) = (img.0.max(1) as f32, img.1.max(1) as f32);
+    let k = (POINTER_BOX[0] * s / iw).min(POINTER_BOX[1] * s / ih).min(1.0);
+    let (w, h) = (iw * k, ih * k);
+    [p[0] - w / 2.0, p[1] - h / 2.0, w, h]
 }
 
 /// How far the flight has come at `t` (0 to 1): it starts from rest, is fastest early and
@@ -1146,6 +1174,18 @@ mod tests {
         // where it was taken is not known
         assert_eq!(flight(None, img, to, false), None);
         assert_eq!(flight(Some([0.0, 0.0, 0.0, 0.0]), img, to, false), None);
+        // a large area (a window, half a screen) sets off small from the pointer; a small one
+        // from where it lies, the pointer or not
+        for s in [1.0f32, 2.0] {
+            let big = (1382u32, 1502u32);
+            let (w, h) = shown_size(big.0, big.1, s);
+            let f = flight_at(Some([1229.0, -51.0, 1382.0, 1502.0]), big, [2214.0, 1152.0, w as f32, h as f32], false, Some(([1900.0, 600.0], s))).unwrap();
+            assert!(f.from[2] <= POINTER_BOX[0] * s + 0.01 && f.from[3] <= POINTER_BOX[1] * s + 0.01, "{s}: {:?}", f.from);
+            assert!((f.from[0] + f.from[2] / 2.0 - 1900.0).abs() < 0.01 && (f.from[1] + f.from[3] / 2.0 - 600.0).abs() < 0.01);
+            assert!((f.from[2] / f.from[3] - 1382.0 / 1502.0).abs() < 0.001);
+            let small = flight_at(Some([100.0, 100.0, 300.0 * s, 200.0 * s]), (300, 200), lands((300, 200), s, 1500.0, 700.0), false, Some(([900.0, 900.0], s))).unwrap();
+            assert_eq!((small.from[0], small.from[1]), (100.0, 100.0));
+        }
         // an upright or square window, half a screen wide, is shown whole and flies in
         for win in [(776u32, 733u32), (1382, 1502), (900, 1600)] {
             let (w, h) = shown_size(win.0, win.1, 2.0);

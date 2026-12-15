@@ -356,7 +356,8 @@ fn show_of(label: &str, img: Image, kind: Kind, file: Option<std::path::PathBuf>
         super::fade::sample_motion();
         let (sx, sy) = thumb::slot(small.width(), small.height(), s);
         let to = [(x + sx) as f32, (y + sy) as f32, small.width() as f32, small.height() as f32];
-        let path = thumb::flight(from, (img.w, img.h), to, anim::reduced() || crate::test_env("SKYSHOT_FLIGHT_REDUCED").is_some());
+        // (a large area's picture sets off small, from the pointer: `thumb::FROM_POINTER`)
+        let path = thumb::flight_at(from, (img.w, img.h), to, anim::reduced() || crate::test_env("SKYSHOT_FLIGHT_REDUCED").is_some(), Some(([at.x as f32, at.y as f32], s)));
         let fly = path.filter(|_| excluded).and_then(|path| fly_window(hinst, hwnd, path, thumb::Sprite::new(full, small.width(), clear), s));
         let flies = fly.is_some();
         let mut t = Thumb { hwnd, layer, bd, s, pos: (x, y), area: wa, img, clear, small, view: View { label: label.to_string(), hover: None }, start: Instant::now(), tracking: false, inside: false, kind, file, press: None, swipe: None, settle: None, shown: 0, enter: None, fly, grown: if flies { 0.0 } else { 1.0 }, excluded, hidden: false };
