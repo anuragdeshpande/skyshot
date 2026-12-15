@@ -773,7 +773,8 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 }
                 draw_icon(&mut pm, Icon::Close, u(x + w - 17.0), u(y + h / 2.0), 11.0 * s, if over { lit_ink(false) } else { muted() });
             } else {
-                labels.push((PLACEHOLDER.into(), tx, ty, Font::Body, faint()));
+                // (the first thing read in the window: at 4.5 to 1 or more on any glass)
+                labels.push((PLACEHOLDER.into(), tx, ty, Font::Body, quiet()));
             }
             if field.focus {
                 fill_rect(&mut pm, u(caret).round(), u(y + 8.0), (1.5 * s).round().max(1.0), (h - 16.0) * s, ink(), 235);
@@ -811,7 +812,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             let x0 = x + (w - iw - 6.0 - lw_ - 6.0 - cw) / 2.0;
             draw_icon(&mut pm, icon, u(x0 + iw / 2.0), u(y + h / 2.0), iw * s, if on { ACCENT } else { muted() });
             labels.push((label.into(), x0 + iw + 6.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if on { ink() } else { muted() }));
-            labels.push((count, x0 + iw + 6.0 + lw_ + 6.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if on { ACCENT } else { faint() }));
+            labels.push((count, x0 + iw + 6.0 + lw_ + 6.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if on { ink() } else { muted() }));
         }
         if v.entries.is_empty() && !words.is_empty() {
             // (searched, and nothing has the words)
@@ -917,7 +918,9 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             let (meta, meta_rgb) = if !words.is_empty() && e.is_image() {
                 (String::new(), muted())
             } else {
-                (came(if e.from.is_empty() { v.this } else { e.from.as_str() }, &age(e.at), meta_room(e), s), muted())
+                // (on the lit row a step clearer: `muted` on its tile read under 4.5 to 1)
+                let lit = lit_row.is_some_and(|(it, _)| *it == item);
+                (came(if e.from.is_empty() { v.this } else { e.from.as_str() }, &age(e.at), meta_room(e), s), if lit { soft() } else { muted() })
             };
             let meta = crate::ui::panel::fit_end(&meta, meta_room(e), Font::Small, s);
             let mw = tw(&meta, Font::Small);
@@ -992,7 +995,8 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         } else {
             format!("{} of {} kept on this computer", v.entries.len(), crate::history::max_items())
         };
-        labels.push((t, P + 4.0, y_foot + (FOOT_H - th(Font::Small)) / 2.0, Font::Small, faint()));
+        // (it says what "Clear unpinned" keeps: readable on the light glass too)
+        labels.push((t, P + 4.0, y_foot + (FOOT_H - th(Font::Small)) / 2.0, Font::Small, quiet()));
         for (item, [x, y, w, h]) in items(v) {
             if item != Item::Clear {
                 continue;
@@ -1021,6 +1025,34 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
 /// view's `flash`, 0 to 1 over `signal::CHIP_S`).
 pub fn flash_secs(p: f32) -> f32 {
     p.clamp(0.0, 1.0) * crate::ui::signal::CHIP_S
+}
+
+/// Whether the row's sign at `p` (the view's `flash`) has nothing more to show: its pulse is
+/// over (the word is said by the pointer, in a chip of its own window). A host stops asking
+/// for frames then, rather than drawing the same picture until the chip would have ended.
+pub fn flash_over(p: f32) -> bool {
+    flash_secs(p) >= crate::ui::signal::PULSE_S
+}
+
+/// The word of the chip after "Clear unpinned" took something away.
+pub const CLEARED: &str = "Cleared";
+
+/// How many entries the history holds (texts and pictures).
+pub fn total() -> usize {
+    let (t, p) = crate::history::counts();
+    t + p
+}
+
+/// Whether "Clear unpinned" took anything away, from the count before and after: only then is
+/// "Cleared" said (with only pinned entries there, nothing was).
+pub fn cleared_any(before: usize, after: usize) -> bool {
+    after < before
+}
+
+/// Whether the row of the entry at `row` (in the view's list) is in sight: a sign on a row
+/// scrolled away would be a wait with nothing to see.
+pub fn row_in_view(v: &View, row: usize) -> bool {
+    row >= v.scroll && row < v.scroll + ROWS && row < v.entries.len()
 }
 
 /// Keeps the selected entry in view.
