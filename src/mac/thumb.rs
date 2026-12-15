@@ -128,7 +128,8 @@ fn show_of(img: Image, k: f64, label: &str, card: Card, file: Option<PathBuf>, c
     // (it lands where the card's window really is: macOS puts it on whole points, which may
     // not be where it was asked to be)
     let [wx, wy, _, _] = fly::frame_of(&surface);
-    let path = fly::flight_of(from, (img.w, img.h), (wx, wy), (small.width(), small.height()), screen.scale, fly::reduced());
+    // (a large area sets off from the pointer: `fly::flight_of`)
+    let path = fly::flight_of(from, (img.w, img.h), (wx, wy), (small.width(), small.height()), screen.scale, fly::reduced(), Some((mx, my)));
     let flying = path.and_then(|p| Fly::new(p, thumb::Sprite::new(full, small.width(), clear), screen.scale));
     let grown = if flying.is_some() { 0.0 } else { 1.0 };
     let mut t = Thumb { surface, img, clear, k, small, bd, view: View { label: label.into(), hover: None }, s, x, y, start: Instant::now(), card, file, press: None, gesture: None, dx: 0.0, track: (Instant::now(), 0.0, 0.0), settle: None, hidden: false, enter: None, fly: flying, grown };

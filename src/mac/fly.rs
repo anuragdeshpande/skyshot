@@ -54,10 +54,15 @@ pub fn reduced() -> bool {
 /// place on the card whose window's top left corner is at `win` (points), the picture there
 /// being `small` pixels, at `k` pixels to the point. It is counted in pixels at that scale from
 /// the screen's origin (points times `k`), so that it lands exactly on the card's own pixels.
-pub fn flight_of(area: Option<[f64; 4]>, img: (u32, u32), win: (f64, f64), small: (u32, u32), k: f64, reduced: bool) -> Option<Flight> {
+///
+/// A large area (`thumb::FROM_POINTER`) sets off from the pointer (`pointer`, points in the
+/// same space as `area`) instead, small and in its own shape (owner's choice, 15 Dec 2026, as
+/// on Windows: `thumb::flight_at`).
+pub fn flight_of(area: Option<[f64; 4]>, img: (u32, u32), win: (f64, f64), small: (u32, u32), k: f64, reduced: bool, pointer: Option<(f64, f64)>) -> Option<Flight> {
     let (sx, sy) = thumb::slot(small.0, small.1, k as f32);
     let to = [(win.0 * k).round() as f32 + sx as f32, (win.1 * k).round() as f32 + sy as f32, small.0 as f32, small.1 as f32];
-    thumb::flight(area.map(|a| a.map(|v| (v * k) as f32)), img, to, reduced)
+    let pointer = pointer.map(|(x, y)| ([(x * k) as f32, (y * k) as f32], k as f32));
+    thumb::flight_at(area.map(|a| a.map(|v| (v * k) as f32)), img, to, reduced, pointer)
 }
 
 /// Where the window of the flying picture goes for a picture at `pic` ([x, y, w, h] in pixels
@@ -211,8 +216,17 @@ pub fn live_test() {
                 let pic = test_frames().first().map(|f| f.picture);
                 say(format!("flying window made: start window {start:?}, its picture {pic:?}"));
                 if let (Some(a), Some(p)) = (area, pic) {
-                    let off = a.iter().zip(p.iter()).map(|(a, p)| (a - p).abs()).fold(0.0, f64::max);
-                    say(format!("start against the area: off by {off:.2} points at most: {}", if off <= 1.0 { "ok" } else { "FAILED" }));
+                    let k = sc.map(|s| s.scale).unwrap_or(2.0);
+                    if a[2] * a[3] * k * k > (thumb::FROM_POINTER as f64) * k * k {
+                        // (a large area sets off from the pointer, small: its middle there)
+                        let (mx, my) = capture::mouse();
+                        let off = ((p[0] + p[2] / 2.0 - mx).abs()).max((p[1] + p[3] / 2.0 - my).abs());
+                        let fits = p[2] <= thumb::POINTER_BOX[0] as f64 + 0.01 && p[3] <= thumb::POINTER_BOX[1] as f64 + 0.01;
+                        say(format!("a large area: starts at the pointer ({mx:.1}, {my:.1}), its middle off by {off:.2} points, {:.1} x {:.1} points: {}", p[2], p[3], if off <= 1.0 && fits { "ok" } else { "FAILED" }));
+                    } else {
+                        let off = a.iter().zip(p.iter()).map(|(a, p)| (a - p).abs()).fold(0.0, f64::max);
+                        say(format!("start against the area: off by {off:.2} points at most: {}", if off <= 1.0 { "ok" } else { "FAILED" }));
+                    }
                 }
                 say(format!("sharing type {sharing} (0 is none): {}; kept out of Skyshot's captures {kept}: {}", if sharing == 0 { "ok" } else { "FAILED" }, if kept { "ok" } else { "FAILED" }));
             }
@@ -256,14 +270,14 @@ mod tests {
     #[test]
     fn the_flight_starts_on_the_area_and_lands_on_the_card() {
         let k = 2.0;
-        let f = flight_of(Some([100.0, 50.0, 400.0, 250.0]), (800, 500), (1200.0, 700.0), (412, 258), k, false).expect("a flight");
+        let f = flight_of(Some([100.0, 50.0, 400.0, 250.0]), (800, 500), (1200.0, 700.0), (412, 258), k, false, None).expect("a flight");
         assert_eq!(f.from, [200.0, 100.0, 800.0, 500.0]);
         let (sx, sy) = thumb::slot(412, 258, 2.0);
         assert_eq!(f.to, [2400.0 + sx as f32, 1400.0 + sy as f32, 412.0, 258.0]);
         assert_eq!(f.at(0.0), f.from);
         assert_eq!(f.at(thumb::FLY_MS as f32), f.to);
-        assert!(flight_of(Some([100.0, 50.0, 400.0, 250.0]), (800, 500), (1200.0, 700.0), (412, 258), k, true).is_none(), "Reduce motion: no flight");
-        assert!(flight_of(None, (800, 500), (1200.0, 700.0), (412, 258), k, false).is_none(), "no area: no flight");
+        assert!(flight_of(Some([100.0, 50.0, 400.0, 250.0]), (800, 500), (1200.0, 700.0), (412, 258), k, true, None).is_none(), "Reduce motion: no flight");
+        assert!(flight_of(None, (800, 500), (1200.0, 700.0), (412, 258), k, false, None).is_none(), "no area: no flight");
     }
 
     /// A card at half a point (its window where macOS put it, at 200 %): the flight lands on
@@ -271,7 +285,7 @@ mod tests {
     /// exactly there, at 100, 200 and 300 %.
     #[test]
     fn the_landing_is_exact_on_a_card_at_half_a_point() {
-        let f = flight_of(Some([100.0, 50.0, 400.0, 250.0]), (800, 500), (1229.5, 700.5), (406, 264), 2.0, false).expect("a flight");
+        let f = flight_of(Some([100.0, 50.0, 400.0, 250.0]), (800, 500), (1229.5, 700.5), (406, 264), 2.0, false, None).expect("a flight");
         let (sx, sy) = thumb::slot(406, 264, 2.0);
         let card = [2459 + sx, 1401 + sy];
         assert_eq!([f.to[0] as i32, f.to[1] as i32], card);
@@ -291,11 +305,27 @@ mod tests {
         }
     }
 
+    /// A large area (a window copied, a whole screen) sets off from the pointer, small and in
+    /// its own shape, centred on it; a small one still from where it lies. As on Windows.
+    #[test]
+    fn a_large_area_sets_off_from_the_pointer() {
+        let k = 2.0;
+        // (a window 691 x 751 points: 1382 x 1502 px, more than FROM_POINTER at 100 %)
+        let f = flight_of(Some([40.0, 30.0, 691.0, 751.0]), (1382, 1502), (1200.0, 700.0), (190, 206), k, false, Some((700.0, 400.0))).expect("a flight");
+        let mid = (f.from[0] + f.from[2] / 2.0, f.from[1] + f.from[3] / 2.0);
+        assert!((mid.0 - 1400.0).abs() < 0.5 && (mid.1 - 800.0).abs() < 0.5, "{:?}", f.from);
+        assert!(f.from[2] <= thumb::POINTER_BOX[0] * 2.0 + 0.01 && f.from[3] <= thumb::POINTER_BOX[1] * 2.0 + 0.01, "{:?}", f.from);
+        assert!(((f.from[2] / f.from[3]) - 1382.0 / 1502.0).abs() < 0.01, "its own shape");
+        // (a small area: from where it lies, wherever the pointer is)
+        let small = flight_of(Some([100.0, 50.0, 400.0, 250.0]), (800, 500), (1200.0, 700.0), (412, 258), k, false, Some((700.0, 400.0))).expect("a flight");
+        assert_eq!(small.from, [200.0, 100.0, 800.0, 500.0]);
+    }
+
     /// A picture shown smaller (a picture marked up again) starts at the size it was seen,
     /// not at its own.
     #[test]
     fn a_picture_seen_smaller_starts_at_the_size_seen() {
-        let f = flight_of(Some([10.0, 20.0, 300.0, 200.0]), (3000, 2000), (900.0, 600.0), (412, 274), 2.0, false).expect("a flight");
+        let f = flight_of(Some([10.0, 20.0, 300.0, 200.0]), (3000, 2000), (900.0, 600.0), (412, 274), 2.0, false, None).expect("a flight");
         let near = f.from.iter().zip([20.0, 40.0, 600.0, 400.0]).all(|(a, b)| (a - b).abs() < 0.01);
         assert!(near, "{:?}", f.from);
     }
