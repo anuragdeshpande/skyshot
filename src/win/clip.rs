@@ -134,8 +134,9 @@ fn arrived(text: String, from: String) {
 pub fn deliver() {
     // (the newest one: the clipboard holds one thing)
     let Some((text, from)) = INBOX.lock().unwrap_or_else(|e| e.into_inner()).drain(..).last() else { return };
+    // (no sound: text comes often, from the other computer's every copy, and a click for each
+    // was heard as clicks out of nowhere; the quiet chip says it, owner's report, 15 Dec 2026)
     if config::get().share_clip && sync::active() && set_text(&text.replace('\n', "\r\n"), false) && config::get().toasts {
-        crate::sound::play(crate::sound::Sound::TextCopied);
         super::signal::chip_near_corner(&super::signal::text_from(&from));
     }
 }
