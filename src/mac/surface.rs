@@ -467,24 +467,9 @@ impl Surface {
             self.show(key);
             return;
         }
-        unsafe {
-            let frame: NSRect = msg_send![&*self.win, frame];
-            let mut low = frame;
-            // (AppKit counts upwards: lower is less)
-            low.origin.y -= 8.0;
-            let _: () = msg_send![&*self.win, setAlphaValue: 0.0f64];
-            let _: () = msg_send![&*self.win, setFrame: low, display: false];
-            self.show(key);
-            let _: () = msg_send![class!(NSAnimationContext), beginGrouping];
-            let ctx: Retained<AnyObject> = msg_send![class!(NSAnimationContext), currentContext];
-            let _: () = msg_send![&*ctx, setDuration: 0.16f64];
-            let ease: Retained<AnyObject> = msg_send![class!(CAMediaTimingFunction), functionWithName: &*NSString::from_str("easeOut")];
-            let _: () = msg_send![&*ctx, setTimingFunction: &*ease];
-            let anim: Retained<AnyObject> = msg_send![&*self.win, animator];
-            let _: () = msg_send![&*anim, setAlphaValue: 1.0f64];
-            let _: () = msg_send![&*anim, setFrame: frame, display: true];
-            let _: () = msg_send![class!(NSAnimationContext), endGrouping];
-        }
+        // (on the shared timings and curve, frame by frame: fade.rs `arrive`, as on Windows)
+        super::fade::arrive(self.win.clone());
+        self.show(key);
     }
 
     /// A new number of pixels to the point (the window went to another screen).

@@ -1053,9 +1053,13 @@ fn perform(act: Action) {
                 crate::notify("Skyshot", "The colour could not be copied. Try again.");
                 return;
             }
-            close();
+            // (said by a chip with the colour where the pointer was, once the overlay is gone,
+            // as Copy text does: no note, as on Windows)
+            let at = close().map(|h| (h.screen.x + h.ov.mouse.0 as f64 / h.screen.scale, h.screen.y + h.ov.mouse.1 as f64 / h.screen.scale));
             crate::sound::play(crate::sound::Sound::TextCopied);
-            crate::notify("Copied the colour", &hex);
+            if let Some((x, y)) = at {
+                super::signal::chip_at(&hex, x, y);
+            }
         }
         Action::Ocr => {
             // The text is read from the screen as it was, without the marks drawn over it, on a

@@ -433,6 +433,10 @@ fn window_image(window: u32, scale: f64, cursor: bool) -> Option<Owned> {
 /// The same as `capture_points`, with window `own` left out too: what is behind a window that
 /// is on screen (for its glass, made again at another scale).
 pub fn capture_points_behind(x: f64, y: f64, w: f64, h: f64, own: u32) -> Option<(i32, i32, Vec<u8>)> {
+    // (a window on its way out is never in the glass made again either)
+    if super::fade::end_all() {
+        std::thread::sleep(std::time::Duration::from_millis(34));
+    }
     let mut out = kept_out();
     out.push(own);
     capture_points_without(x, y, w, h, &out)

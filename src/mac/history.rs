@@ -156,12 +156,11 @@ impl Win {
 
     /// Reads the list again, keeping the chosen entry chosen wherever it went. (The change
     /// count is read before the list: words read on a picture meanwhile show at the next look.)
+    /// The list as it is now: the chosen entry stays chosen and, in a scrolled list, the entry
+    /// at the top where it is; a new one rises in (`take_entries`, as on Windows).
     fn reload(&mut self) {
-        let chosen = self.view.entries.get(self.view.selected).map(|e| e.id());
         (self.seen, self.found) = crate::ui::history::Found::snapshot();
-        self.view.entries = self.found.shown();
-        self.view.selected = chosen.and_then(|c| self.view.entries.iter().position(|e| e.id() == c)).unwrap_or(0);
-        follow(&mut self.view);
+        crate::ui::history::take_entries(&mut self.view, self.found.shown());
     }
 
     /// The search field changed: the list shows what has its words now, from the top.
@@ -319,7 +318,13 @@ pub fn frame() {
 fn close(back: bool) {
     super::stop_timer(super::Timer::History);
     super::stop_timer(super::Timer::HistoryFrame);
-    if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
+    if let Some(mut w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
+        // (closed while it waited after a click (it lost the keyboard): nothing is pasted, but
+        // the entry is on the pasteboard, and that is said, as on Windows)
+        if w.hold.take().is_some() && super::signal::may_show() {
+            crate::sound::play(crate::sound::Sound::TextCopied);
+            super::signal::chip_by_pointer(Did::Copied.word());
+        }
         // (its short way out, also after the hold of a click: fade.rs)
         super::fade::fade_out(w.surface);
         crate::ui::history::closed();

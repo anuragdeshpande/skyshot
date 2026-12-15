@@ -113,7 +113,11 @@ struct Hand {
     scale: f64,
     reduced: bool,
     since: Instant,
-    drawn: Option<(Says, bool)>,
+    drawn: Option<(Says, u8)>,
+    /// How lit Done is, eased in 90 ms and out in 120 (`anim::HOVER_IN`, `HOVER_OUT`), and
+    /// when that was last eased. As on Windows.
+    hot: f32,
+    eased: Instant,
     /// How it shows now, on its way in: how strong, and how far below its place (points).
     shown: (u8, f64),
     lost_since: Option<Instant>,
@@ -277,7 +281,9 @@ impl Start for Parts {
             scale,
             reduced,
             since: self.since,
-            drawn: Some((Says::Preparing, false)),
+            drawn: Some((Says::Preparing, 0)),
+            hot: 0.0,
+            eased: Instant::now(),
             shown: (0, -1.0),
             lost_since: None,
             ended: None,
@@ -470,10 +476,16 @@ pub fn frame() {
         let s = hd.scale;
         let (mx, my) = capture::mouse();
         let hover = end == 0 && hand::on_done(((mx - hd.pos.0) * s).floor() as i32, ((my - hd.pos.1) * s).floor() as i32, s as f32);
-        if hd.drawn != Some((says, hover)) {
-            hd.drawn = Some((says, hover));
+        // (Done lights up and goes out eased, on this frame clock; the words change at once)
+        let dt = hd.eased.elapsed().as_secs_f32().min(0.05);
+        hd.eased = Instant::now();
+        let (want, time) = if hover { (1.0, crate::ui::anim::HOVER_IN) } else { (0.0, crate::ui::anim::HOVER_OUT) };
+        crate::ui::anim::approach(&mut hd.hot, want, dt, time);
+        let lit = (hd.hot * 100.0).round() as u8;
+        if hd.drawn != Some((says, lit)) {
+            hd.drawn = Some((says, lit));
             let (lw, lh) = (hd.pane.w, hd.pane.h);
-            hand::render(&mut hd.pane.buf, lw, lh, s as f32, says, hover);
+            hand::render_with(&mut hd.pane.buf, lw, lh, s as f32, says, hd.hot);
             hd.pane.invalidate(None);
         }
         // (on its way in only its place and its strength change)
@@ -503,12 +515,24 @@ pub fn event(ev: Ev) {
 
 /// Scrolling by hand is over: the control and the watch go. Whether it was cancelled (Esc),
 /// when nothing is kept and nothing is said; false too when it was not scrolled by hand.
+///
+/// The control of a page that was put together (Done, not Esc) fades out over `hand::LEAVE`
+/// as the card comes in, as on Windows: its last picture, "Saving…", only fading, and ended
+/// before any capture (fade.rs). At once after Esc, with less motion, or when it was not
+/// showing.
 pub fn close() -> bool {
     let Some(hd) = HAND.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) else { return false };
     super::stop_timer(super::Timer::Hand);
-    hd.pane.close();
-    // (the taps go with it)
-    drop(hd);
+    let done = HAND_END.load(Ordering::SeqCst) == 1;
+    let shown = hd.shown.0 > 0;
+    let Hand { pane, .. } = hd;
+    if done && shown && hand::leave(0.0, crate::ui::anim::reduced()).is_some() {
+        let win = objc2::rc::Retained::as_ptr(&pane.win) as *const objc2::runtime::AnyObject;
+        super::fade::fade_window_over(win, hand::LEAVE, move || pane.close());
+    } else {
+        pane.close();
+    }
+    // (the taps went with the rest of it)
     HAND_END.load(Ordering::SeqCst) == 2
 }
 

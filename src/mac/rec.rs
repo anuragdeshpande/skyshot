@@ -216,6 +216,16 @@ struct Rec {
     started: Instant,
     scale: f32,
     hover: Option<Button>,
+    /// How lit Pause and Stop are with the pointer on them (0 to 1: 90 ms in, 120 ms out), the
+    /// button held down (firmer until let go), how far the Pause/Play glyphs have crossed over
+    /// after a pause or a resume (`recpill::SWAP_S`), and when the look was last eased. As on
+    /// Windows (win/rec.rs `ease`).
+    hot: [f32; 2],
+    press: crate::ui::anim::Press<Button>,
+    swap: f32,
+    eased: Instant,
+    /// The look is still moving: frames come (`Timer::RecFrame`).
+    easing: bool,
     stopping: bool,
     /// Begun by a countdown: where it came from, and the overlay comes back over that area
     /// once the recording is saved (`come_back`).
@@ -501,7 +511,7 @@ pub fn start_from(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool, from: 
         pill.hide_from_capture();
     }
     let intro = from.map(|(from, at)| Intro { t0: Instant::now(), from, at, start: count::box_near(x as f32, y as f32, w as f32, h as f32, at.0 as f32, at.1 as f32) });
-    let mut rec = Rec { shared, stream, _sink: sink, path, frame, pill, started: Instant::now(), scale: s, hover: None, stopping: false, again: None, area: [x, y, w, h], pos: (px, py), intro, _busy: busy };
+    let mut rec = Rec { shared, stream, _sink: sink, path, frame, pill, started: Instant::now(), scale: s, hover: None, hot: [0.0; 2], press: crate::ui::anim::Press::new(), swap: 1.0, eased: Instant::now(), easing: false, stopping: false, again: None, area: [x, y, w, h], pos: (px, py), intro, _busy: busy };
     if arriving {
         rec.intro_frame();
     } else {
@@ -519,8 +529,22 @@ pub fn start_from(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool, from: 
 /// The frames of the control's way in (from a countdown) and of its way out.
 pub fn frame() {
     let arriving = REC.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(|r| !r.intro_frame())).unwrap_or(false));
+    // (the buttons' light and the glyphs easing)
+    let easing = REC.with(|c| {
+        c.try_borrow_mut()
+            .ok()
+            .and_then(|mut g| {
+                g.as_mut().map(|r| {
+                    if r.easing {
+                        r.render();
+                    }
+                    r.easing
+                })
+            })
+            .unwrap_or(false)
+    });
     let leaving = leave_frame();
-    if !arriving && !leaving {
+    if !arriving && !leaving && !easing {
         super::stop_timer(super::Timer::RecFrame);
     }
 }
@@ -693,6 +717,8 @@ pub fn toggle_pause() {
                 None => s.pause_at = Some(Instant::now()),
             }
         }
+        // (the state and the clock change at once; only the glyph crosses over)
+        r.swap = if crate::ui::anim::reduced() { 1.0 } else { 1.0 - r.swap };
         r.render();
     });
 }
@@ -753,7 +779,23 @@ pub fn event(kind: Kind, ev: Ev) {
                 }
                 None
             }
-            Ev::MouseUp(x, y) => button_at_xy(x, y, r.scale),
+            // (held down: that button is firmer until it is let go, wherever the pointer goes
+            // meanwhile)
+            Ev::MouseDown(x, y) => {
+                let b = button_at_xy(x, y, r.scale);
+                r.press.down(b.filter(|_| !r.stopping));
+                r.render();
+                None
+            }
+            // (let go over the button that was pressed: it is done; over another, or beside
+            // them, nothing)
+            Ev::MouseUp(x, y) => {
+                let at = button_at_xy(x, y, r.scale);
+                let held = r.press.held();
+                r.press.release();
+                r.render();
+                at.filter(|b| held.is_none_or(|h| h == *b))
+            }
             _ => None,
         }
     });
@@ -832,8 +874,29 @@ impl Rec {
         // The clock counts recorded time only.
         let (secs, paused) = self.shared.lock().map(|s| (s.now().as_secs(), s.pause_at.is_some())).unwrap_or((0, false));
         let blink = (self.started.elapsed().as_millis() / 500).is_multiple_of(2);
-        let (s, hover, stopping) = (self.scale, self.hover, self.stopping);
-        recpill::render(&mut self.pill.buf, lw, lh, s, secs, paused, blink, stopping, hover);
+        let (s, stopping) = (self.scale, self.stopping);
+        let look = self.ease();
+        recpill::render_with(&mut self.pill.buf, lw, lh, s, secs, paused, blink, stopping, look);
         self.pill.invalidate(None);
+    }
+
+    /// Eases the glyph and the buttons by the time since the last frame, and keeps frames
+    /// coming while any of them moves (as on Windows).
+    fn ease(&mut self) -> recpill::Look {
+        use crate::ui::anim;
+        let dt = self.eased.elapsed().as_secs_f32().min(0.05);
+        self.eased = Instant::now();
+        let mut moving = anim::approach(&mut self.swap, 1.0, dt, recpill::SWAP_S);
+        for (i, b) in [Button::Pause, Button::Stop].into_iter().enumerate() {
+            let want = if self.hover == Some(b) { 1.0 } else { 0.0 };
+            moving |= anim::approach(&mut self.hot[i], want, dt, if want > 0.0 { anim::HOVER_IN } else { anim::HOVER_OUT });
+        }
+        moving |= self.press.busy();
+        if moving && !self.easing {
+            super::start_timer(super::Timer::RecFrame, 1.0 / 60.0);
+        }
+        self.easing = moving;
+        let lit = |i: usize, b: Button| anim::lit(self.hot[i], self.press.of(b));
+        recpill::Look { swap: self.swap, lit: [lit(0, Button::Pause), lit(1, Button::Stop)] }
     }
 }
