@@ -300,7 +300,8 @@ impl Thumb {
                 }
                 None => {
                     self.slide = None;
-                    self.pulse = Some((None, anim::now()));
+                    // (not while a capture or a recording began meanwhile: it would be in it)
+                    self.pulse = super::signal::may_show().then(|| (None, anim::now()));
                 }
             }
         }
@@ -608,7 +609,7 @@ fn perform(act: Act) {
             let y = (t.area.bottom - edge - t.img.h as i32).max(t.area.top + edge);
             if super::pin::open_with(t.img, x, y, t.clear) {
                 // (the card is gone: the picture it became says so)
-                super::pin::sign_newest("Pinned");
+                super::pin::sign_newest("Pinned", true, true);
             } else {
                 crate::notify("Skyshot", "Pin limit reached. Close a pinned picture and try again.");
             }

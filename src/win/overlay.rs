@@ -1710,6 +1710,9 @@ fn perform(hwnd: HWND, act: Action) {
             completed();
             close(hwnd);
             crate::sound::play(crate::sound::Sound::Shutter);
+            // (the new picture pulses and "Pinned" shows by the pointer, as from the card; the
+            // shutter was its sound)
+            super::pin::sign_newest("Pinned", true, false);
             return;
         }
         Action::Print => {

@@ -140,8 +140,12 @@ impl Pin {
         self.present();
     }
 
-    /// Shows the sign of what was just done (`word`: "Copied") on the picture.
+    /// Shows the sign of what was just done (`word`: "Copied") on the picture: its pulse (the
+    /// word is in a chip by the pointer). Nothing with less motion: there is no pulse then.
     fn sign(&mut self, word: &'static str) {
+        if crate::ui::anim::reduced() {
+            return;
+        }
         self.sign = Some((word, crate::ui::anim::now()));
         self.show();
         unsafe {
@@ -157,7 +161,8 @@ impl Pin {
             return;
         };
         let t = crate::ui::anim::since(at).as_secs_f32();
-        let over = !crate::ui::signal::busy(t);
+        // (over with its pulse: the chip that says the word has a window of its own)
+        let over = t >= crate::ui::signal::PULSE_S;
         if over {
             self.sign = None;
             unsafe { KillTimer(self.hwnd, SIGN_TIMER) };
@@ -230,6 +235,14 @@ impl Pin {
         if self.fade.map(|f| f.1) == Some(to) || (self.fade.is_none() && (self.alpha - to).abs() < 0.001) {
             return;
         }
+        // (with less motion, at once when there is no wait: no frames for it)
+        if crate::ui::anim::reduced() && wait <= 0.0 {
+            self.fade = None;
+            self.alpha = to;
+            unsafe { KillTimer(self.hwnd, FADE_TIMER) };
+            self.present();
+            return;
+        }
         let at = std::time::Instant::now() + std::time::Duration::from_millis(wait as u64);
         self.fade = Some((self.alpha, to, at));
         unsafe {
@@ -249,7 +262,8 @@ impl Pin {
         }
         let ms = (now - at).as_secs_f32() * 1000.0;
         self.alpha = pin::faded(from, to, ms);
-        if ms >= pin::FADE_MS {
+        // (with less motion it changes in one step, after its wait)
+        if ms >= pin::FADE_MS || crate::ui::anim::reduced() {
             self.alpha = to;
             self.fade = None;
             unsafe { KillTimer(self.hwnd, FADE_TIMER) };
@@ -401,10 +415,14 @@ fn with_pin(hwnd: HWND, f: impl FnOnce(&mut Pin)) {
     });
 }
 
-/// The picture pinned last shows the sign of what was done (`word`: "Pinned", from the card),
-/// with the quiet click.
-pub fn sign_newest(word: &'static str) {
-    crate::sound::play(crate::sound::Sound::TextCopied);
+/// The picture pinned last shows the sign of what was done (`word`: "Pinned"): it pulses, so
+/// that the new one is told from the others. `by_pointer`: the word in a chip by the pointer
+/// too (a pin made with a click: from the card, from the capture overlay); `click`: with the
+/// quiet click (not where another sound was played for it already).
+pub fn sign_newest(word: &'static str, by_pointer: bool, click: bool) {
+    if click {
+        crate::sound::play(crate::sound::Sound::TextCopied);
+    }
     if !super::signal::may_show() {
         return;
     }
@@ -415,6 +433,17 @@ pub fn sign_newest(word: &'static str) {
             }
         }
     });
+    if by_pointer {
+        chip_by_pointer(word);
+    }
+}
+
+/// The chip of what was done, by the pointer (win/signal.rs `chip_at`).
+fn chip_by_pointer(word: &str) {
+    let mut at: POINT = unsafe { zeroed() };
+    if unsafe { GetCursorPos(&mut at) } != 0 {
+        super::signal::chip_at(word, at.x, at.y);
+    }
 }
 
 /// (before the screen is taken) Every sign on a pinned picture goes at once: it is never in
@@ -502,10 +531,7 @@ fn perform(hwnd: HWND, act: Act) {
                 if super::signal::may_show() {
                     with_pin(hwnd, |p| p.sign("Copied"));
                     // (the word by the pointer, as everywhere)
-                    let mut at: POINT = unsafe { zeroed() };
-                    if unsafe { GetCursorPos(&mut at) } != 0 {
-                        super::signal::chip_at("Copied", at.x, at.y);
-                    }
+                    chip_by_pointer("Copied");
                 }
             } else {
                 crate::sound::play(crate::sound::Sound::Error);
@@ -526,6 +552,12 @@ fn perform(hwnd: HWND, act: Act) {
             }
             config::count(config::Counted::Shot);
             crate::sound::play(crate::sound::Sound::Shutter);
+            // (said as Copy says it: the picture pulses, "Saved" by the pointer; the note with
+            // the file's place as well, when notes are on)
+            if super::signal::may_show() {
+                with_pin(hwnd, |p| p.sign("Saved"));
+                chip_by_pointer("Saved");
+            }
             if config::get().toasts {
                 crate::notify("Screenshot saved", &path.to_string_lossy());
             }
@@ -631,6 +663,8 @@ pub fn arrived(png: &[u8], from: &str) {
             return;
         }
         if open_with(img, x, y, clear) {
+            // (the new picture pulses, to be told from the others; the note says whence)
+            sign_newest("Pinned", false, false);
             crate::notify(&format!("Pinned from {name}"), "");
         } else {
             crate::notify("Skyshot", &format!("A picture came from {name} to be pinned, but too many are pinned here already."));
