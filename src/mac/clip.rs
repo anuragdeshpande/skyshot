@@ -302,8 +302,9 @@ pub fn put(_ptr: usize) {
     let n = change_count(&pb);
     OURS.with(|o| o.set(n));
     SEEN.with(|s| s.set(n));
+    // (text comes with every copy over there: no sound for it, only the quiet chip, as on
+    // Windows; a picture that arrives keeps its click)
     if config::get().toasts {
-        crate::sound::play(crate::sound::Sound::TextCopied);
         super::signal::chip_near_corner(&super::signal::text_from(&from));
     }
 }
