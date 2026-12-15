@@ -767,7 +767,7 @@ impl Rec {
         use crate::ui::anim;
         let dt = self.last.elapsed().as_secs_f32().min(0.05);
         self.last = Instant::now();
-        let mut moving = anim::approach(&mut self.swap, 1.0, dt, recpill::SWAP_S);
+        let mut moving = anim::approach(&mut self.swap, 1.0, dt, recpill::GLYPH_S);
         for (i, b) in [Button::Pause, Button::Stop].into_iter().enumerate() {
             let want = if self.hover == Some(b) { 1.0 } else { 0.0 };
             moving |= anim::approach(&mut self.hot[i], want, dt, if want > 0.0 { anim::HOVER_IN } else { anim::HOVER_OUT });
@@ -776,7 +776,8 @@ impl Rec {
         if !self.pill.is_null() {
             unsafe {
                 if moving {
-                    SetTimer(self.pill, T_EASE, 8, None);
+                    // (15 ms, as every other surface's frames: DESIGN §4)
+                    SetTimer(self.pill, T_EASE, 15, None);
                 } else {
                     KillTimer(self.pill, T_EASE);
                 }
@@ -1143,11 +1144,11 @@ mod tests {
         test_clock(Some(10_000_000 + 100_000));
         assert_eq!(look_of(1.0, [1.0, 0.0], &press).lit, [1.0, 0.0], "back to its hover");
         let mut swap = 0.0;
-        assert!(crate::ui::anim::approach(&mut swap, 1.0, 0.045, recpill::SWAP_S));
+        assert!(crate::ui::anim::approach(&mut swap, 1.0, 0.045, recpill::GLYPH_S));
         assert!((swap - 0.5).abs() < 0.01);
         test_reduced(Some(true));
         let mut swap = 0.0;
-        assert!(!crate::ui::anim::approach(&mut swap, 1.0, 0.001, recpill::SWAP_S));
+        assert!(!crate::ui::anim::approach(&mut swap, 1.0, 0.001, recpill::GLYPH_S));
         assert_eq!(swap, 1.0);
         test_reduced(None);
         test_clock(None);

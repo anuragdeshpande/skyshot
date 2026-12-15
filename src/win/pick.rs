@@ -59,12 +59,17 @@ pub fn is_open() -> bool {
     PICK.with(|t| t.try_borrow().map(|g| g.is_some()).unwrap_or(true))
 }
 
+/// The list goes (Esc, a click elsewhere, a row picked): it fades out over 110 ms from where it
+/// is, taking no clicks, as every window the user closes (win/fade.rs; at once with less
+/// motion).
 pub fn close() {
     if let Some(t) = PICK.with(|t| t.try_borrow_mut().ok().and_then(|mut g| g.take())) {
         pick::closed();
         unsafe {
-            DestroyWindow(t.hwnd);
+            KillTimer(t.hwnd, T_FRAME);
         }
+        let a = t.fade.alpha_now();
+        super::fade::fade_out(t.hwnd, t.layer, t.pos.0, t.pos.1, a);
     }
 }
 

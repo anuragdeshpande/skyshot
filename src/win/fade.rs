@@ -106,8 +106,10 @@ pub fn out_alpha(from: u8, t: f32) -> Option<u8> {
 
 /// Lets a window the user closed go: rather than vanish in one frame, it fades from `alpha`
 /// (as it shows now) to nothing over `OUT_S`, its last picture (`layer`) at (x, y), and is then
-/// destroyed. Clicks go through it at once, and it never takes the keyboard back; the screen
-/// is never taken with it on (`hush`, called before every capture). With less motion, or with
+/// destroyed. Clicks go through it at once, and it never takes the keyboard back. It is never
+/// in a picture of the screen, whichever thread takes it: Windows leaves it out of captures
+/// from the moment it starts to go (a Whole page is taken on a thread of its own, where `hush`
+/// cannot reach it), and where Windows will not, it goes at once. With less motion, or with
 /// nothing showing, it goes at once.
 pub fn fade_out(hwnd: HWND, layer: super::layer::Layer, x: i32, y: i32, alpha: u8) {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -119,16 +121,62 @@ pub fn fade_out(hwnd: HWND, layer: super::layer::Layer, x: i32, y: i32, alpha: u
             DestroyWindow(hwnd);
             return;
         }
+    }
+    linger(hwnd, layer, x, y, alpha);
+}
+
+/// The way out itself, for a window that shows (`fade_out`): kept out of captures first, or
+/// destroyed at once when Windows will not (before Windows 10 2004, or a refusal). True when
+/// it lingers, fading.
+fn linger(hwnd: HWND, layer: super::layer::Layer, x: i32, y: i32, alpha: u8) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    if !super::count::left_out(hwnd) {
+        unsafe { DestroyWindow(hwnd) };
+        return false;
+    }
+    unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) as isize);
         // (its own frames end: only its alpha changes from here)
         KillTimer(hwnd, T_FADE);
     }
+    LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(hwnd as isize);
     GHOSTS.with(|g| g.borrow_mut().push(Ghost { hwnd, layer, x, y, from: alpha, at: Instant::now() }));
     if GHOST_TIMER.get() == 0 {
         let id = unsafe { SetTimer(std::ptr::null_mut(), 0, 15, Some(ghost_tick)) };
         GHOST_TIMER.set(id);
     }
+    true
+}
+
+/// Every window on its way out, of every thread (as numbers: a window is not Send). Each is
+/// kept out of captures (`linger`); a capture on another thread flushes the screen once while
+/// any is there (`elsewhere`), so that one which only just started to go is already left out.
+static LIVE: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+
+fn forget(hwnd: HWND) {
+    LIVE.lock().unwrap_or_else(|e| e.into_inner()).retain(|h| *h != hwnd as isize);
+}
+
+/// (any thread) Whether a window is on its way out anywhere. Each is left out of captures.
+pub fn elsewhere() -> bool {
+    !LIVE.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
+/// (any thread) Whether every window on its way out is left out of captures by Windows.
+#[cfg(test)]
+fn all_kept_out() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE};
+    LIVE.lock().unwrap_or_else(|e| e.into_inner()).iter().all(|h| {
+        let mut has = 0u32;
+        unsafe { GetWindowDisplayAffinity(*h as HWND, &mut has) != 0 && has == WDA_EXCLUDEFROMCAPTURE }
+    })
+}
+
+/// Whether this thread still has a window on its way out: a window that runs its own message
+/// loop (the installer's) keeps it going until the fade has ended.
+pub fn lingering() -> bool {
+    GHOSTS.with(|g| g.try_borrow().map(|g| !g.is_empty()).unwrap_or(true))
 }
 
 unsafe extern "system" fn ghost_tick(_: HWND, _: u32, _: usize, _: u32) {
@@ -148,6 +196,7 @@ unsafe extern "system" fn ghost_tick(_: HWND, _: u32, _: usize, _: u32) {
         gone
     });
     for h in gone {
+        forget(h);
         windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(h);
     }
     stop_if_none();
@@ -162,12 +211,13 @@ fn stop_if_none() {
     }
 }
 
-/// (before the screen is taken, or a window's glass) Every window still on its way out goes
-/// at once. True when there was one (the caller waits for the screen to be put together).
+/// (before the screen is taken, or a window's glass) Every window of this thread still on its
+/// way out goes at once (those of another thread are left out of captures: `linger`). True when there was one (the caller waits for the screen to be put together).
 pub fn hush() -> bool {
     let all: Vec<Ghost> = GHOSTS.with(|g| g.try_borrow_mut().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default());
     let any = !all.is_empty();
     for x in all {
+        forget(x.hwnd);
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(x.hwnd) };
     }
     stop_if_none();
@@ -196,5 +246,55 @@ mod tests {
         // (nothing to fade: no ghost, no timer)
         assert!(!hush());
         assert_eq!(GHOST_TIMER.get(), 0);
+    }
+
+    /// A Whole page is taken on a thread of its own, where `hush` finds no window fading: every
+    /// window on its way out is left out of captures by Windows from its first frame out, seen
+    /// from that other thread, and one Windows will not leave out goes at once.
+    #[test]
+    fn a_capture_on_another_thread_never_has_a_window_fading_out() {
+        use std::sync::mpsc::channel;
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let can = super::super::menucap::leaves_out_of_captures(super::super::menucap::windows_build());
+        let make = || unsafe {
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class.as_ptr(), std::ptr::null(), WS_POPUP, 0, 0, 4, 4, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            assert!(!hwnd.is_null());
+            hwnd
+        };
+        let (said, heard) = channel::<isize>();
+        let (go, wait) = channel::<()>();
+        // (the thread of the windows: the main thread of the program)
+        let ui = std::thread::spawn(move || {
+            let hwnd = make();
+            let lingers = linger(hwnd, super::super::layer::Layer::new(4, 4).unwrap(), 0, 0, 200);
+            assert_eq!(lingers, can);
+            assert_eq!(unsafe { IsWindow(hwnd) } != 0, can, "one Windows does not leave out goes at once");
+            said.send(hwnd as isize).unwrap();
+            wait.recv().unwrap();
+            assert_eq!(hush(), can);
+            assert_eq!(unsafe { IsWindow(hwnd) }, 0);
+            // Windows refuses: the window goes at once, never fading in a picture
+            super::super::count::REFUSE.with(|r| r.set(true));
+            let other = make();
+            assert!(!linger(other, super::super::layer::Layer::new(4, 4).unwrap(), 0, 0, 200));
+            super::super::count::REFUSE.with(|r| r.set(false));
+            assert_eq!(unsafe { IsWindow(other) }, 0);
+            assert!(!lingering());
+            hwnd as isize
+        });
+        // (the capture's thread)
+        let hwnd = heard.recv().unwrap();
+        assert!(!hush(), "this thread's hush cannot reach it");
+        if can {
+            assert!(elsewhere(), "the capture knows a window is on its way out");
+            let mut has = 0u32;
+            unsafe { GetWindowDisplayAffinity(hwnd as HWND, &mut has) };
+            assert_eq!(has, WDA_EXCLUDEFROMCAPTURE, "left out of every capture, from any thread");
+        }
+        assert!(all_kept_out());
+        go.send(()).unwrap();
+        let gone = ui.join().unwrap();
+        assert!(!LIVE.lock().unwrap().contains(&gone));
     }
 }

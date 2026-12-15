@@ -927,7 +927,7 @@ fn the_words_the_audit_measured_read_at_4_5_to_1() {
     let before = theme();
     // (what, its colour by theme, the backgrounds measured in the dark, light and OLED theme)
     type Role = fn() -> u32;
-    let cases: [(&str, Role, [u32; 3]); 13] = [
+    let cases: [(&str, Role, [u32; 3]); 15] = [
         ("history count", ink, [0x344665, 0xbfd0ee, 0x122036]),
         ("history search hint", quiet, [0x363d4b, 0xd3d7e5, 0x141518]),
         ("history lit row's source and age", soft, [0x3b4f72, 0xbdcce8, 0x22314a]),
@@ -941,6 +941,11 @@ fn the_words_the_audit_measured_read_at_4_5_to_1() {
         ("panel version", quiet, [0x262b39, 0xaeb2bf, 0x040405]),
         ("installed version", quiet, [0x474951, 0xe8e8f0, 0x080809]),
         ("Printer settings", tool_ink, [0x2a2e35, 0xf8f9fb, 0x0b0b0c]),
+        // (Setup's version and its permission note, `faint` before: 2.3 to 1 on light glass.
+        // On the hardest glass measured above, the brightest dark and OLED and the darkest
+        // light; the note on that light glass under the footer's shade, 20 of 255 black)
+        ("Setup version", quiet, [0x474951, 0xaeb2bf, 0x17181b]),
+        ("Setup permission note", quiet, [0x474951, 0xa0a4b0, 0x17181b]),
     ];
     let mut low = Vec::new();
     for t in 0..3u8 {

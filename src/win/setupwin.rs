@@ -226,7 +226,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if w.view.page == Page::Done {
                     OUTCOME.with(|o| *o.borrow_mut() = Some(Outcome::Installed { autostart: w.view.autostart }));
                 }
-                DestroyWindow(w.hwnd);
+                // (it fades out over 110 ms from where it is, taking no clicks, as every
+                // window the user closes and as the Mac's installer: win/fade.rs; the loop
+                // below runs until it is gone)
+                KillTimer(w.hwnd, 1);
+                KillTimer(w.hwnd, T_MOVE);
+                let a = w.fade.alpha_now();
+                super::fade::fade_out(w.hwnd, w.layer, w.x, w.y, a);
             }
             0
         }
@@ -299,7 +305,8 @@ pub fn run(mode: Mode, autostart: bool, now: bool) -> Outcome {
         }
 
         let mut msg: MSG = zeroed();
-        while WIN.with(|c| c.borrow().is_some()) && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+        // (and on while the closed window fades out)
+        while (WIN.with(|c| c.borrow().is_some()) || super::fade::lingering()) && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
