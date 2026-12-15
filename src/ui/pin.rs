@@ -403,7 +403,8 @@ pub fn draw_signal(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, w
     if let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) {
         crate::ui::signal::draw_pulse(&mut pm, o, o, w, h, (5.0 * s).min(w.min(h) / 4.0), s, t);
     }
-    crate::ui::signal::draw_chip(buf, lw, lh, o + w / 2.0, o + h / 2.0, word, s, t);
+    // (its word is said by the pointer, in a chip of its own: win/signal.rs `chip_at`)
+    let _ = word;
 }
 
 #[cfg(test)]
@@ -663,8 +664,9 @@ mod tests {
             assert!(a(m + pw / 2, m - 3) > 0, "the band above the picture");
         }
         assert_eq!(a(2, 2), 0, "nothing in the far corner");
-        // (the chip in the middle)
-        assert!(a(m + pw / 2, m + ph / 2) > 200);
+        // (no chip on the picture: its word is said by the pointer, win/signal.rs `chip_at`;
+        // the middle has at most the pulse's faint tint)
+        assert!(a(m + pw / 2, m + ph / 2) < 100, "{}", a(m + pw / 2, m + ph / 2));
         // (over: nothing)
         let mut none = vec![0u8; buf.len()];
         draw_signal(&mut none, lw, lh, s, pw, ph, "Copied", crate::ui::signal::CHIP_S);

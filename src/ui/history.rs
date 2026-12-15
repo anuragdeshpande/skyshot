@@ -108,6 +108,9 @@ fn thumb_with(e: &Entry, load: impl FnOnce(&Entry) -> Option<Pixmap>) -> Option<
 }
 
 // Design units (multiplied by the display scaling).
+/// How strong the window's dark tint over its blurred backdrop is (of 255): 196, firmer than
+/// the other windows' 132, so that its lines read easily.
+pub const TINT: u8 = 196;
 pub const W: f32 = 420.0;
 pub const H: f32 = 522.0 + FIELD_ROOM;
 /// Room around the window for its shadow.
@@ -669,7 +672,8 @@ fn draw_chrome(buf: &mut [u8], lw: i32, lh: i32, s: f32, bd: Option<&Pixmap>) {
     let o = M * s;
     let u = |x: f32| o + x * s;
         let bottom = u(H).round();
-        glass::panel(&mut pm, bd, o, o, W * s, bottom - o, 14.0 * s, s, 132);
+        // (a firmer glass than the other windows: its lines of text are read, owner's choice, 15 Dec 2026)
+        glass::panel(&mut pm, bd, o, o, W * s, bottom - o, 14.0 * s, s, TINT);
 
         // The footer: a darker strip that follows the window's bottom corners.
         let y_foot = H - FOOT_H;
@@ -717,7 +721,6 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
     }
     let mut labels: Vec<(String, f32, f32, Font, u32)> = Vec::new();
     // (the middle of the row that shows what was just done, in units: its chip)
-    let mut chip: Option<(f32, f32)> = None;
     let field = FIELD.with(|f| f.borrow().clone());
     let words = terms(&field.query);
     let th = |f: Font| text::measure("Ag", f, s).1 as f32 / s;
@@ -876,7 +879,6 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             // what was done (ui/signal.rs; drawn over the words, below).
             if let Some((_, p, _)) = v.flash.filter(|(row, _, _)| *row == i) {
                 crate::ui::signal::draw_pulse(&mut pm, u(x), u(y + 2.0), w * s, (h - 4.0) * s, 7.0 * s, s, flash_secs(p));
-                chip = Some((x + w / 2.0, y + h / 2.0));
             }
             // The entry's pin, at the far right, on every row: coloured on a pinned entry,
             // faint on the others, clearer under the pointer.
@@ -1013,10 +1015,6 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
     }
     // (the title is larger than any of the interface's fonts)
     text::draw_px(buf, lw, lh, (o + (P + 62.0) * s).round() as i32, (o + (P + 4.0) * s).round() as i32, "Clipboard history", 22.0 * s, ink());
-    // The chip of what was just done, over its row.
-    if let (Some((cx, cy)), Some((_, p, did))) = (chip, v.flash) {
-        crate::ui::signal::draw_chip(buf, lw, lh, o + cx * s, o + cy * s, did.word(), s, flash_secs(p));
-    }
 }
 
 /// The seconds into the sign of what was done with an entry, from how far it has come (the

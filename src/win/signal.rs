@@ -90,7 +90,7 @@ pub fn chip_at(word: &str, x: i32, y: i32) {
     let s = crate::scale_at(x, y);
     let wa = work_area(POINT { x, y });
     let area = [wa.left as f32, wa.top as f32, (wa.right - wa.left) as f32, (wa.bottom - wa.top) as f32];
-    let (cx, cy) = signal::chip_above(word, x as f32, y as f32, area, s);
+    let (cx, cy) = signal::chip_by(word, x as f32, y as f32, area, s);
     show_chip(word, cx, cy, s);
 }
 

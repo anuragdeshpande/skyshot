@@ -501,6 +501,11 @@ fn perform(hwnd: HWND, act: Act) {
                 crate::sound::play(crate::sound::Sound::TextCopied);
                 if super::signal::may_show() {
                     with_pin(hwnd, |p| p.sign("Copied"));
+                    // (the word by the pointer, as everywhere)
+                    let mut at: POINT = unsafe { zeroed() };
+                    if unsafe { GetCursorPos(&mut at) } != 0 {
+                        super::signal::chip_at("Copied", at.x, at.y);
+                    }
                 }
             } else {
                 crate::sound::play(crate::sound::Sound::Error);

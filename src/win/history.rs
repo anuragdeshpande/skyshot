@@ -798,7 +798,12 @@ fn put_and(e: Entry, paste: bool) {
         let hold = Hold { paste, target };
         // (the sign, then a wait for it; with nothing to show it on, or while a capture or a
         // recording is under way, it goes at once)
-        let shown = super::signal::may_show() && sign(&e, if paste { Did::Pasted } else { Did::Copied });
+        let did = if paste { Did::Pasted } else { Did::Copied };
+        let shown = super::signal::may_show() && sign(&e, did);
+        // (its word by the pointer, in a chip of its own: it stays while the window goes)
+        if shown {
+            chip_by_pointer(did.word());
+        }
         click_then(shown, || crate::sound::play(crate::sound::Sound::TextCopied), || wait_for_sign(hold), || held(hold, || _ = close(true), paste_keys, nowhere));
         return;
     }
@@ -818,7 +823,18 @@ fn put_and(e: Entry, paste: bool) {
         }
     });
     if super::signal::may_show() {
-        sign(&e, if pasted { Did::Pasted } else { Did::Copied });
+        let did = if pasted { Did::Pasted } else { Did::Copied };
+        if sign(&e, did) {
+            chip_by_pointer(did.word());
+        }
+    }
+}
+
+/// The chip of what was done, by the pointer (win/signal.rs `chip_at`).
+fn chip_by_pointer(word: &str) {
+    let mut at: POINT = unsafe { zeroed() };
+    if unsafe { GetCursorPos(&mut at) } != 0 {
+        super::signal::chip_at(word, at.x, at.y);
     }
 }
 

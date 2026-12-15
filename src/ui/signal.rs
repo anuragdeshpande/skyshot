@@ -31,8 +31,10 @@ pub const RING_IN: f32 = 1.5;
 pub const RING_OUT: f32 = 8.0;
 /// The chip's height, in units.
 pub const CHIP_H: f32 = 24.0;
-/// How far the chip rises while it fades, in units.
-pub const RISE: f32 = 3.0;
+/// How far the chip rises while it fades, in units: not at all. It stays where it showed, by
+/// the pointer (owner's choice, 15 Dec 2026: a chip that ran away from a still pointer looked
+/// odd).
+pub const RISE: f32 = 0.0;
 /// The room around the chip's pill in its picture, for its shadow, in units.
 const CHIP_M: f32 = 8.0;
 
@@ -239,6 +241,25 @@ pub fn chip_above(word: &str, px: f32, py: f32, area: [f32; 4], s: f32) -> (f32,
 /// How far above the point it is about the chip of `chip_above` stands, in units.
 pub const ABOVE: f32 = 30.0;
 
+/// Where the chip for something done with the pointer at (px, py) stands: right beside the
+/// pointer, to the right of its arrow (where a tooltip would be), so that it is where the eyes
+/// already are and the arrow does not cover it; to the left of the pointer where there is no
+/// room on the right. Kept inside `area`. In pixels at scale `s` (a Mac passes points and 1).
+pub fn chip_by(word: &str, px: f32, py: f32, area: [f32; 4], s: f32) -> (f32, f32) {
+    let (cw, ch) = chip_size(word, s);
+    let (hw, hh) = ((cw / 2.0 + 4.0) * s, (ch / 2.0 + 4.0) * s);
+    let [ax, ay, aw, ah] = area;
+    let right = px + BESIDE * s + cw * s / 2.0;
+    let cx = if right + hw - cw * s / 2.0 <= ax + aw { right } else { px - 8.0 * s - cw * s / 2.0 };
+    let cy = py + DOWN * s;
+    (cx.clamp(ax + hw, (ax + aw - hw).max(ax + hw)), cy.clamp(ay + hh, (ay + ah - hh).max(ay + hh)))
+}
+
+/// How far to the right of the pointer the chip of `chip_by` begins, and how far below the
+/// pointer's tip its middle is, in units (clear of the arrow of a pointer at 100 %).
+pub const BESIDE: f32 = 18.0;
+pub const DOWN: f32 = 12.0;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,7 +315,25 @@ mod tests {
     }
 
     #[test]
-    fn the_chip_pops_holds_then_fades_and_rises_by_900_ms() {
+    fn the_chip_stands_beside_the_pointer_and_stays_on_the_screen() {
+        let area = [0.0, 0.0, 1920.0, 1040.0];
+        for s in [1.0f32, 2.0] {
+            let (cw, ch) = chip_size("Copied", s);
+            let (cx, cy) = chip_by("Copied", 800.0, 500.0, area, s);
+            // (to the right of the arrow, its left edge clear of it, a little below the tip)
+            assert!((cx - cw * s / 2.0 - (800.0 + BESIDE * s)).abs() < 0.01, "{s}: {cx}");
+            assert!((cy - (500.0 + DOWN * s)).abs() < 0.01);
+            // (at the right edge: on the left of the pointer instead)
+            let (lx, _) = chip_by("Copied", 1915.0, 500.0, area, s);
+            assert!(lx + cw * s / 2.0 <= 1915.0, "{s}: {lx}");
+            // (at the bottom: kept on the screen)
+            let (_, by) = chip_by("Copied", 800.0, 1039.0, area, s);
+            assert!(by + ch * s / 2.0 <= 1040.0, "{s}: {by}");
+        }
+    }
+
+    #[test]
+    fn the_chip_pops_holds_then_fades_in_place_by_900_ms() {
         let at = |p: f32| chip_with(p * CHIP_S, false).unwrap();
         assert_eq!(at(0.0), Chip { alpha: 0.0, scale: 0.86, rise: 0.0 });
         // (past its size at 18 %, its size from 28 % on, whole until 78 %)
@@ -304,9 +343,9 @@ mod tests {
         for p in [0.28, 0.4, 0.6, 0.77] {
             assert_eq!(at(p), Chip { alpha: 1.0, scale: 1.0, rise: 0.0 }, "at {p}");
         }
-        // (then fainter and higher)
+        // (then fainter, where it stands)
         let (a, b) = (at(0.85), at(0.95));
-        assert!(b.alpha < a.alpha && b.rise > a.rise && b.rise <= RISE);
+        assert!(b.alpha < a.alpha && b.rise == 0.0 && a.rise == 0.0);
         assert!(at(0.999).alpha < 0.01);
         assert_eq!(chip_with(CHIP_S, false), None);
         assert!(busy(CHIP_S - 0.01) && !busy(CHIP_S));
