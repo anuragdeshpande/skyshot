@@ -218,7 +218,7 @@ struct Rec {
     hover: Option<Button>,
     /// How lit Pause and Stop are with the pointer on them (0 to 1: 90 ms in, 120 ms out), the
     /// button held down (firmer until let go), how far the Pause/Play glyphs have crossed over
-    /// after a pause or a resume (`recpill::SWAP_S`), and when the look was last eased. As on
+    /// after a pause or a resume (`recpill::GLYPH_S`), and when the look was last eased. As on
     /// Windows (win/rec.rs `ease`).
     hot: [f32; 2],
     press: crate::ui::anim::Press<Button>,
@@ -886,7 +886,7 @@ impl Rec {
         use crate::ui::anim;
         let dt = self.eased.elapsed().as_secs_f32().min(0.05);
         self.eased = Instant::now();
-        let mut moving = anim::approach(&mut self.swap, 1.0, dt, recpill::SWAP_S);
+        let mut moving = anim::approach(&mut self.swap, 1.0, dt, recpill::GLYPH_S);
         for (i, b) in [Button::Pause, Button::Stop].into_iter().enumerate() {
             let want = if self.hover == Some(b) { 1.0 } else { 0.0 };
             moving |= anim::approach(&mut self.hot[i], want, dt, if want > 0.0 { anim::HOVER_IN } else { anim::HOVER_OUT });

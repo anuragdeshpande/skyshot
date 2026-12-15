@@ -1182,7 +1182,17 @@ mod tests {
             }
             tile
         };
-        let (plain, hot, other) = (render(None), render(Some(Item::MarkUp)), render(Some(Item::Copy)));
+        // (drawn again while another test changed the shared theme in the middle: the three
+        // must be of one theme to be compared)
+        let (plain, hot, other) = (0..5)
+            .map(|_| {
+                let t = theme();
+                let three = (render(None), render(Some(Item::MarkUp)), render(Some(Item::Copy)));
+                (t == theme(), three)
+            })
+            .find(|(same, _)| *same)
+            .map(|(_, three)| three)
+            .expect("one theme for the three pictures");
         assert_ne!(plain, hot);
         // (another button under the pointer changes the words left of it, not this tile)
         assert_eq!(plain, other);
