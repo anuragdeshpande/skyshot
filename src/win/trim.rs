@@ -51,6 +51,9 @@ struct Trim {
     fade: super::fade::Fade,
 }
 
+/// The timer of the buttons' light (`View::animating`).
+const T_LIT: usize = 2;
+
 thread_local! {
     static TRIM: RefCell<Option<Trim>> = const { RefCell::new(None) };
 }
@@ -61,6 +64,14 @@ impl Trim {
         ui::draw(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref(), self.pic.as_ref());
         let (a, dy) = self.fade.step(self.hwnd, self.s);
         self.layer.present(self.hwnd, self.pos.0, self.pos.1 + dy, a);
+        // (frames while a button's light fades or eases back from a press)
+        unsafe {
+            if self.view.animating() {
+                SetTimer(self.hwnd, T_LIT, 15, None);
+            } else {
+                KillTimer(self.hwnd, T_LIT);
+            }
+        }
     }
 
     /// The window's size in pixels at a scale.
@@ -169,7 +180,9 @@ fn read_clip(path: &Path) -> Option<(Clip, Vec<u64>)> {
 
 fn view_of(path: &Path, clip: Clip, frames: &[u64]) -> View {
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let v = View::new(&name, clip);
+    let mut v = View::new(&name, clip);
+    // (this window gives frames while a button's light changes)
+    v.animate = true;
     if frames.is_empty() {
         v
     } else {
@@ -329,7 +342,7 @@ fn point(lp: LPARAM) -> (i32, i32) {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_TIMER if wp == super::fade::T_FADE => {
+        WM_TIMER if wp == super::fade::T_FADE || wp == T_LIT => {
             TRIM.with(|c| {
                 if let Some(t) = c.try_borrow_mut().ok().as_mut().and_then(|g| g.as_mut()).filter(|t| t.hwnd == hwnd) {
                     t.render();
@@ -451,7 +464,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             TRIM.with(|c| {
                 if let Some(t) = c.borrow_mut().as_mut().filter(|t| t.hwnd == hwnd) {
                     t.tracking = false;
-                    if t.view.hover.take().is_some() {
+                    // (a press the pointer took away is given up)
+                    let held = t.view.lit.down_any();
+                    t.view.lit.release();
+                    if t.view.hover.take().is_some() || held {
                         t.render();
                     }
                 }
@@ -473,7 +489,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             t.ask();
                         }
                     }
-                    Some(_) => {}
+                    Some(item) => {
+                        // (held down: its tile is firmer at once, until it is let go)
+                        if item != Item::Save || t.view.state != State::Saving {
+                            t.view.lit.press(Some(item));
+                            t.render();
+                        }
+                    }
                     None if t.view.on_title(x, y) => {
                         let mut at: POINT = zeroed();
                         GetCursorPos(&mut at);
@@ -498,6 +520,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     return None;
                 }
                 let (x, y) = t.units(mx, my);
+                if t.view.lit.down_any() {
+                    t.view.lit.release();
+                    t.render();
+                }
                 match t.view.item_at(x, y) {
                     Some(Item::Play) => {
                         t.toggle_play();

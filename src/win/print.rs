@@ -61,7 +61,7 @@ impl Print {
         ui::draw(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref(), pic);
         // (while it arrives it fades in and rises a little)
         let t = self.view.arrived();
-        let rise = ((1.0 - t) * 10.0 * self.s).round() as i32;
+        let rise = ((1.0 - t) * crate::ui::anim::RISE * self.s).round() as i32;
         self.layer.present(self.hwnd, self.pos.0, self.pos.1 + rise, (t * 255.0).round() as u8);
         // (frames for as long as something glides, and none after)
         unsafe {
@@ -374,7 +374,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             PRINT.with(|c| {
                 if let Some(p) = c.borrow_mut().as_mut().filter(|p| p.hwnd == hwnd) {
                     p.tracking = false;
-                    if p.view.hover.take().is_some() {
+                    // (a press the pointer took away is given up)
+                    let held = p.view.lit.down_any();
+                    p.view.lit.release();
+                    if p.view.hover.take().is_some() || held {
                         p.render();
                     }
                 }
@@ -392,6 +395,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     GetCursorPos(&mut at);
                     p.moving = Some((at.x - p.pos.0, at.y - p.pos.1));
                     SetCapture(hwnd);
+                } else if let Some(i) = p.view.item_at(x, y).filter(|i| p.view.enabled(*i)) {
+                    // (held down: its tile is firmer at once, until it is let go)
+                    p.view.lit.press(Some(i));
+                    p.render();
                 }
             });
             return 0;
@@ -408,7 +415,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     return None;
                 }
                 let (x, y) = p.units(mx, my);
-                let item = p.view.item_at(x, y)?;
+                p.view.lit.release();
+                let Some(item) = p.view.item_at(x, y) else {
+                    p.render();
+                    return None;
+                };
                 let act = p.view.click(item);
                 p.render();
                 act
