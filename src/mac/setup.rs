@@ -23,6 +23,10 @@ struct Win {
     s: f32,
     view: View,
     started: Instant,
+    /// How often the window's timer gives it frames now (s), if it runs: at the screen's rate
+    /// while the switch's knob slides, the installed check pops or a failure's words fade in
+    /// (`ui::setup::animating`); slower for the travelling bar while it works.
+    frames: Option<f64>,
 }
 
 thread_local! {
@@ -87,7 +91,9 @@ pub fn open() {
     let m = M as f64;
     let Some(surface) = Surface::new(Kind::Setup, x - m, y - m, W as f64 + 2.0 * m, H as f64 + 2.0 * m, screen.scale, LEVEL_FLOAT, true, false) else { return };
     let view = View { mode: Mode::Install, page: Page::Ask, update: installed_copy().exists(), autostart: true, hover: None, phase: 0.0 };
-    let mut w = Win { surface, bd, s, view, started: Instant::now() };
+    // (the switch and the pages start afresh)
+    crate::ui::setup::closed();
+    let mut w = Win { surface, bd, s, view, started: Instant::now(), frames: None };
     w.render();
     WIN.with(|c| *c.borrow_mut() = Some(w));
     // (it appears as Update does: fading in and rising 8 points, as on Windows)
@@ -104,6 +110,27 @@ impl Win {
         let (lw, lh) = (self.surface.w, self.surface.h);
         draw(&mut self.surface.buf, lw, lh, self.s, &self.view, self.bd.as_ref(), &apps_dir().to_string_lossy());
         self.surface.invalidate(None);
+        self.pace();
+    }
+
+    /// Keeps the window's timer running for exactly as long as something moves: the switch's
+    /// knob, the installed check, a failure's words (`ui::setup::animating`), and the bar while
+    /// it works (it stands still with less motion: no frames for it).
+    fn pace(&mut self) {
+        let want = if crate::ui::setup::animating() {
+            Some(1.0 / 60.0)
+        } else if self.view.page == Page::Working && !crate::ui::anim::reduced() {
+            Some(0.03)
+        } else {
+            None
+        };
+        if want != self.frames {
+            match want {
+                Some(t) => super::start_timer(super::Timer::Setup, t),
+                None => super::stop_timer(super::Timer::Setup),
+            }
+            self.frames = want;
+        }
     }
 
     /// The item under a point of the window, in pixels.
@@ -193,6 +220,7 @@ fn perform(act: Act) {
 
 fn close() {
     super::stop_timer(super::Timer::Setup);
+    crate::ui::setup::closed();
     if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
         // (its short way out: fade.rs)
         super::fade::fade_out(w.surface);
@@ -208,14 +236,11 @@ fn start_work() {
                 w.view.hover = None;
                 // (the bar's phase starts with the working page, each try again too)
                 w.started = Instant::now();
+                // (the bar's frames come with it: `pace`)
                 w.render();
             }
         }
     });
-    // (with less motion the bar stands still: no frames for it)
-    if !crate::ui::anim::reduced() {
-        super::start_timer(super::Timer::Setup, 0.03);
-    }
     std::thread::spawn(|| {
         let t0 = Instant::now();
         let ok = install();
@@ -338,7 +363,7 @@ pub fn finished(ok: bool) {
     // (given up for a recording: the page says so)
     let busy = BUSY.swap(0, std::sync::atomic::Ordering::SeqCst);
     crate::ui::setup::BUSY.store(busy == 1, std::sync::atomic::Ordering::SeqCst);
-    super::stop_timer(super::Timer::Setup);
+    // (the bar's frames stop with its page; the check's or the words' come: `pace`)
     WIN.with(|c| {
         if let Ok(mut g) = c.try_borrow_mut() {
             if let Some(w) = g.as_mut() {
@@ -355,12 +380,14 @@ pub fn finished(ok: bool) {
     }
 }
 
-/// The timer of the travelling bar.
+/// The window's timer: the travelling bar, and whatever else moves (`Win::pace`).
 pub fn tick() {
     WIN.with(|c| {
         if let Ok(mut g) = c.try_borrow_mut() {
             if let Some(w) = g.as_mut() {
-                w.view.phase = (w.started.elapsed().as_millis() % 1600) as f32 / 1600.0;
+                if w.view.page == Page::Working {
+                    w.view.phase = (w.started.elapsed().as_millis() % 1600) as f32 / 1600.0;
+                }
                 w.render();
             }
         }

@@ -70,21 +70,14 @@ impl Win {
         for (k, t) in self.view.knobs.iter_mut().zip(knob_targets()) {
             moving |= anim::approach(k, t, dt, 0.14);
         }
-        moving |= anim::approach(&mut self.view.hover_a, 1.0, dt, 0.09);
-        moving |= anim::approach(&mut self.shown, 1.0, dt, 0.16);
-        moving |= anim::approach(&mut self.cross, 1.0, dt, 0.18);
-        self.view.slide = 10.0 * (1.0 - anim::ease_out(self.cross));
-        // The panel glides to the tab's own height (fast at first, settling at the end); the
-        // window keeps the highest tab's height, the rest of it see-through.
-        let want = crate::ui::settings::tab_height(&self.view, self.s);
-        if self.view.height <= 0.0 || anim::reduced() {
-            self.view.height = want;
-        } else if (self.view.height - want).abs() > 0.5 {
-            self.view.height += (want - self.view.height) * (dt * 16.0).min(1.0);
-            moving = true;
-        } else {
-            self.view.height = want;
-        }
+        moving |= anim::approach(&mut self.view.hover_a, 1.0, dt, anim::HOVER_IN);
+        moving |= anim::approach(&mut self.shown, 1.0, dt, anim::ARRIVE_S);
+        moving |= anim::approach(&mut self.cross, 1.0, dt, anim::SWAP_S);
+        self.view.slide = anim::RISE * (1.0 - anim::ease_out(self.cross));
+        // The panel glides to the tab's own height on the clock (fast at first, settling at
+        // the end), in step with the rows that open with it; the window keeps the highest
+        // tab's height, the rest of it see-through.
+        moving |= crate::ui::settings::glide_height(&mut self.view, self.s);
         moving |= crate::update::checking();
         let (lw, lh) = (self.surface.w, self.surface.h);
         draw(&mut self.surface.buf, lw, lh, self.s, &self.view, self.bd.as_ref());
@@ -100,8 +93,8 @@ impl Win {
         unsafe {
             let _: () = msg_send![&*self.surface.win, setAlphaValue: anim::ease_out(self.shown) as f64];
         }
-        // (it rises 10 points into place as it fades in, as on Windows)
-        let rise = (1.0 - anim::ease_out(self.shown) as f64) * 10.0;
+        // (it rises `anim::RISE` points into place as it fades in, as on Windows)
+        let rise = ((1.0 - anim::ease_out(self.shown)) * anim::RISE) as f64;
         if (rise - self.risen).abs() > 0.01 {
             self.surface.shift(0.0, rise - self.risen);
             self.risen = rise;
@@ -415,6 +408,8 @@ pub fn event(ev: Ev) {
                 if w.surface.rescale(k) {
                     w.s = k as f32;
                     w.bd = w.surface.glass_behind(M as f64, W as f64, H as f64);
+                    // (as on Windows: the panel takes its tab's height at once at the new scale)
+                    w.view.height = 0.0;
                     w.old = None;
                     w.render();
                     w.render_side();
