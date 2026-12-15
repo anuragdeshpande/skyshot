@@ -21,6 +21,7 @@ pub mod words;
 pub mod setup;
 pub mod stitch;
 pub mod thumb;
+pub mod trail;
 pub mod trim;
 pub mod update;
 
