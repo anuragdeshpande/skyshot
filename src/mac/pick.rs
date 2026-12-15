@@ -19,8 +19,6 @@ struct Pick {
 
 thread_local! {
     static PICK: RefCell<Option<Pick>> = const { RefCell::new(None) };
-    /// A frame is on its way (see `frames`).
-    static FRAME_DUE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl Pick {
@@ -42,31 +40,46 @@ pub fn is_open() -> bool {
 }
 
 pub fn close() {
+    close_with(false);
+}
+
+/// Closed without a pick (Esc, a click elsewhere): its short way out (fade.rs, W09, as on
+/// Windows). A pick closes it at once: what was asked for comes next.
+fn cancel() {
+    close_with(true);
+}
+
+fn close_with(fade: bool) {
     if let Some(p) = PICK.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
+        super::stop_timer(super::Timer::PickFrame);
         pick::closed();
-        p.surface.close();
-    }
-}
-
-/// Asks for the next frame while something in the list moves (`pick::animating`). The list
-/// has no frame timer of its own in mod.rs: each frame asks for the next one, one at a time,
-/// until nothing moves or the list is gone.
-fn frames() {
-    if pick::animating() && !FRAME_DUE.with(|d| d.replace(true)) {
-        super::later(0.015, frame);
-    }
-}
-
-/// One frame of what moves in the list; it asks for the next while something still does.
-pub fn frame() {
-    FRAME_DUE.with(|d| d.set(false));
-    PICK.with(|c| {
-        if let Ok(mut g) = c.try_borrow_mut() {
-            if let Some(p) = g.as_mut() {
-                p.render();
-            }
+        if fade {
+            super::fade::fade_out(p.surface);
+        } else {
+            p.surface.close();
         }
+    }
+}
+
+/// Asks for frames while something in the list moves (`pick::animating`): `Timer::PickFrame`.
+fn frames() {
+    if pick::animating() && !super::timer_on(super::Timer::PickFrame) {
+        super::start_timer(super::Timer::PickFrame, 0.015);
+    }
+}
+
+/// One frame of what moves in the list (`Timer::PickFrame`, at the screen's refresh); the
+/// frames stop once nothing does, or the list is gone.
+pub fn frame() {
+    let open = PICK.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return true };
+        let Some(p) = g.as_mut() else { return false };
+        p.render();
+        true
     });
+    if !open || !pick::animating() {
+        super::stop_timer(super::Timer::PickFrame);
+    }
 }
 
 /// Opens the list under the pointer and to its left, on its screen; `marks` puts a tick beside
@@ -177,7 +190,7 @@ pub fn event(ev: Ev) {
     });
     match act {
         Act::None => {}
-        Act::Close => close(),
+        Act::Close => cancel(),
         Act::Pick(i) => pick_row(i),
     }
 }

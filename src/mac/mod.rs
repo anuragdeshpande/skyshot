@@ -140,6 +140,8 @@ pub enum Timer {
     Signal,
     /// The frames of windows on their short way out (fade.rs).
     Fade,
+    /// The frames of the short list to pick from while something in it moves (pick.rs).
+    PickFrame,
 }
 
 /// The frames counted by `Timer::Probe`.
@@ -196,6 +198,11 @@ define_class!(
         #[unsafe(method(fadeFrame:))]
         fn fade_frame(&self, _t: Option<&AnyObject>) {
             fade::frame();
+        }
+
+        #[unsafe(method(pickFrame:))]
+        fn pick_frame(&self, _t: Option<&AnyObject>) {
+            pick::frame();
         }
 
         #[unsafe(method(handFrame:))]
@@ -584,6 +591,7 @@ pub fn start_timer(which: Timer, secs: f64) {
         Timer::RecFrame => sel!(recFrame:),
         Timer::Signal => sel!(signalFrame:),
         Timer::Fade => sel!(fadeFrame:),
+        Timer::PickFrame => sel!(pickFrame:),
     };
     // Frames (a timer of a frame's length or less) come with the screen's own refresh, as
     // often as it shows a new picture: 120 times a second on a ProMotion screen, 60 on most
