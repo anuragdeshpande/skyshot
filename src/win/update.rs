@@ -260,6 +260,9 @@ pub fn found() {
     }
 }
 
+/// The timer of the failure's words fading in (`ui::update::animating`).
+const T_MOVE: usize = 2;
+
 impl Win {
     fn render(&mut self) {
         let (lw, lh) = (self.layer.w, self.layer.h);
@@ -267,6 +270,14 @@ impl Win {
         draw_with(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref(), &self.release.version, news);
         let (a, dy) = self.fade.step(self.hwnd, self.s);
         self.layer.present(self.hwnd, self.x, self.y + dy, a);
+        // (frames while the failure's words fade in)
+        unsafe {
+            if crate::ui::update::animating() {
+                SetTimer(self.hwnd, T_MOVE, 15, None);
+            } else {
+                KillTimer(self.hwnd, T_MOVE);
+            }
+        }
     }
 
     /// The window's size in pixels at a scale.
@@ -338,6 +349,7 @@ fn open(release: Release) {
         let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_APPWINDOW, class.as_ptr(), wide("Skyshot Update").as_ptr(), WS_POPUP, x, y, ww, wh, null_mut(), null_mut(), hinst, null_mut());
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
         let view = View { page: Page::Offer, hover: None, phase: 0.0 };
+        crate::ui::update::closed();
         let mut w = Win { hwnd, layer, bd, s, x, y, view, release, started: Instant::now(), tracking: false, fade: super::fade::Fade::new(), news, scroll: 0 };
         w.render();
         WIN.with(|c| *c.borrow_mut() = Some(w));
@@ -454,7 +466,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some(Act::None)
             }
             WM_TIMER => {
-                w.view.phase = (w.started.elapsed().as_millis() % 1600) as f32 / 1600.0;
+                if wp == 1 {
+                    w.view.phase = (w.started.elapsed().as_millis() % 1600) as f32 / 1600.0;
+                }
                 w.render();
                 Some(Act::None)
             }

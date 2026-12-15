@@ -385,6 +385,8 @@ impl Flyout {
                 }
                 WM_MOUSELEAVE => {
                     self.tracking = false;
+                    // (a button held down while the pointer left: given up, it eases back)
+                    panel::release();
                     if self.hover.is_some() {
                         self.hover = None;
                         self.render();
@@ -396,8 +398,19 @@ impl Flyout {
                     SetCursor(LoadCursorW(null_mut(), id));
                     Some(Act::None)
                 }
+                // A row or button held down shows so at once (it acts when let go, as before).
+                WM_LBUTTONDOWN => {
+                    let (mx, my) = ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
+                    panel::press(self.item_at(mx, my));
+                    self.render();
+                    Some(Act::None)
+                }
                 WM_LBUTTONUP | WM_RBUTTONUP => {
                     let (mx, my) = ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
+                    if msg == WM_LBUTTONUP {
+                        panel::release();
+                        self.render();
+                    }
                     // The window is larger than the panel, by the room for its shadow, and
                     // that room lies over the tray icon the panel was opened from: a click
                     // there never reaches the icon. It is a click beside the panel, and

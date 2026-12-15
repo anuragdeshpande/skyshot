@@ -69,6 +69,12 @@ pub struct View {
     /// The film is playing: the moment shown now (the picture follows, and a line on the
     /// track shows where it is).
     pub playing: Option<u64>,
+    /// How lit each button of the foot is: its hover fades in and out, a press shows firmer
+    /// (W15). A host tells it when a button goes down (`lit.press`) and up (`lit.release`).
+    pub lit: crate::ui::lit::Lit<Item>,
+    /// The window gives frames while a button's light changes (`animating`); without, it is
+    /// lit or not at once.
+    pub animate: bool,
 }
 
 impl View {
@@ -76,7 +82,12 @@ impl View {
         let stops = clip.stops();
         let end_ms = clip.len_ms;
         let ends = stops.clone();
-        View { name: name.to_string(), clip, stops, ends, start_ms: 0, end_ms, active: Item::Start, hover: None, drag: None, state: State::Ready, playing: None }
+        View { name: name.to_string(), clip, stops, ends, start_ms: 0, end_ms, active: Item::Start, hover: None, drag: None, state: State::Ready, playing: None, lit: crate::ui::lit::Lit::new(), animate: false }
+    }
+
+    /// A button's light is still on its way: the window asks for frames.
+    pub fn animating(&self) -> bool {
+        self.lit.busy(self.animate)
     }
 
     /// Says where the film may end: the start of each of its pictures, in milliseconds (the
@@ -344,33 +355,32 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
 
         // The foot: what will be kept, and the buttons.
         fill_rect(&mut pm, u(0.0) + 1.0, u(h - FOOT_H + 8.0).round(), W * s - 2.0, 1.0, layer(), la(18));
+        v.lit.see(v.hover.filter(|i| matches!(i, Item::Close | Item::Save | Item::Play | Item::Cancel)), v.animate);
         for (item, [x, y, w, bh]) in v.items() {
             let hot = v.hover == Some(item);
+            // (how lit its tile is: the hover as far as it has faded, firmer while pressed)
+            let lit = v.lit.tile(item, v.animate);
             match item {
                 Item::Close => {
-                    if hot {
-                        hover_tile(&mut pm, u(x), u(y), w * s, bh * s, 7.0 * s, 1.0, true, true, s);
-                    }
-                    draw_icon(&mut pm, Icon::Close, u(x + w / 2.0), u(y + bh / 2.0), 14.0 * s, if hot { lit_ink(true) } else { soft() });
+                    hover_tile(&mut pm, u(x), u(y), w * s, bh * s, 7.0 * s, lit, true, true, s);
+                    draw_icon(&mut pm, Icon::Close, u(x + w / 2.0), u(y + bh / 2.0), crate::draw::CLOSE_GLYPH * s, crate::draw::close_ink(hot));
                 }
                 Item::Save => {
                     let can = v.state != State::Saving;
                     let t = if v.state == State::Failed { "Try again" } else { "Save trimmed" };
-                    if hot && can {
-                        hover_tile(&mut pm, u(x), u(y), w * s, bh * s, 7.0 * s, 1.0, false, true, s);
+                    if can {
+                        hover_tile(&mut pm, u(x), u(y), w * s, bh * s, 7.0 * s, lit, false, true, s);
                     }
                     fill_rrect(&mut pm, u(x), u(y), w * s, bh * s, 7.0 * s, ACCENT_FILL, if can { 255 } else { 110 });
-                    if hot && can {
-                        fill_rrect(&mut pm, u(x), u(y), w * s, bh * s, 7.0 * s, 0xffffff, FILL_LIT);
+                    if can {
+                        fill_rrect(&mut pm, u(x), u(y), w * s, bh * s, 7.0 * s, 0xffffff, (FILL_LIT as f32 * lit.min(1.0)) as u8);
                     }
                     labels.push((t.to_string(), x + (w - tw(t, Font::Small)) / 2.0, y + (bh - th(Font::Small)) / 2.0, Font::Small, 0xffffff));
                 }
                 Item::Play => {
                     fill_rrect(&mut pm, u(x), u(y), w * s, bh * s, 16.0 * s, layer(), la(18));
                     stroke_rrect(&mut pm, u(x), u(y), w * s, bh * s, 16.0 * s, 1.0, layer(), la(20));
-                    if hot {
-                        hover_tile(&mut pm, u(x), u(y), w * s, bh * s, 16.0 * s, 1.0, false, true, s);
-                    }
+                    hover_tile(&mut pm, u(x), u(y), w * s, bh * s, 16.0 * s, lit, false, true, s);
                     let icon = if v.playing.is_some() { Icon::Pause } else { Icon::Play };
                     draw_icon(&mut pm, icon, u(x + w / 2.0), u(y + bh / 2.0), 14.0 * s, ink());
                 }
@@ -378,9 +388,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     let t = "Cancel";
                     fill_rrect(&mut pm, u(x), u(y), w * s, bh * s, 7.0 * s, layer(), la(18));
                     stroke_rrect(&mut pm, u(x), u(y), w * s, bh * s, 7.0 * s, 1.0, layer(), la(20));
-                    if hot {
-                        hover_tile(&mut pm, u(x), u(y), w * s, bh * s, 7.0 * s, 1.0, false, true, s);
-                    }
+                    hover_tile(&mut pm, u(x), u(y), w * s, bh * s, 7.0 * s, lit, false, true, s);
                     labels.push((t.to_string(), x + (w - tw(t, Font::Small)) / 2.0, y + (bh - th(Font::Small)) / 2.0, Font::Small, ink()));
                 }
                 _ => {}

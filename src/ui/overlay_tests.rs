@@ -2214,11 +2214,151 @@ fn a_removed_mark_fades_and_is_then_forgotten() {
     o.animate = true;
     make(&mut o, Tool::Arrow, 0);
     ctrl(&mut o, b'Z');
-    assert!(o.dying.is_some());
+    assert!(!o.dying.is_empty());
     frame(&o);
     std::thread::sleep(std::time::Duration::from_millis(350));
     o.tick();
-    assert!(o.dying.is_none());
+    assert!(o.dying.is_empty());
+}
+
+/// The audit's O05: a deleted drawing that Ctrl+Z brings back settles in as a new one does;
+/// a blur (or words) comes back at once, as it was, and no mark fades away meanwhile.
+#[test]
+fn a_deleted_drawing_brought_back_settles_in_a_blur_is_back_at_once() {
+    use crate::ui::anim::test_clock;
+    test_clock(Some(30_000_000));
+    let mut o = ov();
+    make(&mut o, Tool::Arrow, 0);
+    take(&mut o, Tool::Hide, 0);
+    draw_at(&mut o, (850, 500), (1050, 600));
+    o.animate = true;
+    test_clock(Some(31_000_000));
+    o.tick();
+    o.selected = Some(0);
+    o.key_down(Key::Delete, false, false);
+    assert_eq!(o.dying.len(), 1, "the deleted arrow fades");
+    ctrl(&mut o, b'Z');
+    assert!(matches!(o.marks[0], Mark::Arrow(_)) && o.born.map(|b| b.0) == Some(0), "the arrow back settles in");
+    assert!(o.dying.is_empty(), "and no longer fades away as it comes back");
+    // (a blur: back at once)
+    test_clock(Some(32_000_000));
+    o.tick();
+    o.selected = Some(1);
+    o.key_down(Key::Delete, false, false);
+    ctrl(&mut o, b'Z');
+    assert!(matches!(o.marks[1], Mark::Blur { .. }) && o.born.is_none() && o.dying.is_empty());
+    test_clock(None);
+}
+
+/// The audit's O06: marks deleted one right after the other each fade their whole way.
+#[test]
+fn marks_deleted_quickly_each_fade_their_whole_way() {
+    use crate::ui::anim::test_clock;
+    test_clock(Some(40_000_000));
+    let mut o = ov();
+    make(&mut o, Tool::Arrow, 0);
+    take(&mut o, Tool::Shape, 0);
+    draw_at(&mut o, (850, 500), (1050, 600));
+    o.animate = true;
+    test_clock(Some(41_000_000));
+    o.tick();
+    o.selected = Some(1);
+    o.key_down(Key::Delete, false, false);
+    test_clock(Some(41_060_000));
+    o.selected = Some(0);
+    o.key_down(Key::Delete, false, false);
+    assert_eq!(o.dying.len(), 2, "the first goes on fading");
+    test_clock(Some(41_170_000));
+    o.tick();
+    assert_eq!(o.dying.len(), 1, "the first is gone after its own 160 ms");
+    assert!(o.animating());
+    test_clock(Some(41_250_000));
+    o.tick();
+    assert!(o.dying.is_empty() && !o.animating());
+    // (no more than a few fade at once)
+    o.animate = false;
+    for k in 0..6 {
+        draw_at(&mut o, (250 + k * 150, 200), (330 + k * 150, 280));
+    }
+    assert_eq!(o.marks.len(), 6);
+    o.animate = true;
+    while !o.marks.is_empty() {
+        o.selected = Some(o.marks.len() - 1);
+        o.key_down(Key::Delete, false, false);
+    }
+    assert_eq!(o.dying.len(), 4);
+    test_clock(None);
+}
+
+/// The audit's O04: a menu put away with nothing taken (Esc, a click beside it) fades as it
+/// stood over 120 ms, taking no click or key meanwhile; with no frames it is gone at once.
+#[test]
+fn a_menu_put_away_fades_as_it_stood_and_takes_nothing_meanwhile() {
+    use crate::ui::anim::test_clock;
+    test_clock(Some(60_000_000));
+    let mut o = ov();
+    o.animate = true;
+    o.rbutton_up(600, 400);
+    let (r, _) = o.menu_layout().expect("the menu is open");
+    test_clock(Some(61_000_000));
+    o.tick();
+    assert_eq!(o.key_down(Key::Esc, false, false), Action::None);
+    assert!(o.menu.is_none() && o.menu_layout().is_none(), "it takes nothing more");
+    assert!(o.animating() && o.menu_fading().is_some());
+    let e = o.extent().unwrap();
+    assert!(e.l <= r.l && e.t <= r.t && e.r >= r.r && e.b >= r.b, "its place is painted while it fades");
+    test_clock(Some(61_060_000));
+    let mid = frame(&o);
+    test_clock(Some(61_130_000));
+    o.tick();
+    assert!(o.menu_gone.is_none() && o.menu_fading().is_none());
+    let after = frame(&o);
+    let px = |f: &[u8]| f[(((r.t + 10) * SW + r.l + 40) * 4) as usize..][..3].to_vec();
+    assert_ne!(px(&mid), px(&after), "half way it still shows");
+    // (the next Esc is the overlay's: the menu that fades took none)
+    assert_eq!(o.key_down(Key::Esc, false, false), Action::Close);
+    // a click beside it: the same
+    let mut o = ov();
+    o.animate = true;
+    o.rbutton_up(600, 400);
+    let (r, _) = o.menu_layout().unwrap();
+    o.lbutton_down(r.r + 40, r.b + 40);
+    assert!(o.menu.is_none() && o.menu_fading().is_some());
+    // opened again, the old one is gone at once
+    o.rbutton_up(600, 400);
+    assert!(o.menu_gone.is_none());
+    // without frames: at once
+    let mut o = ov();
+    o.rbutton_up(600, 400);
+    o.key_down(Key::Esc, false, false);
+    assert!(o.menu_gone.is_none() && !o.animating());
+    test_clock(None);
+}
+
+/// The audit's O03: a capture cancelled with the menu or the palette open lets them fade as
+/// they stood (120 ms) while the toolbar draws back, instead of dropping them in one frame.
+#[test]
+fn a_cancelled_capture_lets_its_open_menu_and_palette_fade() {
+    use crate::ui::anim::test_clock;
+    test_clock(Some(70_000_000));
+    let mut o = ov();
+    o.animate = true;
+    o.rbutton_up(600, 400);
+    test_clock(Some(71_000_000));
+    o.tick();
+    assert!(o.leave());
+    assert!(o.menu.is_none() && o.menu_fading().is_some());
+    let mut o = ov();
+    press(&mut o, Btn::Tool(Tool::Arrow));
+    press(&mut o, Btn::Palette);
+    o.animate = true;
+    assert!(o.palette);
+    test_clock(Some(72_000_000));
+    o.tick();
+    assert!(o.leave());
+    o.tick();
+    assert!(!o.palette && o.pal_gone.is_some(), "the palette fades as it does when closed");
+    test_clock(None);
 }
 
 #[test]
@@ -2241,7 +2381,7 @@ fn without_frames_everything_is_at_its_place_at_once() {
     assert_eq!(o.pill_on.val(), 1.0);
     make(&mut o, Tool::Shape, 0);
     ctrl(&mut o, b'Z');
-    assert!(o.born.is_none() && o.dying.is_none() && !o.animating());
+    assert!(o.born.is_none() && o.dying.is_empty() && !o.animating());
     o.rbutton_up(600, 400);
     assert!(o.menu_since.is_none() && !o.animating());
 }
@@ -6030,7 +6170,7 @@ fn the_picture_taken_again_keeps_the_area_and_the_marks() {
         assert_eq!(o.key_down(Key::Esc, false, false), Action::None);
         assert_eq!(click(&mut o, 700, 400), Action::None);
         assert!(o.count.is_some() && o.sel == Some(SEL));
-        o.count_age(3001.0);
+        o.count_at(3001.0);
         assert_eq!(o.count_tick(), count::Step::Shoot);
         assert!(o.count_shot(Some(other_shot())));
         assert!(o.sel == Some(SEL) && o.marks == marks, "{kind:?}");
@@ -6049,7 +6189,7 @@ fn the_picture_taken_again_keeps_the_area_and_the_marks() {
         // the menu grows back over it, and is the menu again
         assert_eq!(o.count_tick(), count::Step::Run);
         assert!(!o.count_live() && o.count_hot().is_none());
-        o.count_age(900.0);
+        o.count_at(900.0);
         assert_eq!(o.count_tick(), count::Step::Done);
         assert!(o.count.is_none());
         match kind {
@@ -6069,13 +6209,13 @@ fn the_picture_taken_again_keeps_the_area_and_the_marks() {
         o.marks.push(Mark::Rect { l: 300.0, t: 300.0, r: 500.0, b: 420.0, color: COLORS[1], width: 6.0 });
         let (old, marks) = (o.shot.px.clone(), o.marks.clone());
         assert!(o.count_start(Btn::Delay, 3));
-        o.count_age(3001.0);
+        o.count_at(3001.0);
         assert_eq!(o.count_tick(), count::Step::Shoot);
         assert!(!o.count_shot(shot), "bad picture {k} was taken");
         assert!(o.shot.px == old && o.marks == marks && o.sel == Some(SEL), "bad picture {k}: something was lost");
         assert_eq!(o.count.as_ref().map(|c| c.phase), Some(count::Phase::Cancel), "the menu comes back as after a cancel");
         assert!(!o.count_live() && o.count_flash() == 0.0);
-        o.count_age(900.0);
+        o.count_at(900.0);
         assert_eq!(o.count_tick(), count::Step::Done);
         assert!(o.count.is_none() && o.layout().is_some() && o.shot.px == old);
         // ("Now" under Delay capture: the same)
@@ -6099,7 +6239,7 @@ fn a_click_on_the_countdown_cancels_and_the_old_picture_stays() {
         o.marks.push(Mark::Rect { l: 300.0, t: 300.0, r: 500.0, b: 420.0, color: COLORS[1], width: 6.0 });
         let (old, marks) = (o.shot.px.clone(), o.marks.clone());
         assert!(o.count_start(Btn::Delay, 5));
-        o.count_age(1500.0);
+        o.count_at(1500.0);
         let hot = o.count_hot().expect("the shape takes a click");
         assert!(hot.w() < 120 && hot.h() < 120, "only the small shape: {hot:?}");
         assert!(!o.count_click(hot.l - 40, hot.t - 40) && o.count_live(), "a click beside it is not Skyshot's");
@@ -6109,9 +6249,9 @@ fn a_click_on_the_countdown_cancels_and_the_old_picture_stays() {
         assert_eq!(o.count.as_ref().map(|c| c.phase), Some(count::Phase::Cancel));
         // (its veil comes back from where it was: the frozen picture shows again)
         assert!(o.count_veil() < 0.2);
-        o.count_age(250.0);
+        o.count_at(250.0);
         assert!(o.count_veil() > 0.99);
-        o.count_age(700.0);
+        o.count_at(700.0);
         assert_eq!(o.count_tick(), count::Step::Done);
         assert!(o.count.is_none() && o.shot.px == old && o.marks == marks && o.sel == Some(SEL), "{kind:?}");
         match kind {
@@ -6165,17 +6305,17 @@ fn every_countdown_look_draws_its_frames() {
                 // the first frame: the real menu is still in the overlay's own picture, and the
                 // countdown's picture of it, as large as it was, fades in over it
                 assert!(o.menu_shows() && o.count_veil() > 0.9, "{what}");
-                o.count_age(112.0);
+                o.count_at(112.0);
                 assert!(!o.menu_shows(), "{what}: the countdown's own picture has the menu now");
                 let (big, buf) = pane_of(&o);
                 let (shown0, _) = shown_and_red(&buf);
                 assert!(shown0 > 3000, "{what}: the menu is in the countdown's picture ({shown0} pixels)");
                 // on its way into its shape
-                o.count_age(200.0);
+                o.count_at(200.0);
                 let (_, buf) = pane_of(&o);
                 assert!(shown_and_red(&buf).0 > 500, "{what}");
                 // counting: a small picture, with red on it, the screen live
-                o.count_age(1500.0);
+                o.count_at(1500.0);
                 let (small, buf) = pane_of(&o);
                 let (shown, red) = shown_and_red(&buf);
                 assert!(small.w() < big.w() && small.h() <= big.h(), "{what}: {small:?} against {big:?}");
@@ -6206,7 +6346,7 @@ fn every_countdown_look_draws_its_frames() {
                 let hot = o.count_hot().unwrap();
                 assert!(hot.l >= small.l && hot.r <= small.r && hot.t >= small.t && hot.b <= small.b, "{what}");
                 // just before zero
-                o.count_age(2900.0);
+                o.count_at(2900.0);
                 let (_, buf) = pane_of(&o);
                 let (shown, _) = shown_and_red(&buf);
                 if src == Btn::Delay {
@@ -6218,7 +6358,7 @@ fn every_countdown_look_draws_its_frames() {
                     let h = o.count_handoff().unwrap();
                     assert!(h.w >= 28.0 && h.w <= 66.0 && h.h >= 20.0 && h.h <= 48.0, "{what}: {h:?}");
                 }
-                o.count_age(3001.0);
+                o.count_at(3001.0);
                 match src {
                     Btn::Delay => assert_eq!(o.count_tick(), count::Step::Shoot),
                     _ => {
@@ -6228,7 +6368,7 @@ fn every_countdown_look_draws_its_frames() {
                 }
                 // back over the new picture: the menu grows again
                 assert!(o.count_shot(Some(other_shot())));
-                o.count_age(300.0);
+                o.count_at(300.0);
                 let (back, buf) = pane_of(&o);
                 assert!(back.w() == big.w() && shown_and_red(&buf).0 > 1000, "{what}: the menu grows back");
                 assert!(o.count_veil() > 0.99);
@@ -6432,7 +6572,7 @@ fn countdown_frame_time() {
                     let mut times = Vec::new();
                     let mut buf: Vec<u8> = Vec::new();
                     for k in 0..40 {
-                        o.count_age(from + (to - from) * k as f32 / 40.0);
+                        o.count_at(from + (to - from) * k as f32 / 40.0);
                         // (the window keeps its picture's memory from frame to frame)
                         let r = o.count_pane().unwrap();
                         buf.resize((r.w() * r.h() * 4) as usize, 0);
@@ -6459,7 +6599,7 @@ fn countdown_frame_time() {
                 // (the last second, with its kick and its tremble)
                 let (m3, w3) = time(&mut o, 1960.0, 2860.0);
                 // (and the return over the new picture, with Big bang's shock line)
-                o.count_age(3001.0);
+                o.count_at(3001.0);
                 assert!(o.count_shot(Some(Shot { x: 0, y: 0, w, h, px: o.shot.px.clone() })));
                 let (m4, w4) = time(&mut o, 0.0, 690.0);
                 eprintln!("{style:?} over {kind:?} at {size}: shrinking median {m1:.1} ms, worst {w1:.1} ms; counting median {m2:.1} ms, worst {w2:.1} ms; last second median {m3:.1} ms, worst {w3:.1} ms; return median {m4:.1} ms, worst {w4:.1} ms");
@@ -7015,10 +7155,10 @@ fn big_bang_takes_the_menu_over_and_hands_it_back_without_a_jump() {
         let alpha = |o: &Overlay| pane_of(o).1.chunks_exact(4).map(|p| p[3] as u64).sum::<u64>();
         // (it fades in over the real menu)
         assert!(o.menu_shows());
-        o.count_age(30.0);
+        o.count_at(30.0);
         let early = alpha(&o);
         assert!(o.menu_shows() && early > 0);
-        o.count_age(140.0);
+        o.count_at(140.0);
         assert!(!o.menu_shows() && alpha(&o) > early * 2, "{kind:?}");
         // (nearly solid on its way: the middle of a band, or of the capsule, lets little through)
         let (_, buf) = pane_of(&o);
@@ -7030,28 +7170,28 @@ fn big_bang_takes_the_menu_over_and_hands_it_back_without_a_jump() {
             let y = r.h() / 2;
             (0..r.w()).filter(|x| buf[((y * r.w() + x) * 4 + 3) as usize] > 200).count()
         };
-        o.count_age(1990.0);
+        o.count_at(1990.0);
         let rest = width(&o);
-        o.count_age(2012.0);
+        o.count_at(2012.0);
         assert!(width(&o) > rest, "{kind:?}: the core does not swell at the kick ({} against {rest})", width(&o));
         // The picture is taken: a white flash over the area that fades, and the real menu is
         // back under the countdown's for the last moment.
-        o.count_age(3001.0);
+        o.count_at(3001.0);
         assert_eq!(o.count_tick(), count::Step::Shoot);
         assert!(o.count_shot(Some(other_shot())));
         assert!((o.count_flash() - 0.28).abs() < 0.02);
         let lit = pixel(&frame(&o), SEL.l + 30, SEL.t + 30);
-        o.count_age(200.0);
+        o.count_at(200.0);
         assert!(o.count_flash() > 0.0 && o.count_flash() < 0.2);
-        o.count_age(330.0);
+        o.count_at(330.0);
         assert_eq!(o.count_flash(), 0.0);
         let plain = pixel(&frame(&o), SEL.l + 30, SEL.t + 30);
         assert_ne!(lit, plain, "{kind:?}: no flash");
         assert!(!o.menu_shows());
         let full = alpha(&o);
-        o.count_age(650.0);
+        o.count_at(650.0);
         assert!(o.menu_shows() && alpha(&o) < full, "{kind:?}: the real menu is under it at the end, and it fades");
-        o.count_age(701.0);
+        o.count_at(701.0);
         assert_eq!(o.count_tick(), count::Step::Done);
     }
 }
@@ -7074,7 +7214,7 @@ fn the_frame_goes_round_the_countdown_and_never_touches_it() {
                 select(&mut o, SEL);
                 assert!(o.count_start(Btn::Delay, 3));
                 o.count.as_mut().unwrap().style = style;
-                o.count_age(1500.0);
+                o.count_at(1500.0);
                 let n = o.count_notch().expect("a cut-out");
                 let hot = o.count_hot().expect("the shape");
                 // (the cut-out is the shape and more: `NOTCH` units at the least all round)
@@ -7142,7 +7282,7 @@ fn the_edge_lines_tab_is_whole_on_the_screen_for_the_narrowest_area() {
                         o.refresh();
                         assert!(o.count_start(Btn::Delay, secs), "{what}");
                         o.count.as_mut().unwrap().style = count::Style::Edge;
-                        o.count_age(900.0);
+                        o.count_at(900.0);
                         let hot = o.count_hot().expect("the tab");
                         assert!(inside(hot, SCREEN), "{what}: the tab or its click target is off the screen: {hot:?}");
                         // (the tab itself, without the room round it; its number fits it)
@@ -8858,7 +8998,7 @@ fn the_toolbars_seconds_match_the_rings() {
 #[ignore]
 fn calm_band_strip() {
     let Ok(dir) = std::env::var("SKYSHOT_STRIP_DIR") else { return };
-    use crate::ui::anim::set_film_time;
+    use crate::ui::anim::test_clock as set_film_time;
     let (w, h) = (3840, 2160);
     let mut t = 0u64;
     let mut step = |o: &mut Overlay, to: Option<(i32, i32)>| {

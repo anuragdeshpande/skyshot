@@ -94,11 +94,12 @@ What moves (durations short; nothing waits on an animation):
 
 | What | How | Time |
 |---|---|---|
-| Panel, Settings, welcome, history, update and installer windows opening | fade in and grow from 96 % | 160 ms, ease-out |
-| The same closing | fade out | 110 ms |
+| Panel, Settings, welcome, history, Devices, update, installer, Print, Trim and Pick windows opening | fade in and rise 8 units (`anim::ARRIVE_S`, `anim::RISE`) | 160 ms, ease-out |
+| The same closed by the user (and a pin or the corner card closed with its X) | fade out from where it is, taking no clicks | 110 ms (`anim::LEAVE_S`) |
 | Switches | the knob slides, the track's colour crosses over | 140 ms |
-| Hover on rows, chips and buttons | the highlight fades in and out | 90 ms |
-| Settings tabs | the content cross-fades, sliding 8 units | 180 ms |
+| Hover on rows, chips and buttons | the highlight fades in, and the one the pointer left fades out | 90 ms in (`anim::HOVER_IN`), 120 ms out (`anim::HOVER_OUT`) |
+| A button held down | a firmer tile at once, easing back to its hover once let go | at once, 90 ms back (`anim::Press`) |
+| Settings tabs, Devices' pages | the content cross-fades, sliding 8 units | 180 ms (`anim::SWAP_S`) |
 | Welcome steps | slide 24 units in the direction of travel, with a fade | 220 ms |
 | Welcome step dots | the current dot stretches into a pill | 200 ms |
 | Check marks (permission granted, update found, copied) | pop from 60 % with a light overshoot | 260 ms |
@@ -108,6 +109,23 @@ What moves (durations short; nothing waits on an animation):
 When the system asks for less motion (Windows: client area animations off; macOS: Reduce
 Motion, NSWorkspace.accessibilityDisplayShouldReduceMotion; the Mac's 60 Hz timer is an
 NSTimer in the common modes, as the history's), everything appears at once: windows, steps and switches without movement.
+
+Nothing travels then, and almost everything is at once. A few short fades stay, because a
+change in one frame would be harder to follow than a fade that does not move (all tested in
+`less_motion_keeps_only_its_few_short_fades` and the tests beside each):
+
+- the round menu dissolves in and out in 130 ms instead of drawing itself;
+- the countdown's Big bang becomes Follows the menu, whose two 110 ms fades stay;
+- the chip of something done ("Copied") shows and fades where it stands, without its pulse;
+- the pin's rest fade is one step.
+
+Cancelling the capture overlay is at once, as are windows closing, hover highlights, the
+history's rows and everything else.
+
+Where one surface has its own number it says so beside it (Print's preview moves over 220 ms;
+the welcome's steps slide 24 units; the overlay's toolbar and ring keep their own travel times):
+the table above is what every other one takes from `src/ui/anim.rs`. The Mac matches these
+numbers by drawing with the same helpers, not with AppKit's own easeOut.
 
 The overlay itself stays as fast as it is: no animation when it opens (it must feel instant),
 only the toolbar may fade in after the selection is made (120 ms).

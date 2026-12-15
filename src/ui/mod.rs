@@ -5,6 +5,7 @@ pub mod anim;
 pub mod devices;
 pub mod hand;
 pub mod history;
+pub mod lit;
 pub mod note;
 pub mod overlay;
 pub mod panel;

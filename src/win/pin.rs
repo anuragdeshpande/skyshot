@@ -24,6 +24,8 @@ const FADE_TIMER: usize = 7;
 const SETTLE_TIMER: usize = 8;
 /// The frames of the sign of what was just done (`sign`).
 const SIGN_TIMER: usize = 9;
+/// The frames of the buttons while they fade in or out, or a hover or press eases (`tools_frame`).
+const TOOLS_TIMER: usize = 10;
 
 struct Pin {
     hwnd: HWND,
@@ -65,6 +67,10 @@ struct Pin {
     /// on it), and since when; with the drawing under it, which each of its frames starts from.
     sign: Option<(&'static str, std::time::Instant)>,
     base: Option<Vec<u8>>,
+    /// How lit the buttons are, eased (ui/pin.rs `Lit`), and the parts of the drawing under
+    /// them as they were before the buttons were drawn (`pin::tools_rects`), for their frames.
+    lit: pin::Lit<Item>,
+    bare: Vec<([i32; 4], Vec<u8>)>,
 }
 
 enum Act {
@@ -127,8 +133,15 @@ impl Pin {
             self.layer = Layer::new(lw, lh);
         }
         let Some(layer) = self.layer.as_mut() else { return };
+        let moving = self.lit.step(self.over, self.hover);
         let v = View { pm: &self.pm, zoom: self.zoom, over: self.over, hover: self.hover, send: self.send };
-        pin::draw_with(layer.bytes(), lw, lh, self.s, pw, ph, &v, self.clear);
+        pin::draw_bare(layer.bytes(), lw, lh, self.s, pw, ph, &v, self.clear);
+        // (what lies under the buttons is kept: their frames start from it)
+        self.bare = pin::tools_rects(lw, lh, self.s, pw, ph, self.send).into_iter().map(|r| (r, pin::part_of(layer.bytes(), lw, r))).collect();
+        pin::draw_tools(layer.bytes(), lw, lh, self.s, pw, ph, &v, &self.lit);
+        if moving {
+            unsafe { SetTimer(self.hwnd, TOOLS_TIMER, 15, None) };
+        }
         self.drawn = (pw, ph);
         self.quick = None;
         // (the sign over it: the drawing is kept, for its next frames to start from)
@@ -138,6 +151,49 @@ impl Pin {
             pin::draw_signal(layer.bytes(), lw, lh, self.s, pw, ph, word, crate::ui::anim::since(at).as_secs_f32());
         }
         self.present();
+    }
+
+    /// A frame of the buttons alone (they fade in or out, a hover or a press eases): only the
+    /// parts of the drawing they lie in are drawn again, from what lay under them, and shown;
+    /// the picture is not drawn again. (Under a sign its kept drawing is changed, which the
+    /// sign's next frame shows.)
+    fn tools_frame(&mut self) {
+        let moving = self.lit.step(self.over, self.hover);
+        if !moving {
+            unsafe { KillTimer(self.hwnd, TOOLS_TIMER) };
+        } else {
+            unsafe { SetTimer(self.hwnd, TOOLS_TIMER, 15, None) };
+        }
+        // (while a zoom goes on, its stretched drawing shows: the proper one comes after it)
+        if self.quick.is_some() {
+            return;
+        }
+        let (pw, ph) = self.drawn;
+        let s = self.s;
+        let (m, a) = (self.m(), (self.alpha * 255.0).round() as u8);
+        let Some((lw, lh)) = self.layer.as_ref().map(|l| (l.w, l.h)) else { return };
+        // (nothing kept to start from, or the buttons are not where they were: drawn whole)
+        let same = self.bare.iter().map(|(r, _)| *r).eq(pin::tools_rects(lw, lh, s, pw, ph, self.send));
+        if self.bare.is_empty() || !same {
+            return self.show();
+        }
+        let Some(layer) = self.layer.as_mut() else { return };
+        let v = View { pm: &self.pm, zoom: self.zoom, over: self.over, hover: self.hover, send: self.send };
+        let signed = self.base.is_some();
+        let buf: &mut [u8] = match self.base.as_mut() {
+            Some(b) if b.len() == layer.bytes().len() => b,
+            _ => layer.bytes(),
+        };
+        for (r, part) in &self.bare {
+            pin::put_part(buf, lw, *r, part);
+        }
+        pin::draw_tools(buf, lw, lh, s, pw, ph, &v, &self.lit);
+        if signed {
+            return;
+        }
+        // (only the rows of the buttons and the grip are handed to the screen)
+        let (top, bottom) = self.bare.iter().fold((lh, 0), |(t, b), (r, _)| (t.min(r[1]), b.max(r[3])));
+        layer.present_dirty(self.hwnd, self.x - m, self.y - m, a, [0, top, lw, bottom]);
     }
 
     /// Shows the sign of what was just done (`word`: "Copied") on the picture: its pulse (the
@@ -210,6 +266,9 @@ impl Pin {
                 let v = View { pm: &self.pm, zoom: self.zoom, over: false, hover: None, send: self.send };
                 let (lw, lh) = (layer.w, layer.h);
                 pin::draw_with(layer.bytes(), lw, lh, self.s, dw, dh, &v, self.clear);
+                // (they come back with the proper drawing, as they were: no fading in then)
+                self.lit = pin::Lit::still(self.over, self.hover);
+                self.bare.clear();
             }
         }
         let Some(layer) = self.layer.as_mut() else { return self.show() };
@@ -385,7 +444,7 @@ pub fn open_with(img: Image, x: i32, y: i32, clear: bool) -> bool {
                 (1.0, x, y)
             }
         };
-        let mut p = Pin { hwnd, img, pm, zoom, x, y, s, layer: None, over: false, hover: None, press: None, drag: None, resize: None, send: false, sent: Vec::new(), clear, alpha: 1.0, fade: None, drawn: (0, 0), quick: None, sign: None, base: None };
+        let mut p = Pin { hwnd, img, pm, zoom, x, y, s, layer: None, over: false, hover: None, press: None, drag: None, resize: None, send: false, sent: Vec::new(), clear, alpha: 1.0, fade: None, drawn: (0, 0), quick: None, sign: None, base: None, lit: pin::Lit::still(false, None), bare: Vec::new() };
         p.show();
         if p.layer.is_none() {
             DestroyWindow(hwnd);
@@ -462,6 +521,7 @@ pub fn hush() -> bool {
     })
 }
 
+/// The pin goes at once (Mark up opened on it: it is hidden already).
 fn close(hwnd: HWND) {
     let gone = PINS.with(|p| {
         let mut p = p.try_borrow_mut().ok()?;
@@ -475,12 +535,39 @@ fn close(hwnd: HWND) {
     }
 }
 
+/// The user closed the pin (its ×, a double click, the middle button): it takes no clicks
+/// from now on and fades from as it shows now to nothing in 110 ms (win/fade.rs `fade_out`:
+/// never in a screenshot, taken away before one); at once with less motion (audit P08).
+fn close_by_user(hwnd: HWND) {
+    let gone = PINS.with(|p| {
+        let mut p = p.try_borrow_mut().ok()?;
+        let i = p.iter().position(|x| x.hwnd == hwnd)?;
+        Some(p.remove(i))
+    });
+    let Some(mut p) = gone else { return };
+    unsafe {
+        for t in [FADE_TIMER, SETTLE_TIMER, SIGN_TIMER, TOOLS_TIMER] {
+            KillTimer(hwnd, t);
+        }
+    }
+    let a = (p.alpha * 255.0).round() as u8;
+    let m = p.m();
+    // (its last picture: the stretched one while a zoom goes on)
+    match (p.quick.take(), p.layer.take()) {
+        (Some((q, qx, qy)), _) => super::fade::fade_out(hwnd, q, qx, qy, a),
+        (None, Some(layer)) => super::fade::fade_out(hwnd, layer, p.x - m, p.y - m, a),
+        (None, None) => unsafe {
+            DestroyWindow(hwnd);
+        },
+    }
+}
+
 fn perform(hwnd: HWND, act: Act) {
     let copy = || PINS.with(|p| p.try_borrow().ok()?.iter().find(|x| x.hwnd == hwnd).map(|x| Image { w: x.img.w, h: x.img.h, px: x.img.px.clone() }));
     let clear = PINS.with(|p| p.try_borrow().ok().and_then(|p| p.iter().find(|x| x.hwnd == hwnd).map(|x| x.clear))).unwrap_or(false);
     match act {
         Act::None => {}
-        Act::Close => close(hwnd),
+        Act::Close => close_by_user(hwnd),
         Act::MarkUp => {
             // The overlay opens on the picture, as "Mark up" on the card and in the history
             // does, and the pin goes; or it stays, as it was, with one note why.
@@ -714,6 +801,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 p.fade_step();
                 Some((0, Act::None))
             }
+            WM_TIMER if wp == TOOLS_TIMER => {
+                p.tools_frame();
+                Some((0, Act::None))
+            }
             WM_NCHITTEST => {
                 // Only the picture itself takes the mouse: its shadow lets clicks through.
                 let (sx, sy) = point(lp);
@@ -784,6 +875,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     p.fade_to(1.0, 0.0);
                 }
                 if !p.over || hover != p.hover {
+                    let came = !p.over;
                     p.over = true;
                     p.hover = hover;
                     let mut t: TRACKMOUSEEVENT = zeroed();
@@ -791,7 +883,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     t.dwFlags = TME_LEAVE;
                     t.hwndTrack = hwnd;
                     TrackMouseEvent(&mut t);
-                    p.show();
+                    // (onto the picture: drawn whole, its hairline lit; from button to button
+                    // only the buttons are drawn again, as their hover eases)
+                    if came {
+                        p.show();
+                    } else {
+                        p.tools_frame();
+                    }
                 }
                 Some((0, Act::None))
             }
@@ -806,6 +904,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     p.over = false;
                     p.hover = None;
                     p.press = None;
+                    p.lit.press.release();
                     p.show();
                     p.fade_to(pin::REST, 0.0);
                 }
@@ -814,6 +913,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_LBUTTONDOWN => {
                 let (cx, cy) = point(lp);
                 p.press = p.item_at(cx, cy);
+                // (a button held down shows it at once: firmer than its hover)
+                if p.press.is_some() {
+                    p.lit.press.down(p.press);
+                    p.tools_frame();
+                }
                 if let Some(corner) = p.corner_at(cx, cy) {
                     // (a corner: the picture is resized from the corner across)
                     let mut at: POINT = zeroed();
@@ -847,6 +951,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         p.show();
                     }
                     return Some((0, Act::None));
+                }
+                if p.lit.press.held().is_some() {
+                    p.lit.press.release();
+                    p.tools_frame();
                 }
                 let act = match p.press.take().filter(|it| p.item_at(cx, cy) == Some(*it)) {
                     Some(Item::Copy) => Act::Copy,
@@ -940,7 +1048,7 @@ mod tests {
     fn pinned(hwnd: HWND) {
         let img = Image { w: 6, h: 4, px: [9u8, 8, 7, 255].repeat(24) };
         let pm = pin::prepare(&img).unwrap();
-        PINS.with(|p| p.borrow_mut().push(Pin { hwnd, img, pm, zoom: 1.5, x: 30, y: 40, s: 1.0, layer: None, over: true, hover: Some(Item::MarkUp), press: None, drag: None, resize: None, send: false, sent: vec!["a".into()], clear: false, alpha: 1.0, fade: None, drawn: (0, 0), quick: None, sign: None, base: None }));
+        PINS.with(|p| p.borrow_mut().push(Pin { hwnd, img, pm, zoom: 1.5, x: 30, y: 40, s: 1.0, layer: None, over: true, hover: Some(Item::MarkUp), press: None, drag: None, resize: None, send: false, sent: vec!["a".into()], clear: false, alpha: 1.0, fade: None, drawn: (0, 0), quick: None, sign: None, base: None, lit: pin::Lit::still(true, Some(Item::MarkUp)), bare: Vec::new() }));
     }
 
     /// What of a pin must be the same after a Mark up that did not open.
@@ -998,7 +1106,7 @@ mod tests {
             let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class.as_ptr(), std::ptr::null(), WS_POPUP, x, y, 10, 10, null_mut(), null_mut(), hinst, null_mut());
             assert!(!hwnd.is_null());
             let pm = pin::prepare(&img).expect("a picture");
-            let mut p = Pin { hwnd, img, pm, zoom, x, y, s, layer: None, over: false, hover: None, press: None, drag: None, resize: None, send: false, sent: Vec::new(), clear: false, alpha: 1.0, fade: None, drawn: (0, 0), quick: None, sign: None, base: None };
+            let mut p = Pin { hwnd, img, pm, zoom, x, y, s, layer: None, over: false, hover: None, press: None, drag: None, resize: None, send: false, sent: Vec::new(), clear: false, alpha: 1.0, fade: None, drawn: (0, 0), quick: None, sign: None, base: None, lit: pin::Lit::still(false, None), bare: Vec::new() };
             p.show();
             PINS.with(|pins| pins.borrow_mut().push(p));
             hwnd
@@ -1056,5 +1164,67 @@ mod tests {
         }
         close(hwnd);
         assert_eq!(PINS.with(|p| p.borrow().len()), 0);
+    }
+
+    /// From button to button and with one held down, only the buttons' parts are drawn again,
+    /// and what shows is the whole drawing with the buttons as they are at that moment; closed
+    /// by the user the pin is gone from the list at once (its window fades: win/fade.rs, at once
+    /// in tests). Hidden windows only: nothing shows on the real screen.
+    #[test]
+    fn the_buttons_ease_without_the_picture_drawn_again_and_a_closed_pin_goes() {
+        crate::ui::anim::test_clock(Some(30_000_000));
+        let img = Image { w: 240, h: 160, px: (0..240 * 160).flat_map(|i| [(i % 199) as u8, 60, (i % 13 * 15) as u8, 255]).collect() };
+        let hwnd = hidden(img, 100, 100, 1.0, 1.0);
+        let check = |what: &str| {
+            PINS.with(|pins| {
+                let mut pins = pins.borrow_mut();
+                let p = pins.iter_mut().find(|p| p.hwnd == hwnd).unwrap();
+                let (pw, ph) = p.drawn;
+                let l = p.layer.as_mut().unwrap();
+                let (lw, lh) = (l.w, l.h);
+                let mut want = vec![0u8; (lw * lh * 4) as usize];
+                let v = View { pm: &p.pm, zoom: p.zoom, over: p.over, hover: p.hover, send: p.send };
+                pin::draw_lit(&mut want, lw, lh, p.s, pw, ph, &v, p.clear, &p.lit);
+                assert!(want == l.bytes(), "{what}: not the whole drawing with the buttons as they are");
+            });
+        };
+        let with = |f: &mut dyn FnMut(&mut Pin)| PINS.with(|pins| f(pins.borrow_mut().iter_mut().find(|p| p.hwnd == hwnd).unwrap()));
+        // the pointer comes onto Copy: drawn whole, the buttons on their way in
+        with(&mut |p| {
+            p.over = true;
+            p.hover = Some(Item::Copy);
+            p.show();
+        });
+        check("came");
+        crate::ui::anim::test_clock(Some(30_040_000));
+        with(&mut |p| p.tools_frame());
+        check("on its way in");
+        // to Save, then held down there
+        with(&mut |p| {
+            p.hover = Some(Item::Save);
+            p.tools_frame();
+        });
+        check("to the next button");
+        crate::ui::anim::test_clock(Some(30_080_000));
+        with(&mut |p| {
+            p.lit.press.down(Some(Item::Save));
+            p.tools_frame();
+        });
+        check("held down");
+        assert!(with_lit(hwnd) >= 1.5);
+        with(&mut |p| {
+            p.lit.press.release();
+            p.tools_frame();
+        });
+        check("let go");
+        crate::ui::anim::test_clock(None);
+        // closed by its ×: gone from the list at once
+        close_by_user(hwnd);
+        assert_eq!(PINS.with(|p| p.borrow().len()), 0);
+        assert_eq!(unsafe { IsWindow(hwnd) }, 0, "its window is gone (at once in a test)");
+    }
+
+    fn with_lit(hwnd: HWND) -> f32 {
+        PINS.with(|pins| pins.borrow().iter().find(|p| p.hwnd == hwnd).map(|p| p.lit.of(Item::Save)).unwrap_or(0.0))
     }
 }

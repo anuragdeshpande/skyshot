@@ -810,9 +810,41 @@ pub fn words(says: Says) -> String {
     }
 }
 
+/// The room between the words and Done, in units (no word ever comes closer to it).
+const GAP: f32 = 8.0;
+/// Where the words begin, beside the arrow (or the warning).
+const WORDS_X: f32 = 38.0;
+
+/// The words of the control as they fit before Done at this scaling: a warning too long for its
+/// room says the same in fewer words (the fonts differ from system to system).
+pub fn fitted(says: Says, s: f32) -> String {
+    let w = words(says);
+    let room = (DONE.0 - GAP - WORDS_X) * s;
+    if says == Says::Saving || (text::measure(&w, Font::Strong, s).0 as f32) <= room {
+        return w;
+    }
+    match says {
+        Says::Lost => "Scroll back".into(),
+        Says::Full => "At limit".into(),
+        _ => w,
+    }
+}
+
+/// Whether the control warns (the page could not be lined up, the limit is reached): then a
+/// warning sign in `draw::warn` stands where the arrow of Whole page stands, so that a warning
+/// is never taken for the height.
+pub fn warns(says: Says) -> bool {
+    matches!(says, Says::Lost | Says::Full)
+}
+
 /// The control: the arrow of Whole page, what it says, and Done (`hover`: pointed at).
 pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, says: Says, hover: bool) {
-    let label = words(says);
+    render_with(buf, lw, lh, s, says, if hover { 1.0 } else { 0.0 });
+}
+
+/// The control with Done `hot` lit (0 to 1, eased in and out by the host; up to 1.5 held down).
+pub fn render_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, says: Says, hot: f32) {
+    let label = fitted(says, s);
     let saving = says == Says::Saving;
     buf.fill(0);
     let o = (PM * s).round();
@@ -821,24 +853,39 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, says: Says, hover: bool)
         let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
         crate::ui::recpill::capsule(&mut pm, o, PW, s);
         if !saving {
-            draw_icon(&mut pm, Icon::Scroll, u(22.0), u(PH / 2.0), 18.0 * s, ink());
+            if warns(says) {
+                draw_icon(&mut pm, Icon::Warn, u(22.0), u(PH / 2.0), 18.0 * s, warn());
+            } else {
+                draw_icon(&mut pm, Icon::Scroll, u(22.0), u(PH / 2.0), 18.0 * s, ink());
+            }
             let (x, y, w, h) = (u(DONE.0), u((PH - DONE.2) / 2.0), (DONE.1 - DONE.0) * s, DONE.2 * s);
             fill_rrect(&mut pm, x, y, w, h, h / 2.0, layer(), la(32));
-            if hover {
-                hover_tile(&mut pm, x, y, w, h, h / 2.0, 1.0, false, true, s);
-            }
+            hover_tile(&mut pm, x, y, w, h, h / 2.0, hot, false, true, s);
         }
     }
     let (tw, th) = text::measure(&label, Font::Strong, s);
     let mid = (o + PH * s / 2.0).round() as i32 - th / 2;
     // ("Saving…" sits in the middle; the height beside the arrow)
-    let tx = if saving { o + (PW * s - tw as f32) / 2.0 } else { u(38.0) };
+    let tx = if saving { o + (PW * s - tw as f32) / 2.0 } else { u(WORDS_X) };
     text::draw(buf, lw, lh, tx.round() as i32, mid, &label, Font::Strong, ink(), 255, s);
     if !saving {
         let (dw, dh) = text::measure("Done", Font::Strong, s);
         let dx = u((DONE.0 + DONE.1) / 2.0) - dw as f32 / 2.0;
-        text::draw(buf, lw, lh, dx.round() as i32, (o + PH * s / 2.0).round() as i32 - dh / 2, "Done", Font::Strong, if hover { lit_ink(false) } else { ink() }, 255, s);
+        text::draw(buf, lw, lh, dx.round() as i32, (o + PH * s / 2.0).round() as i32 - dh / 2, "Done", Font::Strong, if hot > 0.5 { lit_ink(false) } else { ink() }, 255, s);
     }
+}
+
+/// How long the control takes to go once the page is put together, as the recording's does
+/// (only its strength: nothing of it moves over the page).
+pub const LEAVE: f32 = 0.16;
+
+/// How much of the control still shows `t` seconds after the page was put together (from 255);
+/// None once it is gone, and at once with less motion.
+pub fn leave(t: f32, reduced: bool) -> Option<u8> {
+    if reduced || t >= LEAVE {
+        return None;
+    }
+    Some(((1.0 - crate::ui::anim::ease_out(t / LEAVE)) * 255.0).round() as u8)
 }
 
 /// How the control comes in, `t` seconds after it was shown: how much of it shows (0 to 255)
@@ -854,6 +901,50 @@ pub fn arrive(t: f32, s: f32, reduced: bool) -> (u8, i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every word the control says stands 8 units clear of Done at every scaling, the longest
+    /// warning too; a warning shows the warning sign, the height the arrow, and the two are
+    /// different pictures where the arrow stands (R06, V15).
+    #[test]
+    fn the_words_keep_clear_of_done_and_a_warning_looks_like_one() {
+        for s in [1.0f32, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0] {
+            for says in [Says::Height(999_999), Says::Height(12_345), Says::Lost, Says::Full, Says::Preparing] {
+                let w = text::measure(&fitted(says, s), Font::Strong, s).0 as f32;
+                assert!(w <= (DONE.0 - GAP - WORDS_X) * s, "{says:?} at {s}: {w}");
+            }
+        }
+        assert!(warns(Says::Lost) && warns(Says::Full) && !warns(Says::Height(10)));
+        let s = 2.0;
+        let (w, h) = size(s);
+        let arrow = |says: Says| {
+            let mut b = vec![0u8; (w * h * 4) as usize];
+            render(&mut b, w, h, s, says, false);
+            let (o, r) = ((PM * s).round() as i32, (10.0 * s) as i32);
+            let (cx, cy) = (o + (22.0 * s) as i32, o + (PH / 2.0 * s) as i32);
+            (cy - r..cy + r).flat_map(|y| (cx - r..cx + r).map(move |x| ((y * w + x) * 4) as usize)).flat_map(|k| b[k..k + 3].to_vec()).collect::<Vec<u8>>()
+        };
+        assert!(arrow(Says::Lost) != arrow(Says::Height(400)));
+        assert!(arrow(Says::Full) == arrow(Says::Lost));
+        // Done eases: half lit is between unlit and lit
+        let done = |hot: f32| {
+            let mut b = vec![0u8; (w * h * 4) as usize];
+            render_with(&mut b, w, h, s, Says::Height(400), hot);
+            b.iter().map(|v| *v as u64).sum::<u64>()
+        };
+        let (off, half, on) = (done(0.0), done(0.5), done(1.0));
+        assert!((off < half && half < on) || (off > half && half > on), "{off} {half} {on}");
+    }
+
+    /// Once the page is put together the control fades in 160 ms as the recording's does, and
+    /// is gone at once with less motion (R05).
+    #[test]
+    fn the_control_fades_out_once_the_page_is_put_together() {
+        assert_eq!(leave(0.0, false), Some(255));
+        let mid = leave(0.08, false).unwrap();
+        assert!(mid > 0 && mid < 100, "{mid}");
+        assert_eq!(leave(LEAVE, false), None);
+        assert_eq!(leave(0.0, true), None);
+    }
 
     /// A page `w` wide and `rows` high in which no two rows are alike, and no row is plain.
     fn page(w: usize, rows: usize) -> Vec<u8> {

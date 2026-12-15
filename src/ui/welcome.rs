@@ -166,14 +166,34 @@ impl View {
         self.page + 1 >= pages().len()
     }
 
-    /// True while this step's illustration still moves (the window then asks for frames).
+    /// True while this step's illustration still moves, or a highlight the pointer left still
+    /// fades (the window then asks for frames).
     pub fn moving(&self) -> bool {
+        if LEFT.with(|l| l.borrow().0.busy()) {
+            return true;
+        }
         match self.current() {
             Page::Hello => self.time < 1.6,
             Page::Extras | Page::Ready => true,
             Page::Menu => preview::moving(),
             _ => false,
         }
+    }
+}
+
+thread_local! {
+    /// What the pointer last left, fading out while the new one fades in (D02), and the step
+    /// it was on (what was left on another step is not drawn on this one).
+    static LEFT: std::cell::RefCell<(crate::ui::anim::Leave<Item>, usize)> = const { std::cell::RefCell::new((crate::ui::anim::Leave::new(), 0)) };
+}
+
+/// How lit `item` is: the hover's own amount under the pointer; just left, what it still has
+/// of its way out (`anim::HOVER_OUT`).
+fn hot_in(v: &View, item: Item) -> f32 {
+    if v.hover == Some(item) {
+        v.hover_a
+    } else {
+        LEFT.with(|l| l.borrow().0.of(item))
     }
 }
 
@@ -429,6 +449,14 @@ fn theme_preview(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, s: f32, the
 /// room for its shadow). `bd` is the blurred screen behind it.
 pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixmap>) {
     buf.fill(0);
+    LEFT.with(|l| {
+        let (left, page) = &mut *l.borrow_mut();
+        if *page != v.page {
+            left.clear();
+            *page = v.page;
+        }
+        left.track(v.hover, v.hover_a);
+    });
     let its = items(v, s);
     let page = v.current();
     // (the small pictures of the menu step are kept only while that step shows)
@@ -452,10 +480,8 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         let bottom = u(H).round();
         glass::panel(&mut pm, bd, o, o, W * s, bottom - o, 16.0 * s, s, 132);
 
-        if v.hover == Some(Item::Close) {
-            hover_tile(&mut pm, u(W - 16.0 - 28.0), u(12.0), 28.0 * s, 28.0 * s, 7.0 * s, v.hover_a, true, true, s);
-        }
-        draw_icon(&mut pm, Icon::Close, u(W - 16.0 - 14.0), u(26.0), 14.0 * s, if v.hover == Some(Item::Close) { lit_ink(true) } else { muted() });
+        hover_tile(&mut pm, u(W - 16.0 - 28.0), u(12.0), 28.0 * s, 28.0 * s, 7.0 * s, hot_in(v, Item::Close), true, true, s);
+        draw_icon(&mut pm, Icon::Close, u(W - 16.0 - 14.0), u(26.0), crate::draw::CLOSE_GLYPH * s, crate::draw::close_ink(v.hover == Some(Item::Close)));
 
         let card = |pm: &mut PixmapMut, y: f32, h: f32| {
             let top = u(y).round();
@@ -486,7 +512,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 fill_rrect(pm, u(x), u(y), w * s, h * s, 8.0 * s, 0xffffff, (FILL_LIT as f32 * hot) as u8);
             }
         };
-        let hot_of = |item: Item| if v.hover == Some(item) { v.hover_a } else { 0.0 };
+        let hot_of = |item: Item| hot_in(v, item);
         let rect_of = |item: Item| its.iter().find(|(i, _)| *i == item).map(|(_, r)| [r[0] + dx, r[1], r[2], r[3]]);
 
         // The step's title and line (the first and the last step are centred pictures).
@@ -867,6 +893,36 @@ mod tests {
         let (px, py) = (((M + x) * s).round() as i32, ((M + y) * s).round() as i32);
         let i = ((py * lw + px) * 4) as usize;
         [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    }
+
+    /// Moving off Next, Skip, Back or the ×, its highlight fades out over 120 ms rather than
+    /// in one frame (D02), and the window asks for frames meanwhile; a new step starts clean.
+    #[test]
+    fn a_footer_button_the_pointer_leaves_fades_out() {
+        crate::ui::anim::test_clock(Some(40_000_000));
+        let s = 1.0;
+        let (lw, lh) = (((W + 2.0 * M) * s) as i32, ((H + 2.0 * M) * s) as i32);
+        let mut buf = vec![0u8; (lw * lh * 4) as usize];
+        let mut v = View::new();
+        v.time = 100.0;
+        v.hover = Some(Item::Next);
+        draw(&mut buf, lw, lh, s, &v, None);
+        v.hover = None;
+        draw(&mut buf, lw, lh, s, &v, None);
+        assert!((hot_in(&v, Item::Next) - 1.0).abs() < 1e-3);
+        assert!(v.moving(), "frames while it fades");
+        crate::ui::anim::test_clock(Some(40_060_000));
+        assert!((hot_in(&v, Item::Next) - 0.5).abs() < 0.01);
+        crate::ui::anim::test_clock(Some(40_130_000));
+        assert_eq!(hot_in(&v, Item::Next), 0.0);
+        // (Next taken: the step after it shows nothing of the button left lit)
+        v.hover = Some(Item::Next);
+        draw(&mut buf, lw, lh, s, &v, None);
+        v.hover = None;
+        v.page += 1;
+        draw(&mut buf, lw, lh, s, &v, None);
+        assert_eq!(hot_in(&v, Item::Next), 0.0);
+        crate::ui::anim::test_clock(None);
     }
 
     const ACCENT_PX: [u8; 4] = [0xff, 0x90, 0x4a, 0xff];

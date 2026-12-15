@@ -2,7 +2,8 @@
 //! the area and a small stop control while it runs. Both are hidden from the recording itself
 //! where the system can leave windows out of captures (`count::left_out`); where it cannot,
 //! the frame lies outside the area, the control is put beside the area where there is room,
-//! and a control that can only lie over the area shows once the first frame is taken.
+//! and a control that could only lie over the area does not show while it records: the tray
+//! icon or any Skyshot shortcut stops it then (the tray icon's tip says so).
 
 use crate::glass::Layer;
 use super::overlay::Again;
@@ -21,6 +22,7 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_REC_DONE: u32 = WM_APP + 2;
@@ -37,6 +39,17 @@ struct Rec {
     started: Instant,
     scale: f32,
     hover: Option<Button>,
+    /// How lit Pause and Stop are with the pointer on them (0 to 1, eased in 90 ms).
+    hot: [f32; 2],
+    /// The round button held down: firmer until it is let go, then easing back.
+    press: crate::ui::anim::Press<Button>,
+    /// How far the Pause / Play glyph has crossed to the state's own (1: there).
+    swap: f32,
+    /// When the control was last drawn (its easing goes by the time between frames).
+    last: Instant,
+    /// The control could only lie over the area and is in captures: it does not show while it
+    /// records (the tray icon or a shortcut stops it).
+    unseen: bool,
     stopping: bool,
     /// Tells the recording thread to hold on.
     paused: Arc<AtomicBool>,
@@ -48,8 +61,6 @@ struct Rec {
     /// Started at the end of a countdown: the control flows out of the countdown's shape, from
     /// its place to its own, while the red frame draws itself round the area.
     intro: Option<Intro>,
-    /// Set by the recording once its first frame is taken.
-    first: Arc<AtomicBool>,
     /// Begun by a countdown: the overlay comes back over the area once it is saved.
     again: Option<Again>,
 }
@@ -73,31 +84,35 @@ const INTRO_FADE: f32 = 0.16;
 /// How long the control takes to leave once the file is written, as the note comes in (s).
 const LEAVE: f32 = 0.16;
 /// The timers of the control's window: the clock, the frames of the way in, of the way out, and
-/// the wait for the first frame (a control that is in captures, over the area).
+/// of its glyph and buttons easing.
 const T_CLOCK: usize = 1;
 const T_INTRO: usize = 2;
 const T_LEAVE: usize = 3;
-const T_FIRST: usize = 4;
+const T_EASE: usize = 4;
 
-/// How the stop control starts: where it stands, whether it shows before the first frame is
-/// taken, and whether it may flow out of the countdown's shape on its way there.
+/// How the stop control starts: where it stands, whether it shows at all while it records, and
+/// whether it may flow out of the countdown's shape on its way there.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Plan {
     pos: (i32, i32),
-    at_once: bool,
+    shown: bool,
     intro: bool,
 }
 
 /// Where the control (`ww` by `wh`) for a recording of the area (l, t, r, b) on the screen `m`
 /// goes, as `hand::place` puts the control of scrolling by hand: under the area, else above it,
 /// else inside it at its bottom; but where the control is in captures (`left_out` false) never
-/// inside: beside the area, and only with no room anywhere else over it, and then not before
-/// the first frame is taken. A control in captures does not flow out of the countdown either:
-/// on its way it crossed the area while it was being recorded.
+/// inside: beside the area, and with no room anywhere else not at all: every frame of the
+/// recording would have it (the audit's R04). The tray icon and the shortcuts stop it then. A
+/// control in captures does not flow out of the countdown either: on its way it crossed the
+/// area while it was being recorded.
 fn plan(area: (i32, i32, i32, i32), m: (i32, i32, i32, i32), ww: i32, wh: i32, left_out: bool, after_count: bool) -> Plan {
     let (x, y, spot) = crate::ui::hand::place(area, m, ww, wh, left_out);
-    Plan { pos: (x, y), at_once: spot != crate::ui::hand::Spot::Aside, intro: after_count && left_out }
+    Plan { pos: (x, y), shown: spot != crate::ui::hand::Spot::Aside, intro: after_count && left_out }
 }
+
+/// What the tray icon says while a recording runs whose control cannot show.
+pub const UNSEEN_TIP: &str = "Skyshot is recording: click here or press a Skyshot shortcut to stop";
 
 /// The control on its way out: its window and picture, where it stands, its scale, since when.
 struct Leaving {
@@ -248,7 +263,7 @@ pub fn start_from(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
         // (where it goes depends on whether it is in captures: asked first, and looked at)
         let shy = plan((l, t, r, b), (m.left, m.top, m.right, m.bottom), ww, wh, super::count::left_out(pill), from.is_some());
         let (px, py) = shy.pos;
-        let from = from.filter(|_| shy.intro);
+        let from = from.filter(|_| shy.intro && shy.shown);
         // (with no way in from the countdown the frame stands at once, as after none)
         if from.is_none() && !frame.is_null() {
             ShowWindow(frame, SW_SHOWNOACTIVATE);
@@ -297,11 +312,15 @@ pub fn start_from(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
             started: Instant::now(),
             scale: s,
             hover: None,
+            hot: [0.0; 2],
+            press: crate::ui::anim::Press::new(),
+            swap: 1.0,
+            last: Instant::now(),
+            unseen: !shy.shown,
             stopping: false,
             paused,
             paused_since: None,
             paused_total: std::time::Duration::ZERO,
-            first,
             again: None,
             intro: from.map(|from| {
                 use super::count::Pane;
@@ -317,12 +336,13 @@ pub fn start_from(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
         REC.with(|c| *c.borrow_mut() = Some(rec));
         crate::sound::play(crate::sound::Sound::RecordStart);
         if !pill.is_null() {
-            // (a control that is in captures and can only lie over the area waits for the
-            // first frame: it is never in that one)
-            if shy.at_once {
+            // (a control that is in captures and could only lie over the area never shows
+            // while it records: not in the first frame, nor in any after it. The tray icon
+            // says how to stop)
+            if shy.shown {
                 ShowWindow(pill, SW_SHOWNOACTIVATE);
             } else {
-                SetTimer(pill, T_FIRST, 8, None);
+                super::tray_tip(UNSEEN_TIP);
             }
             SetTimer(pill, T_CLOCK, 250, None);
             if arriving {
@@ -413,11 +433,15 @@ fn finish(ok: bool, quiet: bool) {
         if !rec.busy.is_null() {
             CloseHandle(rec.busy);
         }
+        if rec.unseen {
+            super::tray_tip("Skyshot");
+        }
         if !rec.pill.is_null() {
             KillTimer(rec.pill, T_CLOCK);
             KillTimer(rec.pill, T_INTRO);
-            KillTimer(rec.pill, T_FIRST);
-            if quiet {
+            KillTimer(rec.pill, T_EASE);
+            // (one that never showed has no way out to show)
+            if quiet || rec.unseen {
                 DestroyWindow(rec.pill);
             }
         }
@@ -428,7 +452,7 @@ fn finish(ok: bool, quiet: bool) {
     rec.intro = None;
     // The control leaves as the note that follows comes in: it shrinks a little into its own
     // middle and fades (with less motion it only fades).
-    if !quiet && !rec.pill.is_null() {
+    if !quiet && !rec.unseen && !rec.pill.is_null() {
         let (pill, pos, scale) = (rec.pill, rec.pos, rec.scale);
         if let Some(layer) = Layer::new(rec.layer.w, rec.layer.h) {
             leave_now();
@@ -547,13 +571,45 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             leave_frame();
             return 0;
         }
-        WM_TIMER if wp == T_FIRST => {
-            // (the first frame is taken, or the recording is over: the control shows now)
-            let go = REC.with(|c| c.try_borrow().ok().map(|g| g.as_ref().map(|r| r.first.load(Ordering::SeqCst) || r.stopping).unwrap_or(true)).unwrap_or(false));
-            if go {
-                KillTimer(hwnd, T_FIRST);
-                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            }
+        WM_LBUTTONDOWN => {
+            // (held down: that button is firmer until it is let go, wherever the pointer goes
+            // meanwhile)
+            REC.with(|c| {
+                if let Ok(mut g) = c.try_borrow_mut() {
+                    if let Some(r) = g.as_mut() {
+                        let b = button_at_xy((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32, r.scale);
+                        r.press.down(b.filter(|_| !r.stopping));
+                        if b.is_some() {
+                            SetCapture(hwnd);
+                        }
+                        r.render();
+                    }
+                }
+            });
+            return 0;
+        }
+        WM_CAPTURECHANGED => {
+            // (the press was taken away: it eases back, nothing is done)
+            REC.with(|c| {
+                if let Ok(mut g) = c.try_borrow_mut() {
+                    if let Some(r) = g.as_mut() {
+                        if r.press.held().is_some() {
+                            r.press.release();
+                            r.render();
+                        }
+                    }
+                }
+            });
+            return 0;
+        }
+        WM_TIMER if wp == T_EASE => {
+            REC.with(|c| {
+                if let Ok(mut g) = c.try_borrow_mut() {
+                    if let Some(r) = g.as_mut() {
+                        r.render();
+                    }
+                }
+            });
             return 0;
         }
         WM_TIMER if wp == T_INTRO => {
@@ -566,8 +622,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_LBUTTONUP => {
             // Which of the two round buttons was clicked, in design units from the control's
             // left edge.
-            let over = REC.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|r| button_at_xy((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32, r.scale))));
-            match over.flatten() {
+            // (let go over the button that was pressed: it is done; over another, or beside
+            // them, nothing. One whose press was not seen counts as before)
+            let over = REC.with(|c| {
+                let Ok(mut g) = c.try_borrow_mut() else { return None };
+                let r = g.as_mut()?;
+                let at = button_at_xy((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32, r.scale);
+                let held = r.press.held();
+                r.press.release();
+                r.render();
+                at.filter(|b| held.is_none_or(|h| h == *b))
+            });
+            if GetCapture() == hwnd {
+                ReleaseCapture();
+            }
+            match over {
                 Some(Button::Stop) => stop(),
                 Some(Button::Pause) => toggle_pause(),
                 None => {}
@@ -619,6 +688,8 @@ pub fn toggle_pause() {
                         r.paused.store(true, Ordering::SeqCst);
                     }
                 }
+                // (the state and the clock change at once; only the glyph crosses over)
+                r.swap = if crate::ui::anim::reduced() { 1.0 } else { 1.0 - r.swap };
                 r.render();
             }
         }
@@ -682,12 +753,43 @@ impl Rec {
         let paused = self.paused_since.is_some();
         let run = self.started.elapsed().saturating_sub(self.paused_total + self.paused_since.map(|p| p.elapsed()).unwrap_or_default());
         let blink = (self.started.elapsed().as_millis() / 500).is_multiple_of(2);
-        let (s, hover, stopping) = (self.scale, self.hover, self.stopping);
-        recpill::render(self.layer.bytes(), lw, lh, s, run.as_secs(), paused, blink, stopping, hover);
+        let (s, stopping) = (self.scale, self.stopping);
+        let look = self.ease();
+        recpill::render_with(self.layer.bytes(), lw, lh, s, run.as_secs(), paused, blink, stopping, look);
         if !self.pill.is_null() {
             self.layer.present(self.pill, self.pos.0, self.pos.1, 255);
         }
     }
+
+    /// Eases the glyph and the buttons by the time since the last frame, and keeps frames
+    /// coming (`T_EASE`) while any of them moves.
+    fn ease(&mut self) -> recpill::Look {
+        use crate::ui::anim;
+        let dt = self.last.elapsed().as_secs_f32().min(0.05);
+        self.last = Instant::now();
+        let mut moving = anim::approach(&mut self.swap, 1.0, dt, recpill::SWAP_S);
+        for (i, b) in [Button::Pause, Button::Stop].into_iter().enumerate() {
+            let want = if self.hover == Some(b) { 1.0 } else { 0.0 };
+            moving |= anim::approach(&mut self.hot[i], want, dt, if want > 0.0 { anim::HOVER_IN } else { anim::HOVER_OUT });
+        }
+        moving |= self.press.busy();
+        if !self.pill.is_null() {
+            unsafe {
+                if moving {
+                    SetTimer(self.pill, T_EASE, 8, None);
+                } else {
+                    KillTimer(self.pill, T_EASE);
+                }
+            }
+        }
+        look_of(self.swap, self.hot, &self.press)
+    }
+}
+
+/// The control's look from its easing values: a held button firmer than any hover.
+fn look_of(swap: f32, hot: [f32; 2], press: &crate::ui::anim::Press<Button>) -> recpill::Look {
+    let lit = |i: usize, b: Button| crate::ui::anim::lit(hot[i], press.of(b));
+    recpill::Look { swap, lit: [lit(0, Button::Pause), lit(1, Button::Stop)] }
 }
 
 /// The GIF loop: about 12 frames a second, each with its own 256-colour palette.
@@ -993,32 +1095,61 @@ mod tests {
 
     /// Where the system leaves the stop control out of captures it stands where it always did
     /// (under the area, above it, or inside at its bottom) and may flow out of the countdown.
-    /// Where it does not, it never lies in the area for the first frame: beside the area where
-    /// there is room, and with none, over it only once the first frame is taken; and it does
-    /// not flow out of the countdown across the area.
+    /// Where it does not, it never lies in the area in any frame of the recording: beside the
+    /// area where there is room, and with none it does not show at all (R04: shown after the
+    /// first frame, it was in every later one); and it does not flow out of the countdown
+    /// across the area.
     #[test]
-    fn a_stop_control_in_captures_is_never_in_the_first_frame() {
+    fn a_stop_control_in_captures_is_never_in_a_frame() {
         let m = (0, 0, 1920, 1080);
         let (ww, wh) = (300, 60);
         // room below
         let p = plan((400, 300, 1000, 700), m, ww, wh, true, true);
-        assert_eq!(p, Plan { pos: (550, 700), at_once: true, intro: true });
-        assert_eq!(plan((400, 300, 1000, 700), m, ww, wh, false, true), Plan { pos: (550, 700), at_once: true, intro: false });
+        assert_eq!(p, Plan { pos: (550, 700), shown: true, intro: true });
+        assert_eq!(plan((400, 300, 1000, 700), m, ww, wh, false, true), Plan { pos: (550, 700), shown: true, intro: false });
         // room above only
         assert_eq!(plan((400, 300, 1000, 1060), m, ww, wh, true, false).pos, (550, 240));
         // no room above or below: inside where left out; beside the area where not
         let tall = (400, 20, 1000, 1060);
-        assert_eq!(plan(tall, m, ww, wh, true, false), Plan { pos: (550, 1000), at_once: true, intro: false });
+        assert_eq!(plan(tall, m, ww, wh, true, false), Plan { pos: (550, 1000), shown: true, intro: false });
         let p = plan(tall, m, ww, wh, false, true);
-        assert!(p.at_once && !p.intro && p.pos.0 >= 1000, "{p:?}");
-        // the whole screen: over the area, but not before the first frame
+        assert!(p.shown && !p.intro && p.pos.0 >= 1000, "{p:?}");
+        // the whole screen, left out: inside at its bottom, as always
+        assert!(plan((0, 0, 1920, 1080), m, ww, wh, true, true).shown);
+        // the whole screen, in captures: not shown at all while it records
         let p = plan((0, 0, 1920, 1080), m, ww, wh, false, true);
-        assert!(!p.at_once && !p.intro, "{p:?}");
+        assert!(!p.shown && !p.intro, "{p:?}");
         let inside = |p: Plan, a: (i32, i32, i32, i32)| p.pos.0 < a.2 && p.pos.0 + ww > a.0 && p.pos.1 < a.3 && p.pos.1 + wh > a.1;
-        // never in the first frame of an area where the control is in captures
-        for a in [(400, 300, 1000, 700), tall, (0, 0, 1920, 1080), (1700, 10, 1910, 1070), (5, 5, 300, 1075)] {
+        // never in a frame of an area where the control is in captures
+        for a in [(400, 300, 1000, 700), tall, (0, 0, 1920, 1080), (1700, 10, 1910, 1070), (5, 5, 300, 1075), (2, 2, 1918, 1078)] {
             let p = plan(a, m, ww, wh, false, true);
-            assert!(!(p.at_once && inside(p, a)), "{a:?}: {p:?}");
+            assert!(!(p.shown && inside(p, a)), "{a:?}: {p:?}");
         }
+        // the tip that says how to stop it fits the tray's 127 characters
+        assert!(UNSEEN_TIP.encode_utf16().count() < 128);
+    }
+
+    /// Pause held down is firmer than pointed at until it is let go, then eases back to its
+    /// hover in 90 ms; the glyph crosses over in 90 ms; with less motion all at once.
+    #[test]
+    fn the_control_eases_its_glyph_and_holds_a_press() {
+        use crate::ui::anim::{test_clock, test_reduced, Press};
+        test_clock(Some(10_000_000));
+        let mut press: Press<Button> = Press::new();
+        press.down(Some(Button::Pause));
+        let held = look_of(1.0, [1.0, 0.0], &press);
+        assert!(held.lit[0] > 1.0 && held.lit[1] == 0.0, "{held:?}");
+        press.release();
+        test_clock(Some(10_000_000 + 100_000));
+        assert_eq!(look_of(1.0, [1.0, 0.0], &press).lit, [1.0, 0.0], "back to its hover");
+        let mut swap = 0.0;
+        assert!(crate::ui::anim::approach(&mut swap, 1.0, 0.045, recpill::SWAP_S));
+        assert!((swap - 0.5).abs() < 0.01);
+        test_reduced(Some(true));
+        let mut swap = 0.0;
+        assert!(!crate::ui::anim::approach(&mut swap, 1.0, 0.001, recpill::SWAP_S));
+        assert_eq!(swap, 1.0);
+        test_reduced(None);
+        test_clock(None);
     }
 }

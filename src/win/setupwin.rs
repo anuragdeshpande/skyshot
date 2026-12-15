@@ -51,6 +51,9 @@ struct Win {
     fade: super::fade::Fade,
 }
 
+/// The timer of the switch's knob and the outcome's check (`ui::setup::animating`).
+const T_MOVE: usize = 2;
+
 thread_local! {
     static WIN: RefCell<Option<Win>> = const { RefCell::new(None) };
     static OUTCOME: RefCell<Option<Outcome>> = const { RefCell::new(None) };
@@ -68,6 +71,14 @@ impl Win {
         if !self.hwnd.is_null() {
             let (a, dy) = self.fade.step(self.hwnd, self.s);
             self.layer.present(self.hwnd, self.x, self.y + dy, a);
+            // (frames while the switch's knob slides or the outcome's check pops)
+            unsafe {
+                if crate::ui::setup::animating() {
+                    SetTimer(self.hwnd, T_MOVE, 15, None);
+                } else {
+                    KillTimer(self.hwnd, T_MOVE);
+                }
+            }
         }
     }
 
@@ -185,7 +196,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some(false)
             }
             WM_TIMER => {
-                w.view.phase = (w.working.elapsed().as_millis() % 1600) as f32 / 1600.0;
+                if wp == 1 {
+                    w.view.phase = (w.working.elapsed().as_millis() % 1600) as f32 / 1600.0;
+                }
                 w.render();
                 Some(false)
             }
@@ -270,6 +283,7 @@ pub fn run(mode: Mode, autostart: bool, now: bool) -> Outcome {
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return Outcome::Cancelled };
         let update = setup::program_dir().join("skyshot.exe").exists();
         let view = View { mode, page: Page::Ask, update, autostart, hover: None, phase: 0.0 };
+        crate::ui::setup::closed();
         let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, working: Instant::now(), fade: super::fade::Fade::new() };
         w.render();
         OUTCOME.with(|o| *o.borrow_mut() = None);

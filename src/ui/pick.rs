@@ -18,6 +18,82 @@ const PAD: f32 = 6.0;
 /// The most rows it shows.
 pub const MAX: usize = 12;
 
+/// The tile under the row the pointer is on, gliding from row to row as Devices' and the
+/// panel's do (120 ms; it fades in over 90 and out over 120), and a row held down (firmer at
+/// once). Only while the list is open (its window calls `opened` and `closed`, and draws again
+/// while `animating`); without, the tile stands under the row at once. The arrow keys move it
+/// at once: the keyboard's place is never late.
+struct Motion {
+    y: crate::ui::anim::Glide,
+    on: crate::ui::anim::Glide,
+    hot: crate::ui::panel::Hot<usize>,
+    /// The next frame puts the tile where it goes at once (`View::step`).
+    snap: bool,
+}
+
+thread_local! {
+    static MOTION: std::cell::RefCell<Option<Motion>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn opened() {
+    use crate::ui::anim::Glide;
+    MOTION.with(|m| *m.borrow_mut() = Some(Motion { y: Glide::at(0.0), on: Glide::at(0.0), hot: crate::ui::panel::Hot::new(), snap: false }));
+}
+
+pub fn closed() {
+    MOTION.with(|m| *m.borrow_mut() = None);
+}
+
+/// True while the tile still moves, fades or eases back from a press.
+pub fn animating() -> bool {
+    !crate::ui::anim::reduced() && MOTION.with(|m| m.borrow().as_ref().is_some_and(|m| m.y.busy() || m.on.busy() || m.hot.busy()))
+}
+
+/// A row goes down under the pointer (`None`: none there): it shows pressed at once; the pick
+/// still waits for the button to come up.
+pub fn press(row: Option<usize>) {
+    MOTION.with(|m| {
+        if let Some(mo) = m.borrow_mut().as_mut() {
+            mo.hot.down(row);
+        }
+    });
+}
+
+/// The button came up, or the press was given up: the row eases back.
+pub fn release() {
+    MOTION.with(|m| {
+        if let Some(mo) = m.borrow_mut().as_mut() {
+            mo.hot.up();
+        }
+    });
+}
+
+/// Where the tile is drawn now (y, how much it shows), going to row `to`'s top (or away).
+fn glide_tile(to: Option<f32>, row: Option<usize>) -> Option<(f32, f32)> {
+    MOTION.with(|m| match m.borrow_mut().as_mut() {
+        Some(mo) if !crate::ui::anim::reduced() => {
+            mo.hot.track(row);
+            let snap = std::mem::take(&mut mo.snap);
+            match to {
+                Some(y) => {
+                    if snap || mo.on.val() <= 0.0 {
+                        mo.y = crate::ui::anim::Glide::at(y);
+                    }
+                    if snap {
+                        mo.on = crate::ui::anim::Glide::at(1.0);
+                    }
+                    mo.y.go(y, 0.12, true);
+                    mo.on.go(1.0, crate::ui::anim::HOVER_IN, true);
+                }
+                None => mo.on.go(0.0, crate::ui::anim::HOVER_OUT, true),
+            }
+            let down = row.map(|r| mo.hot.down_of(r)).unwrap_or(0.0);
+            Some((mo.y.val(), crate::ui::anim::lit(mo.on.val(), down)))
+        }
+        _ => to.map(|y| (y, 1.0)),
+    })
+}
+
 pub struct View {
     pub title: String,
     pub rows: Vec<String>,
@@ -68,6 +144,12 @@ impl View {
             (Some(i), true) => (i + 1) % n,
             (Some(i), false) => (i + n - 1) % n,
         });
+        // (the keyboard's place shows at once, not gliding there)
+        MOTION.with(|m| {
+            if let Some(mo) = m.borrow_mut().as_mut() {
+                mo.snap = true;
+            }
+        });
     }
 }
 
@@ -82,11 +164,12 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
         glass::panel(&mut pm, bd, o, o, W * s, (v.height() * s).round(), 12.0 * s, s * 0.8, 150);
         fill_rect(&mut pm, u(0.0) + 1.0, u(HEAD_H - 2.0).round(), W * s - 2.0, 1.0, layer(), la(18));
+        // (the tile glides from row to row)
+        if let Some((ty, on)) = glide_tile(v.hover.map(|i| HEAD_H + i as f32 * ROW_H), v.hover) {
+            hover_tile(&mut pm, u(PAD), u(ty + 2.0), (W - 2.0 * PAD) * s, (ROW_H - 4.0) * s, 7.0 * s, on, false, false, s);
+        }
         for (i, _) in v.rows.iter().enumerate() {
             let y = HEAD_H + i as f32 * ROW_H;
-            if v.hover == Some(i) {
-                hover_tile(&mut pm, u(PAD), u(y + 2.0), (W - 2.0 * PAD) * s, (ROW_H - 4.0) * s, 7.0 * s, 1.0, false, false, s);
-            }
             draw_icon(&mut pm, Icon::Monitor, u(PAD + 18.0), u(y + ROW_H / 2.0), 15.0 * s, if v.hover == Some(i) { ACCENT } else { soft() });
             if v.marked(i) {
                 draw_icon(&mut pm, Icon::Check, u(W - PAD - 16.0), u(y + ROW_H / 2.0), 13.0 * s, 0x7fd9a4);
@@ -180,5 +263,65 @@ mod tests {
             // (nothing is drawn beyond the list's right edge, however long a name is)
             assert!(at(W + M - 2.0, HEAD_H + ROW_H * 1.5) < 60);
         }
+    }
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::*;
+    use crate::ui::anim::{test_clock, test_reduced};
+
+    fn frame(v: &View, s: f32) -> Vec<u8> {
+        let (lw, lh) = (((W + 2.0 * M) * s).round() as i32, ((v.height() + 2.0 * M) * s).round() as i32);
+        let mut buf = vec![0u8; (lw * lh * 4) as usize];
+        draw(&mut buf, lw, lh, s, v, None);
+        buf
+    }
+
+    fn still(v: &View, s: f32) -> Vec<u8> {
+        let kept = MOTION.with(|m| m.borrow_mut().take());
+        let out = frame(v, s);
+        MOTION.with(|m| *m.borrow_mut() = kept);
+        out
+    }
+
+    #[test]
+    fn the_tile_glides_to_the_row_pointed_at_and_the_keys_move_it_at_once() {
+        let s = 1.25;
+        test_clock(Some(50_000_000));
+        opened();
+        let mut v = View::new("Pin on", &["Office PC".to_string(), "MacBook".to_string(), "Studio".to_string()]);
+        v.hover = Some(0);
+        frame(&v, s);
+        test_clock(Some(50_000_000 + 200_000));
+        assert!(frame(&v, s) == still(&v, s));
+        // the pointer goes two rows down: the tile is on its way there
+        v.hover = Some(2);
+        assert!(frame(&v, s) != still(&v, s));
+        assert!(animating());
+        test_clock(Some(50_000_000 + 400_000));
+        assert!(frame(&v, s) == still(&v, s), "there after 120 ms");
+        // an arrow key: the tile is on the row at once
+        v.step(false);
+        assert_eq!(v.hover, Some(1));
+        assert!(frame(&v, s) == still(&v, s), "the keyboard's place is never late");
+        // held down: firmer; let go: back in 90 ms
+        press(Some(1));
+        assert!(frame(&v, s) != still(&v, s));
+        release();
+        test_clock(Some(50_000_000 + 600_000));
+        assert!(frame(&v, s) == still(&v, s));
+        // the pointer leaves: the tile fades out over 120 ms
+        v.hover = None;
+        assert!(frame(&v, s) != still(&v, s));
+        test_clock(Some(50_000_000 + 800_000));
+        assert!(frame(&v, s) == still(&v, s));
+        // with less motion: at once
+        test_reduced(Some(true));
+        v.hover = Some(2);
+        assert!(frame(&v, s) == still(&v, s));
+        test_reduced(None);
+        closed();
+        test_clock(None);
     }
 }

@@ -280,6 +280,73 @@ pub fn faded(from: f32, to: f32, ms: f32) -> f32 {
     from + (to - from) * crate::ui::anim::ease_out(t)
 }
 
+/// How lit the buttons of a pin (or of the corner card) are at a moment, eased (audit P06, C04):
+/// `tools`, how much of them shows (they fade in as the pointer comes and out as it goes), the
+/// one under the pointer fading in over `HOVER_IN`, the one it left fading out over
+/// `HOVER_OUT` (`anim::Leave`), and the one held down, firmer at once and easing back once let
+/// go (`anim::Press`). A host keeps one per window, `step`s it before each drawing and asks for
+/// frames while it is `busy`; `still` is the look without any easing (a picture only drawn).
+#[derive(Clone, Copy)]
+pub struct Lit<T: Copy + PartialEq> {
+    pub tools: f32,
+    hot: Option<T>,
+    hot_a: f32,
+    leave: crate::ui::anim::Leave<T>,
+    pub press: crate::ui::anim::Press<T>,
+    at: Option<std::time::Instant>,
+}
+
+impl<T: Copy + PartialEq> Lit<T> {
+    /// As it is at rest: the buttons whole when `over`, `hot` fully lit.
+    pub const fn still(over: bool, hot: Option<T>) -> Lit<T> {
+        Lit { tools: if over { 1.0 } else { 0.0 }, hot, hot_a: 1.0, leave: crate::ui::anim::Leave::new(), press: crate::ui::anim::Press::new(), at: None }
+    }
+
+    /// Moves on to where the pointer is now (`over` the picture, on `hot`); true while
+    /// something is still on its way.
+    pub fn step(&mut self, over: bool, hot: Option<T>) -> bool {
+        use crate::ui::anim::{approach, now, since, HOVER_IN, HOVER_OUT};
+        let dt = self.at.map(|t| since(t).as_secs_f32().min(0.05)).unwrap_or(0.0);
+        self.at = Some(now());
+        if hot != self.hot {
+            // (what comes back under the pointer goes on from as lit as its fading left it)
+            let from = hot.map(|h| self.leave.of(h)).unwrap_or(0.0);
+            self.leave.track(hot, from);
+            self.hot = hot;
+            self.hot_a = from;
+        }
+        if self.hot.is_some() {
+            approach(&mut self.hot_a, 1.0, dt, HOVER_IN);
+        }
+        self.leave.track(self.hot, self.hot_a);
+        let want = if over { 1.0 } else { 0.0 };
+        approach(&mut self.tools, want, dt, if over { HOVER_IN } else { HOVER_OUT });
+        self.busy()
+    }
+
+    /// Something is still on its way.
+    pub fn busy(&self) -> bool {
+        let want = self.tools > 0.0 && self.tools < 1.0;
+        want || (self.hot.is_some() && self.hot_a < 1.0) || self.leave.busy() || self.press.busy()
+    }
+
+    /// How lit `item` is: 0 to 1 with the pointer on it, up to 1.5 held down (`anim::lit`).
+    pub fn of(&self, item: T) -> f32 {
+        let h = if self.hot == Some(item) { self.hot_a } else { self.leave.of(item) };
+        crate::ui::anim::lit(h, self.press.of(item))
+    }
+}
+
+/// Between two colours (0xRRGGBB), `t` 0 to 1.
+pub fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |k: u32| {
+        let (x, y) = (((a >> k) & 0xff) as f32, ((b >> k) & 0xff) as f32);
+        ((x + (y - x) * t).round() as u32) << k
+    };
+    ch(16) | ch(8) | ch(0)
+}
+
 /// Draws the pinned picture into a premultiplied BGRA buffer of lw x lh pixels: the picture is
 /// pw x ph pixels, with `M` units of room around it.
 pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: &View) {
@@ -291,6 +358,19 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: &View
 /// faint frame shows where it can be taken hold of).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: &View, clear: bool) {
+    draw_lit(buf, lw, lh, s, pw, ph, v, clear, &Lit::still(v.over, v.hover))
+}
+
+/// The same with the buttons as `lit` has them at this moment (eased: `Lit`).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_lit(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: &View, clear: bool, lit: &Lit<Item>) {
+    draw_bare(buf, lw, lh, s, pw, ph, v, clear);
+    draw_tools(buf, lw, lh, s, pw, ph, v, lit);
+}
+
+/// The picture with its shadow and hairline, without its buttons and grip (`draw_tools`).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_bare(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: &View, clear: bool) {
     buf.fill(0);
     let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
     let o = (M * s).round();
@@ -336,9 +416,87 @@ pub fn draw_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: 
         stroke_rrect(&mut pm, x, y, w, h, r, 1.0, 0xffffff, 60);
         stroke_rrect(&mut pm, x - 1.0, y - 1.0, w + 2.0, h + 2.0, r, 1.0, 0x000000, 50);
     }
-    if !v.over {
+}
+
+/// Where the buttons' part of the drawing lies, in pixels of the layer ([x0, y0, x1, y1]): the
+/// row of buttons with the plate of words under the pen, and the grip. All that `draw_tools`
+/// draws lies in them, so that a frame of the buttons alone (`draw_tools` over these parts of
+/// the bare drawing, kept) costs nothing like the whole picture.
+pub fn tools_rects(lw: i32, lh: i32, s: f32, pw: i32, ph: i32, send: bool) -> Vec<[i32; 4]> {
+    let o = (M * s).round();
+    let mut out = Vec::new();
+    let its = items_with(pw, ph, s, send);
+    if !its.is_empty() {
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        let mut add = |r: [f32; 4]| {
+            x0 = x0.min(r[0]);
+            y0 = y0.min(r[1]);
+            x1 = x1.max(r[0] + r[2]);
+            y1 = y1.max(r[1] + r[3]);
+        };
+        for (it, b) in &its {
+            add(*b);
+            // (the words of the pen, under it, at their widest)
+            if let Some(words) = says(*it) {
+                let tw = crate::text::measure(words, crate::text::Font::Body, s).0 as f32;
+                if let Some(r) = says_at(*b, tw, pw, ph, s) {
+                    add(r);
+                }
+            }
+        }
+        // (a pixel more all round, for the glow's soft edge)
+        let g = (12.0 * s).ceil();
+        out.push([(o + x0 - g).floor() as i32, (o + y0 - g).floor() as i32, (o + x1 + g).ceil() as i32, (o + y1 + g).ceil() as i32]);
+    }
+    if pw as f32 >= 60.0 * s && ph as f32 >= 60.0 * s {
+        let (x, y) = (o + pw as f32, o + ph as f32);
+        out.push([(x - 16.0 * s).floor() as i32, (y - 16.0 * s).floor() as i32, x.ceil() as i32, y.ceil() as i32]);
+    }
+    out.into_iter().map(|[a, b, c, d]| [a.clamp(0, lw), b.clamp(0, lh), c.clamp(0, lw), d.clamp(0, lh)]).filter(|r| r[2] > r[0] && r[3] > r[1]).collect()
+}
+
+/// The pixels of a part of a buffer lw pixels wide (`r` as `tools_rects` gives it).
+pub fn part_of(buf: &[u8], lw: i32, r: [i32; 4]) -> Vec<u8> {
+    let (w, mut out) = (((r[2] - r[0]) * 4) as usize, Vec::new());
+    for y in r[1]..r[3] {
+        let i = ((y * lw + r[0]) * 4) as usize;
+        out.extend_from_slice(&buf[i..i + w]);
+    }
+    out
+}
+
+/// Puts back a part taken by `part_of`.
+pub fn put_part(buf: &mut [u8], lw: i32, r: [i32; 4], part: &[u8]) {
+    let w = ((r[2] - r[0]) * 4) as usize;
+    for (k, y) in (r[1]..r[3]).enumerate() {
+        let i = ((y * lw + r[0]) * 4) as usize;
+        buf[i..i + w].copy_from_slice(&part[k * w..k * w + w]);
+    }
+}
+
+/// The buttons, the words under the pen and the grip, over the bare drawing (`draw_bare`), as
+/// lit as `lit` says; as much of them shows as `lit.tools` (nothing at 0).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tools(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: &View, lit: &Lit<Item>) {
+    let show = lit.tools.clamp(0.0, 1.0);
+    if show <= 0.003 {
         return;
     }
+    // (part of the way in or out: drawn whole, then mixed with what lay under it)
+    let under: Vec<([i32; 4], Vec<u8>)> = if show < 1.0 { tools_rects(lw, lh, s, pw, ph, v.send).into_iter().map(|r| (r, part_of(buf, lw, r))).collect() } else { Vec::new() };
+    draw_tools_whole(buf, lw, lh, s, pw, ph, v, lit);
+    for (r, old) in &under {
+        let mut now = part_of(buf, lw, *r);
+        crate::ui::anim::blend_from(&mut now, old, show);
+        put_part(buf, lw, *r, &now);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_tools_whole(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: &View, lit: &Lit<Item>) {
+    let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
+    let o = (M * s).round();
+    let (x, y, w, h) = (o, o, pw as f32, ph as f32);
     // A small grip at the bottom right: the corners resize the picture.
     if w >= 60.0 * s && h >= 60.0 * s {
         for k in [1.0f32, 2.0] {
@@ -360,16 +518,15 @@ pub fn draw_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: 
     }
     for (it, [bx, by, bw, bh]) in items_with(pw, ph, s, v.send) {
         let (bx, by) = (x + bx, y + by);
-        let hot = v.hover == Some(it);
+        let on = lit.of(it);
         // (in the chosen theme, as the toolbar and the card in the corner: a dark plate with
         // light icons, a light one with dark icons, or black on OLED)
         let plate = [0x10131a, 0xf4f5f7, 0x000000][crate::draw::theme() as usize % 3];
         fill_rrect(&mut pm, bx, by, bw, bh, 7.0 * s, plate, 205);
         stroke_rrect(&mut pm, bx, by, bw, bh, 7.0 * s, 1.0, layer(), la(40));
-        // (pointed at: the glowing tile of the rest of Skyshot, red on the close button)
-        if hot {
-            hover_tile(&mut pm, bx, by, bw, bh, 7.0 * s, 1.0, it == Item::Close, true, s);
-        }
+        // (pointed at: the glowing tile of the rest of Skyshot, red on the close button;
+        // firmer while held down)
+        hover_tile(&mut pm, bx, by, bw, bh, 7.0 * s, on, it == Item::Close, true, s);
         let icon = match it {
             Item::Copy => Icon::Copy,
             Item::Save => Icon::Save,
@@ -379,7 +536,7 @@ pub fn draw_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: 
             // (the card's pen)
             Item::MarkUp => Icon::Pen,
         };
-        draw_icon(&mut pm, icon, bx + bw / 2.0, by + bh / 2.0, 15.0 * s, if hot { lit_ink(it == Item::Close) } else { soft() });
+        draw_icon(&mut pm, icon, bx + bw / 2.0, by + bh / 2.0, 15.0 * s, mix_rgb(soft(), lit_ink(it == Item::Close), on));
     }
     // What the pen does, on a plate like the buttons' under it.
     let Some((words, b)) = v.hover.and_then(|it| Some((says(it)?, items_with(pw, ph, s, v.send).into_iter().find(|(i, _)| *i == it)?.1))) else { return };
@@ -671,5 +828,125 @@ mod tests {
         let mut none = vec![0u8; buf.len()];
         draw_signal(&mut none, lw, lh, s, pw, ph, "Copied", crate::ui::signal::CHIP_S);
         assert!(none.iter().all(|b| *b == 0));
+    }
+
+    /// The buttons fade in as the pointer comes and out as it goes; from button to button the
+    /// one left fades out (120 ms) while the new one fades in (90 ms); one held down is firmer at
+    /// once and eases back in 90 ms. With less motion all of it at once (audit P06).
+    #[test]
+    fn the_buttons_ease_in_and_out_and_one_held_down_is_firmer() {
+        use crate::ui::anim::{test_clock, test_reduced};
+        let ms = |t: u64| test_clock(Some(10_000_000 + t * 1000));
+        ms(0);
+        let mut l: Lit<Item> = Lit::still(false, None);
+        assert!(!l.step(false, None));
+        assert!(l.step(true, Some(Item::Copy)));
+        assert_eq!((l.tools, l.of(Item::Copy)), (0.0, 0.0));
+        ms(45);
+        l.step(true, Some(Item::Copy));
+        assert!((l.tools - 0.5).abs() < 0.02 && (l.of(Item::Copy) - 0.5).abs() < 0.02, "{} {}", l.tools, l.of(Item::Copy));
+        ms(90);
+        assert!(!l.step(true, Some(Item::Copy)));
+        assert_eq!((l.tools, l.of(Item::Copy)), (1.0, 1.0));
+        // to the next button
+        assert!(l.step(true, Some(Item::Save)));
+        assert_eq!((l.of(Item::Copy), l.of(Item::Save)), (1.0, 0.0));
+        ms(140);
+        l.step(true, Some(Item::Save));
+        assert!((l.of(Item::Copy) - 0.583).abs() < 0.02, "{}", l.of(Item::Copy));
+        assert!((l.of(Item::Save) - 0.556).abs() < 0.02, "{}", l.of(Item::Save));
+        ms(215);
+        assert!(!l.step(true, Some(Item::Save)));
+        assert_eq!((l.of(Item::Copy), l.of(Item::Save)), (0.0, 1.0));
+        // held down: firmer than any hover at once, back to the hover in 90 ms once let go
+        l.press.down(Some(Item::Save));
+        assert_eq!(l.of(Item::Save), 1.5);
+        assert!(!l.busy());
+        l.press.release();
+        assert!(l.busy());
+        ms(260);
+        assert!((l.of(Item::Save) - 1.25).abs() < 0.02, "{}", l.of(Item::Save));
+        ms(310);
+        assert!(!l.step(true, Some(Item::Save)));
+        assert_eq!(l.of(Item::Save), 1.0);
+        // the pointer leaves: the buttons fade out in 120 ms
+        l.step(false, None);
+        ms(360);
+        l.step(false, None);
+        assert!(l.tools > 0.5 && l.tools < 0.65, "{}", l.tools);
+        ms(410);
+        l.step(false, None);
+        ms(460);
+        assert!(!l.step(false, None));
+        assert_eq!(l.tools, 0.0);
+        test_clock(None);
+        // with less motion: at once
+        test_reduced(Some(true));
+        let mut l: Lit<Item> = Lit::still(false, None);
+        l.step(false, None);
+        assert!(!l.step(true, Some(Item::Copy)));
+        assert_eq!((l.tools, l.of(Item::Copy)), (1.0, 1.0));
+        assert!(!l.step(true, Some(Item::Save)));
+        assert_eq!((l.of(Item::Copy), l.of(Item::Save)), (0.0, 1.0));
+        l.press.down(Some(Item::Save));
+        l.press.release();
+        assert_eq!(l.of(Item::Save), 1.0);
+        test_reduced(None);
+    }
+
+    /// Everything the buttons draw lies in `tools_rects`, and a frame of the buttons alone
+    /// (what lay under them put back, then the buttons as they are now) is exactly the whole
+    /// drawing: a pin's hover and press frames never draw the picture again.
+    #[test]
+    fn a_frame_of_the_buttons_alone_is_the_whole_drawing() {
+        let img = Image { w: 300, h: 200, px: (0..300 * 200).flat_map(|i| [(i % 251) as u8, (i % 7 * 30) as u8, 120, 255]).collect() };
+        let pm = prepare(&img).unwrap();
+        for s in [1.0f32, 2.0] {
+            let (pw, ph) = size(300, 200, s);
+            let m = (M * s).round() as i32;
+            let (lw, lh) = (pw + 2 * m, ph + 2 * m);
+            let n = (lw * lh * 4) as usize;
+            let v = |hover| View { pm: &pm, zoom: s, over: true, hover, send: true };
+            let (va, vb) = (v(Some(Item::MarkUp)), v(Some(Item::Copy)));
+            let a = Lit::still(true, Some(Item::MarkUp));
+            let mut b = Lit::still(true, Some(Item::Copy));
+            b.tools = 0.6;
+            b.press.down(Some(Item::Save));
+            // (the bare drawing, and where the buttons may draw)
+            let mut bare = vec![0u8; n];
+            draw_bare(&mut bare, lw, lh, s, pw, ph, &va, false);
+            let rects = tools_rects(lw, lh, s, pw, ph, true);
+            assert_eq!(rects.len(), 2);
+            let mut whole = vec![0u8; n];
+            draw_lit(&mut whole, lw, lh, s, pw, ph, &va, false, &a);
+            assert!(whole != bare);
+            for (i, (x, y)) in whole.chunks_exact(4).zip(bare.chunks_exact(4)).enumerate() {
+                if x != y {
+                    let (px, py) = (i as i32 % lw, i as i32 / lw);
+                    assert!(rects.iter().any(|r| px >= r[0] && px < r[2] && py >= r[1] && py < r[3]), "drawn outside the buttons' parts at {px}, {py} ({s})");
+                }
+            }
+            // a frame of the buttons alone, after another hover and a press
+            let parts: Vec<Vec<u8>> = rects.iter().map(|r| part_of(&bare, lw, *r)).collect();
+            let mut frame = whole.clone();
+            for (r, p) in rects.iter().zip(&parts) {
+                put_part(&mut frame, lw, *r, p);
+            }
+            assert!(frame == bare);
+            draw_tools(&mut frame, lw, lh, s, pw, ph, &vb, &b);
+            let mut want = vec![0u8; n];
+            draw_lit(&mut want, lw, lh, s, pw, ph, &vb, false, &b);
+            assert!(frame == want, "the buttons' frame differs from the whole drawing ({s})");
+            // (part of the way in: between the bare drawing and the whole one)
+            assert!(want != whole && want != bare);
+            // (and at rest exactly as before: the eased drawing at its end is `draw_with`'s)
+            let mut old = vec![0u8; n];
+            draw_with(&mut old, lw, lh, s, pw, ph, &va, false);
+            assert!(old == whole);
+            let none = Lit::still(false, None);
+            let mut gone = vec![0u8; n];
+            draw_lit(&mut gone, lw, lh, s, pw, ph, &va, false, &none);
+            assert!(gone == bare);
+        }
     }
 }

@@ -174,6 +174,9 @@ pub struct View {
     pub copies: u32,
     pub color: bool,
     pub hover: Option<Item>,
+    /// How lit each control is: its hover fades in and out, a press shows firmer (W15). A
+    /// host tells it when a button goes down (`lit.press`) and up (`lit.release`).
+    pub lit: crate::ui::lit::Lit<Item>,
     pub state: State,
     /// The window gives frames while something glides; without, everything is at its place at
     /// once. Each system's window sets this.
@@ -202,6 +205,7 @@ impl View {
             copies: 1,
             color: true,
             hover: None,
+            lit: crate::ui::lit::Lit::new(),
             state: State::Ready,
             animate: false,
             opened: crate::ui::anim::now(),
@@ -322,12 +326,12 @@ impl View {
         if !self.animate {
             return 1.0;
         }
-        anim::ease_out(anim::progress(crate::ui::anim::since(self.opened).as_secs_f32(), 0.18))
+        anim::ease_out(anim::progress(crate::ui::anim::since(self.opened).as_secs_f32(), anim::ARRIVE_S))
     }
 
     /// Whether anything is still on its way (the window asks for frames meanwhile).
     pub fn animating(&self) -> bool {
-        self.animate && (self.arrived() < 1.0 || self.sheet.iter().chain(&self.shot).chain(&self.pills).any(|g| g.busy()))
+        self.animate && (self.arrived() < 1.0 || self.lit.busy(true) || self.sheet.iter().chain(&self.shot).chain(&self.pills).any(|g| g.busy()))
     }
 
     fn seg(y: f32, n: usize) -> impl Iterator<Item = [f32; 4]> {
@@ -548,22 +552,21 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             let at = v.pills[k].val().clamp(0.0, (chosen[k] - 1) as f32);
             fill_rrect(&mut pm, u(x + cell * at + 3.0), u(y + 3.0), (cell - 6.0) * s, (ROW - 6.0) * s, 6.0 * s, ACCENT_FILL, 255);
         }
+        v.lit.see(v.hover.filter(|i| v.enabled(*i)), v.animate);
         for (item, [x, y, w, h]) in v.items() {
             let hot = v.hover == Some(item) && v.enabled(item);
             let on = v.enabled(item);
+            // (how lit its tile is: the hover as far as it has faded, firmer while pressed)
+            let lit = if on { v.lit.tile(item, v.animate) } else { 0.0 };
             match item {
                 Item::Close => {
-                    if hot {
-                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, true, true, s);
-                    }
-                    draw_icon(&mut pm, Icon::Close, u(x + w / 2.0), u(y + h / 2.0), 14.0 * s, if hot { lit_ink(true) } else { soft() });
+                    hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, lit, true, true, s);
+                    draw_icon(&mut pm, Icon::Close, u(x + w / 2.0), u(y + h / 2.0), crate::draw::CLOSE_GLYPH * s, crate::draw::close_ink(hot));
                 }
                 Item::Printer => {
                     fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, layer(), la(16));
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 1.0, layer(), edge());
-                    if hot {
-                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 1.0, false, true, s);
-                    }
+                    hover_tile(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, lit, false, true, s);
                     draw_icon(&mut pm, Icon::Print, u(x + 16.0), u(y + h / 2.0), 15.0 * s, soft());
                     // (a small arrow down at its right end: it opens a list)
                     let (ax, ay) = (u(x + w - 16.0), u(y + h / 2.0));
@@ -585,13 +588,11 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 }
                 Item::Settings => {
                     let t = "Printer settings…";
-                    if hot {
-                        hover_tile(&mut pm, u(x), u(y), (tw(t, Font::Small) + 8.0) * s, h * s, 6.0 * s, 1.0, false, false, s);
-                    }
+                    hover_tile(&mut pm, u(x), u(y), (tw(t, Font::Small) + 8.0) * s, h * s, 6.0 * s, lit, false, false, s);
                     labels.push((t.to_string(), x + 4.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if on { tool_ink() } else { faint() }));
                 }
                 Item::Size(_) | Item::Turn(_) | Item::Color(_) => {
-                    let (t, lit) = match item {
+                    let (t, chosen) = match item {
                         Item::Size(Size::Fit) => ("Fit to page", v.size == Size::Fit),
                         Item::Size(Size::Fill) => ("Fill page", v.size == Size::Fill),
                         Item::Size(Size::Actual) => ("Actual size", v.size == Size::Actual),
@@ -601,18 +602,16 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                         Item::Color(true) => ("Color", v.in_color()),
                         _ => ("Black and white", !v.in_color()),
                     };
-                    if hot && !lit {
-                        hover_tile(&mut pm, u(x + 3.0), u(y + 3.0), (w - 6.0) * s, (h - 6.0) * s, 6.0 * s, 1.0, false, true, s);
+                    if !chosen {
+                        hover_tile(&mut pm, u(x + 3.0), u(y + 3.0), (w - 6.0) * s, (h - 6.0) * s, 6.0 * s, lit, false, true, s);
                     }
-                    let rgb = if lit { 0xffffff } else if on { soft() } else { faint() };
+                    let rgb = if chosen { 0xffffff } else if on { soft() } else { faint() };
                     labels.push((t.to_string(), x + (w - tw(t, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, rgb));
                 }
                 Item::Fewer | Item::More => {
                     fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, layer(), la(16));
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 1.0, layer(), edge());
-                    if hot {
-                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 1.0, false, true, s);
-                    }
+                    hover_tile(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, lit, false, true, s);
                     let rgb = if on { ink() } else { faint() };
                     let (cx, cy) = (u(x + w / 2.0).round(), u(y + h / 2.0).round());
                     fill_rect(&mut pm, cx - 5.0 * s, cy - 0.75 * s, 10.0 * s, 1.5 * s, rgb, 255);
@@ -622,21 +621,15 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 }
                 Item::Print => {
                     let t = if v.state == State::Failed { "Try again" } else { "Print" };
-                    if hot {
-                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 1.0, false, true, s);
-                    }
+                    hover_tile(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, lit, false, true, s);
                     fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, ACCENT_FILL, if on { 255 } else { 96 });
-                    if hot {
-                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 0xffffff, FILL_LIT);
-                    }
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 0xffffff, (FILL_LIT as f32 * lit.min(1.0)) as u8);
                     labels.push((t.to_string(), x + (w - tw(t, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, 0xffffff));
                 }
                 Item::Cancel => {
                     fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, layer(), la(18));
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 1.0, layer(), edge());
-                    if hot {
-                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, 1.0, false, true, s);
-                    }
+                    hover_tile(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, lit, false, true, s);
                     labels.push(("Cancel".to_string(), x + (w - tw("Cancel", Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if on { ink() } else { faint() }));
                 }
             }

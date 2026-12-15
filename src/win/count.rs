@@ -127,6 +127,18 @@ impl Pane {
         }
     }
 
+    /// Whether it is on the screen.
+    pub fn is_shown(&self) -> bool {
+        self.shown && !self.hwnd.is_null()
+    }
+
+    /// Its last picture again, where it is put now and `alpha` of it (a way out).
+    pub fn fade(&self, x: i32, y: i32, alpha: u8) {
+        if let (true, Some(layer)) = (self.is_shown(), self.layer.as_ref()) {
+            layer.present(self.hwnd, x, y, alpha);
+        }
+    }
+
     pub fn hide(&mut self) {
         if self.shown && !self.hwnd.is_null() {
             self.shown = false;

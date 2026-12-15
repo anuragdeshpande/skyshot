@@ -62,7 +62,11 @@ struct Motion {
     h: crate::ui::anim::Glide,
     on: crate::ui::anim::Glide,
     opened: std::time::Instant,
+    /// The buttons (Settings, Quit, the chips) and the rows: their hover and press (`Hot`).
+    hot: Hot<Item>,
 }
+
+pub use crate::ui::lit::Hot;
 
 thread_local! {
     static MOTION: std::cell::RefCell<Option<Motion>> = const { std::cell::RefCell::new(None) };
@@ -75,7 +79,26 @@ const ARRIVE: f32 = 0.4;
 /// `animating` says so. Without the call nothing on the panel moves.
 pub fn opened() {
     use crate::ui::anim::Glide;
-    MOTION.with(|m| *m.borrow_mut() = Some(Motion { y: Glide::at(0.0), h: Glide::at(0.0), on: Glide::at(0.0), opened: crate::ui::anim::now() }));
+    MOTION.with(|m| *m.borrow_mut() = Some(Motion { y: Glide::at(0.0), h: Glide::at(0.0), on: Glide::at(0.0), opened: crate::ui::anim::now(), hot: Hot::new() }));
+}
+
+/// A button or row of the panel goes down under the pointer (`None`: nothing there): it shows
+/// pressed at once (its window then draws). What it does still waits for the button to come up.
+pub fn press(item: Option<Item>) {
+    MOTION.with(|m| {
+        if let Some(mo) = m.borrow_mut().as_mut() {
+            mo.hot.down(item);
+        }
+    });
+}
+
+/// The mouse button came up, or the press was given up: what was pressed eases back.
+pub fn release() {
+    MOTION.with(|m| {
+        if let Some(mo) = m.borrow_mut().as_mut() {
+            mo.hot.up();
+        }
+    });
 }
 
 /// The panel was closed.
@@ -85,7 +108,7 @@ pub fn closed() {
 
 /// True while something on the panel is moving: its window draws it again for every frame.
 pub fn animating() -> bool {
-    !crate::ui::anim::reduced() && MOTION.with(|m| m.borrow().as_ref().map(|m| m.y.busy() || m.h.busy() || m.on.busy() || crate::ui::anim::since(m.opened).as_secs_f32() < ARRIVE).unwrap_or(false))
+    !crate::ui::anim::reduced() && MOTION.with(|m| m.borrow().as_ref().map(|m| m.y.busy() || m.h.busy() || m.on.busy() || m.hot.busy() || crate::ui::anim::since(m.opened).as_secs_f32() < ARRIVE).unwrap_or(false))
 }
 
 pub fn capturing() -> Option<usize> {
@@ -530,8 +553,10 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
         // The row under the mouse: a highlight that glides from row to row. And since when
         // the panel is open, while its rows are still arriving.
         let row = items.iter().find(|(it, _)| hover == Some(*it) && matches!(it, Item::Act(_) | Item::Toggle(_) | Item::Folder(_) | Item::Devices)).map(|(_, r)| *r);
-        let (lit, since) = MOTION.with(|m| match m.borrow_mut().as_mut() {
+        let (lit, since, hot_of) = MOTION.with(|m| match m.borrow_mut().as_mut() {
             Some(mo) if !crate::ui::anim::reduced() => {
+                mo.hot.track(hover);
+                let hot = mo.hot;
                 match row {
                     Some(r) => {
                         if mo.on.val() <= 0.0 {
@@ -544,12 +569,20 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
                     None => mo.on.go(0.0, 0.12, true),
                 }
                 let t = crate::ui::anim::since(mo.opened).as_secs_f32();
-                (Some((mo.y.val(), mo.h.val(), mo.on.val())), (t < ARRIVE).then_some(t))
+                (Some((mo.y.val(), mo.h.val(), mo.on.val())), (t < ARRIVE).then_some(t), Some(hot))
             }
-            _ => (row.map(|r| (r[1], r[3], 1.0)), None),
+            _ => (row.map(|r| (r[1], r[3], 1.0)), None, None),
         });
+        // How lit a button is (`Hot`: its hover fading in and out, its press); without the
+        // window's motion, or with less motion, lit or not at once.
+        let lit_of = |item: Item| match hot_of {
+            Some(h) => h.of(item),
+            None => (hover == Some(item)) as u8 as f32,
+        };
         if let Some((y, h, on)) = lit.filter(|l| l.2 > 0.01) {
-            hover_tile(&mut pm, u(P + 2.0), u(y + 2.0), (W - 2.0 * P - 4.0) * s, (h - 4.0) * s, 8.0 * s, on, false, false, s);
+            // (a row held down: its gliding tile firmer)
+            let down = row.and(hover).zip(hot_of).map(|(i, h)| h.down_of(i)).unwrap_or(0.0);
+            hover_tile(&mut pm, u(P + 2.0), u(y + 2.0), (W - 2.0 * P - 4.0) * s, (h - 4.0) * s, 8.0 * s, crate::ui::anim::lit(on, down), false, false, s);
         }
 
         for (item, r) in &items {
@@ -573,8 +606,8 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
                     // The shortcut as a quiet chip; a click on it waits for new keys.
                     let waiting = capturing() == Some(*i);
                     fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 5.0 * s, layer(), la(if waiting { 36 } else { 16 }));
-                    if hot && !waiting {
-                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 5.0 * s, 1.0, false, true, s);
+                    if !waiting {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 5.0 * s, lit_of(*item), false, true, s);
                     }
                     if waiting {
                         stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 5.0 * s, 1.0, ACCENT, 255);
@@ -582,9 +615,7 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
                     labels.push((keys[*i].as_str(), x + 7.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if waiting || hot { ink() } else { muted() }));
                 }
                 Item::Install => {
-                    if hot {
-                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, false, true, s);
-                    }
+                    hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, lit_of(*item), false, true, s);
                     fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, ACCENT, 80);
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, 0x97c0ff, 90);
                     let lw_ = tw("Install", Font::Small);
@@ -595,9 +626,7 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
                 Item::Uninstall => {
                     fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(18));
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, layer(), la(20));
-                    if hot {
-                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, true, true, s);
-                    }
+                    hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, lit_of(*item), true, true, s);
                     let lw_ = tw("Uninstall", Font::Small);
                     let cx = x + (w - (16.0 + 6.0 + lw_)) / 2.0;
                     draw_icon(&mut pm, Icon::Trash, u(cx + 8.0), u(y + h / 2.0), 16.0 * s, if hot { lit_ink(true) } else { muted() });
@@ -608,8 +637,8 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
                     let on = theme() as usize == *i;
                     if on {
                         fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT_FILL, 255);
-                    } else if hot {
-                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, 1.0, false, true, s);
+                    } else {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, lit_of(*item), false, true, s);
                     }
                     labels.push((THEMES[*i], x + (w - tw(THEMES[*i], Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if on { 0xffffff } else { soft() }));
                 }
@@ -640,9 +669,7 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
                 Item::Settings => {
                     fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(18));
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, layer(), la(20));
-                    if hot {
-                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, false, true, s);
-                    }
+                    hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, lit_of(*item), false, true, s);
                     let lw_ = tw("Settings", Font::Small);
                     let cx = x + (w - (16.0 + 6.0 + lw_)) / 2.0;
                     draw_icon(&mut pm, Icon::Gear, u(cx + 8.0), u(y + h / 2.0), 16.0 * s, if hot { lit_ink(false) } else { muted() });
@@ -656,9 +683,7 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
                     let (bw, bx, by) = (68.0, x + w - 10.0 - 68.0, y + 11.0);
                     fill_rrect(&mut pm, u(bx), u(by), bw * s, 26.0 * s, 6.0 * s, layer(), la(18));
                     stroke_rrect(&mut pm, u(bx), u(by), bw * s, 26.0 * s, 6.0 * s, 1.0, layer(), la(22));
-                    if hot {
-                        hover_tile(&mut pm, u(bx), u(by), bw * s, 26.0 * s, 6.0 * s, 1.0, false, true, s);
-                    }
+                    hover_tile(&mut pm, u(bx), u(by), bw * s, 26.0 * s, 6.0 * s, lit_of(*item), false, true, s);
                     labels.push(("Open", bx + (bw - tw("Open", Font::Small)) / 2.0, by + (26.0 - th(Font::Small)) / 2.0, Font::Small, ink()));
                 }
                 Item::CheckNow if crate::update::checking() => {
@@ -672,26 +697,20 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
                 Item::CheckNow => {
                     // A quiet chip, as the shortcuts': a click looks for a newer version now.
                     fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 5.0 * s, layer(), la(16));
-                    if hot {
-                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 5.0 * s, 1.0, false, true, s);
-                    }
+                    hover_tile(&mut pm, u(x), u(y), w * s, h * s, 5.0 * s, lit_of(*item), false, true, s);
                     let tx = x + (w - tw("Check now", Font::Small)) / 2.0;
                     labels.push(("Check now", tx, y + (h - th(Font::Small)) / 2.0, Font::Small, if hot { ink() } else { muted() }));
                 }
                 Item::Change(_) => {
                     fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, layer(), la(18));
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, 1.0, layer(), la(22));
-                    if hot {
-                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, 1.0, false, true, s);
-                    }
+                    hover_tile(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, lit_of(*item), false, true, s);
                     labels.push(("Change", x + (w - tw("Change", Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
                 }
                 Item::Quit => {
                     fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, layer(), la(18));
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, layer(), la(20));
-                    if hot {
-                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, true, true, s);
-                    }
+                    hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, lit_of(*item), true, true, s);
                     let lw_ = tw("Quit", Font::Small);
                     let cx = x + (w - (16.0 + 6.0 + lw_)) / 2.0;
                     draw_icon(&mut pm, Icon::Power, u(cx + 8.0), u(y + h / 2.0), 16.0 * s, if hot { lit_ink(true) } else { muted() });
@@ -777,5 +796,51 @@ mod tests {
         // with the shortcuts a fresh Skyshot has, no row grows
         let fresh: Vec<String> = ["PrtSc", "Shift+PrtSc", "Alt+PrtSc", "Ctrl+PrtSc", "Ctrl+Shift+T", "Ctrl+Shift+V"].iter().map(|k| k.to_string()).collect();
         assert!(act_rows(&fresh, 1.0).iter().all(|r| r.h == ACT_H));
+    }
+
+    #[test]
+    fn a_button_fades_in_and_out_and_a_press_is_firmer_at_once() {
+        use crate::ui::anim::{test_clock, test_reduced};
+        test_clock(Some(60_000_000));
+        let mut h: Hot<u8> = Hot::new();
+        h.track(Some(1));
+        assert_eq!(h.of(1), 0.0, "it fades in, not at once");
+        assert!(h.busy());
+        test_clock(Some(60_000_000 + 45_000));
+        h.track(Some(1));
+        assert!((h.of(1) - 0.5).abs() < 0.02, "{}", h.of(1));
+        test_clock(Some(60_000_000 + 100_000));
+        h.track(Some(1));
+        assert_eq!(h.of(1), 1.0);
+        assert!(!h.busy());
+        // held down: firmer at once; let go: back to its hover in 90 ms
+        h.down(Some(1));
+        assert_eq!(h.of(1), 1.5);
+        h.up();
+        assert!(h.busy());
+        test_clock(Some(60_000_000 + 200_000));
+        assert_eq!(h.of(1), 1.0);
+        // held down and the pointer gone off it: it looks up again
+        h.down(Some(1));
+        h.track(Some(2));
+        assert!(h.of(1) <= 1.0, "{}", h.of(1));
+        h.up();
+        // the one left fades out over 120 ms
+        test_clock(Some(60_000_000 + 260_000));
+        h.track(Some(2));
+        assert!(h.of(1) > 0.0 && h.of(1) < 1.0, "{}", h.of(1));
+        test_clock(Some(60_000_000 + 400_000));
+        h.track(Some(2));
+        assert_eq!(h.of(1), 0.0);
+        // with less motion: lit or not at once, and a press does not linger
+        test_reduced(Some(true));
+        h.track(Some(3));
+        assert_eq!(h.of(3), 1.0);
+        assert_eq!(h.of(2), 0.0);
+        h.down(Some(3));
+        h.up();
+        assert_eq!(h.of(3), 1.0);
+        test_reduced(None);
+        test_clock(None);
     }
 }
