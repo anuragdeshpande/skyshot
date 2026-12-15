@@ -871,7 +871,9 @@ pub fn from_words(name: &str) -> String {
 #[allow(dead_code)]
 pub fn draw_from(buf: &mut [u8], lw: i32, lh: i32, s: f32, words: &str) {
     let o = (M * s).round();
-    let words = crate::ui::panel::fit_end(words, W - 2.0 * INSET - 36.0, Font::Small, s);
+    // (both ends of the name: two computers whose names differ only at the end are told
+    // apart)
+    let words = crate::ui::panel::fit_middle(words, W - 2.0 * INSET - 36.0, Font::Small, s);
     let (tw, th) = text::measure(&words, Font::Small, s);
     let (tw, th) = (tw as f32 / s, th as f32 / s);
     let (x, y, w, h) = (INSET + 8.0, INSET + 6.0, tw + 16.0, 20.0);
@@ -1682,6 +1684,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Two computers whose long names differ only at the end have badges that differ: the
+    /// name keeps its start and its end (the audit's "Floor A" and "Floor B" were the same).
+    #[test]
+    fn two_long_names_that_differ_at_the_end_are_told_apart() {
+        let room = W - 2.0 * INSET - 36.0;
+        for s in [1.0f32, 1.5, 2.0] {
+            let a = crate::ui::panel::fit_middle(&from_words("Studio Production Workstation Floor A"), room, Font::Small, s);
+            let b = crate::ui::panel::fit_middle(&from_words("Studio Production Workstation Floor B"), room, Font::Small, s);
+            assert_ne!(a, b, "{s}");
+            assert!(a.starts_with("From Stud") && a.ends_with("Floor A"), "{a}");
+            assert!(text::measure(&a, Font::Small, s).0 as f32 / s <= room, "{a}");
+            let (lw, lh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
+            let draw = |w: &str| {
+                let mut buf = vec![0u8; (lw * lh * 4) as usize];
+                draw_from(&mut buf, lw, lh, s, w);
+                buf
+            };
+            assert_ne!(draw(&from_words("Studio Production Workstation Floor A")), draw(&from_words("Studio Production Workstation Floor B")), "{s}");
+        }
+        // (a short name stays whole)
+        assert_eq!(crate::ui::panel::fit_middle("From Mac", room, Font::Small, 1.0), "From Mac");
     }
 
     #[test]
