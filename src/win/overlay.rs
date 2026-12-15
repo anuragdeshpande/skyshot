@@ -1654,7 +1654,9 @@ fn perform(hwnd: HWND, act: Action) {
             return;
         }
         Action::CopyColor => {
-            let Some(hex) = OV.with(|o| o.borrow().as_ref().map(|h| h.ov.picked.clone())).filter(|t| !t.is_empty()) else { return };
+            // (and where the mouse is: a short value gets a chip by the pointer, not a note at
+            // the bottom of the screen, as Copy text has)
+            let Some((hex, at)) = OV.with(|o| o.borrow().as_ref().map(|h| (h.ov.picked.clone(), (h.ov.shot.x + h.ov.mouse.0, h.ov.shot.y + h.ov.mouse.1)))).filter(|(t, _)| !t.is_empty()) else { return };
             // (a test writes the colour to a file and leaves the clipboard alone)
             if let Some(f) = crate::test_env("SKYSHOT_COLOR_OUT") {
                 let _ = std::fs::write(f, &hex);
@@ -1667,8 +1669,9 @@ fn perform(hwnd: HWND, act: Action) {
                 return;
             }
             close(hwnd);
+            // (the sign: the quiet click and the value itself in the chip, tick beside it)
             crate::sound::play(crate::sound::Sound::TextCopied);
-            crate::notify("Copied the colour", &hex);
+            super::signal::chip_at(&hex, at.0, at.1);
             return;
         }
         Action::TextPicked => {
