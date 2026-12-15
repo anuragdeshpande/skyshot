@@ -19,6 +19,8 @@ struct Pick {
 
 thread_local! {
     static PICK: RefCell<Option<Pick>> = const { RefCell::new(None) };
+    /// A frame is on its way (see `frames`).
+    static FRAME_DUE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl Pick {
@@ -26,6 +28,8 @@ impl Pick {
         let (lw, lh) = (self.surface.w, self.surface.h);
         pick::draw(&mut self.surface.buf, lw, lh, self.s, &self.view, self.bd.as_ref());
         self.surface.invalidate(None);
+        // (frames while the tile glides or fades, or a press eases back)
+        frames();
     }
 
     fn row_at(&self, x: i32, y: i32) -> Option<usize> {
@@ -39,8 +43,30 @@ pub fn is_open() -> bool {
 
 pub fn close() {
     if let Some(p) = PICK.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
+        pick::closed();
         p.surface.close();
     }
+}
+
+/// Asks for the next frame while something in the list moves (`pick::animating`). The list
+/// has no frame timer of its own in mod.rs: each frame asks for the next one, one at a time,
+/// until nothing moves or the list is gone.
+fn frames() {
+    if pick::animating() && !FRAME_DUE.with(|d| d.replace(true)) {
+        super::later(0.015, frame);
+    }
+}
+
+/// One frame of what moves in the list; it asks for the next while something still does.
+pub fn frame() {
+    FRAME_DUE.with(|d| d.set(false));
+    PICK.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            if let Some(p) = g.as_mut() {
+                p.render();
+            }
+        }
+    });
 }
 
 /// Opens the list under the pointer and to its left, on its screen; `marks` puts a tick beside
@@ -62,6 +88,8 @@ pub fn open(title: &str, rows: &[String], marks: &[bool], then: impl FnOnce(usiz
         .and_then(|(bw, bh, px)| crate::glass::backdrop(&px, bw as usize, bh as usize, 0, 0, (w as f32 * s) as i32, (h as f32 * s) as i32));
     let m = M as f64;
     let Some(surface) = Surface::new(Kind::Pick, x - m, y - m, w + 2.0 * m, h + 2.0 * m, screen.scale, LEVEL_FLOAT, true, false) else { return };
+    // (its tile glides from row to row, a row held down shows so)
+    pick::opened();
     let mut p = Pick { surface, view, s, bd, then: Some(Box::new(then)) };
     p.render();
     PICK.with(|c| *c.borrow_mut() = Some(p));
@@ -103,15 +131,32 @@ pub fn event(ev: Ev) {
                 }
                 Act::None
             }
+            // (the pointer left: a row held down is given up, the tile fades, and Enter picks
+            // nothing until an arrow key lights a row)
             Ev::Exited => {
-                if p.view.hover.take().is_some() {
-                    p.render();
-                }
+                pick::release();
+                p.view.hover = None;
+                p.render();
                 Act::None
             }
             // (a click on its shadow's room is a click elsewhere too)
             Ev::MouseDown(x, y) if p.row_at(x, y).is_none() => Act::Close,
-            Ev::MouseUp(x, y) => p.row_at(x, y).map(Act::Pick).unwrap_or(Act::None),
+            // A row held down shows so at once; it is picked when let go, as before.
+            Ev::MouseDown(x, y) => {
+                pick::press(p.row_at(x, y));
+                p.render();
+                Act::None
+            }
+            Ev::MouseUp(x, y) => {
+                pick::release();
+                match p.row_at(x, y) {
+                    Some(i) => Act::Pick(i),
+                    None => {
+                        p.render();
+                        Act::None
+                    }
+                }
+            }
             Ev::Key(k) => match k.code {
                 // Escape
                 53 => Act::Close,
