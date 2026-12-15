@@ -162,6 +162,10 @@ extern "C" {
 extern "C" {
     pub fn AXIsProcessTrusted() -> bool;
     pub fn AXIsProcessTrustedWithOptions(options: Ref) -> bool;
+    pub fn AXUIElementCreateApplication(pid: i32) -> Ref;
+    pub fn AXUIElementCopyAttributeValue(element: Ref, attribute: Ref, value: *mut Ref) -> i32;
+    pub fn AXUIElementIsAttributeSettable(element: Ref, attribute: Ref, settable: *mut u8) -> i32;
+    pub fn AXUIElementSetMessagingTimeout(element: Ref, seconds: f32) -> i32;
     pub static kAXTrustedCheckOptionPrompt: Ref;
 }
 

@@ -32,8 +32,9 @@ use crate::glass;
 use crate::history::Entry;
 use crate::ui::anim;
 use crate::ui::history::{draw, follow, items, Did, Item, View, H, HEAD, M, ROWS, W};
-use objc2::rc::Retained;
+use objc2::rc::{Allocated, Retained};
 use objc2::runtime::AnyObject;
+use objc2_foundation::NSString;
 use objc2::{class, msg_send};
 use objc2_foundation::{NSPoint, NSRect};
 use std::cell::{Cell, RefCell};
@@ -52,6 +53,9 @@ struct Win {
     view: View,
     /// The app that was in front, to hand the keyboard back to (where the text is pasted).
     before: Option<Retained<AnyObject>>,
+    /// Whether the user was typing in a text field of that app when the window opened (asked
+    /// before this window takes the keyboard): a click then pastes there, else only copies.
+    before_types: bool,
     /// What the wheel has moved since the last row.
     wheel: f64,
     /// The history's change count when the list was last read (see `tick`).
@@ -248,13 +252,15 @@ fn open_at(at: Option<(f64, f64)>) {
         let ws: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
         msg_send![&*ws, frontmostApplication]
     };
+    // (settled now, while that app still has its text field focused: see `types_in`)
+    let before_types = before.as_ref().map(|a| types_in(unsafe { msg_send![&**a, processIdentifier] })).unwrap_or(false);
     crate::ui::history::opened();
     // (the window that is not pinned has the keyboard, and so has its search field)
     crate::ui::history::set_focus(!pinned);
     // (the list and the change count it is as new as, read as `reload` reads them)
     let (seen, found) = crate::ui::history::Found::snapshot();
     let view = View { entries: found.shown(), scroll: 0, selected: 0, hover: None, this: "This Mac", pinned, flash: None };
-    let mut w = Win { surface, bd, s, view, before, wheel: 0.0, seen, drag: None, solid: 1.0, inside: true, flash: None, hold: None, last: Instant::now(), ticking: false, found, hidden: false };
+    let mut w = Win { surface, bd, s, view, before, before_types, wheel: 0.0, seen, drag: None, solid: 1.0, inside: true, flash: None, hold: None, last: Instant::now(), ticking: false, found, hidden: false };
     w.render();
     WIN.with(|c| *c.borrow_mut() = Some(w));
     WIN.with(|c| {
@@ -448,6 +454,133 @@ fn can_send_keys() -> bool {
     true
 }
 
+/// Whether the app `pid` has a text field focused, where Cmd+V would paste: its focused
+/// element (asked through Accessibility, 0.1 s at most) is a text field, text area, combo box
+/// or search field, or editable (web text fields included). False when unsure: without the
+/// Accessibility permission, when the app does not answer, or for nothing focused.
+/// For the live test: what Accessibility says of the app's focus (its error codes and role).
+pub fn focus_said(pid: i32) -> String {
+    unsafe {
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return "no app element".into();
+        }
+        AXUIElementSetMessagingTimeout(app, 0.5);
+        let mut out = String::new();
+        for name in ["AXFocusedUIElement", "AXFocusedWindow"] {
+            let a = NSString::from_str(name);
+            let mut v: Ref = std::ptr::null();
+            let e = AXUIElementCopyAttributeValue(app, Retained::as_ptr(&a) as Ref, &mut v);
+            out += &format!("{name}: error {e}");
+            if e == 0 && !v.is_null() {
+                let r = NSString::from_str("AXRole");
+                let mut role: Ref = std::ptr::null();
+                if AXUIElementCopyAttributeValue(v, Retained::as_ptr(&r) as Ref, &mut role) == 0 && !role.is_null() {
+                    let s = role as *const NSString;
+                    out += &format!(" role {}", (*s));
+                    CFRelease(role);
+                }
+                CFRelease(v);
+            }
+            out += "; ";
+        }
+        CFRelease(app);
+        out
+    }
+}
+
+pub fn types_in(pid: i32) -> bool {
+    if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
+        return false;
+    }
+    unsafe {
+        let attr = |name: &str| NSString::from_str(name);
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return false;
+        }
+        AXUIElementSetMessagingTimeout(app, 0.1);
+        let mut focused: Ref = std::ptr::null();
+        let a = attr("AXFocusedUIElement");
+        let ok = AXUIElementCopyAttributeValue(app, Retained::as_ptr(&a) as Ref, &mut focused) == 0 && !focused.is_null();
+        CFRelease(app);
+        if !ok {
+            return false;
+        }
+        AXUIElementSetMessagingTimeout(focused, 0.1);
+        let copy = |name: &str| -> Option<Retained<AnyObject>> {
+            let a = attr(name);
+            let mut v: Ref = std::ptr::null();
+            (AXUIElementCopyAttributeValue(focused, Retained::as_ptr(&a) as Ref, &mut v) == 0 && !v.is_null()).then(|| Retained::from_raw(v as *mut AnyObject)).flatten()
+        };
+        let role = copy("AXRole").map(|r| {
+            let s: *const NSString = Retained::as_ptr(&r) as *const NSString;
+            (*s).to_string()
+        });
+        let mut typing = matches!(role.as_deref(), Some("AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"));
+        if !typing {
+            // (editable: a web page's text box, a field of a program drawn by itself)
+            typing = copy("AXEditable").map(|v| -> bool { msg_send![&*v, boolValue] }).unwrap_or(false);
+        }
+        if !typing {
+            let mut settable = 0u8;
+            let v = attr("AXValue");
+            let value_settable = AXUIElementIsAttributeSettable(focused, Retained::as_ptr(&v) as Ref, &mut settable) == 0 && settable != 0;
+            typing = value_settable && copy("AXSelectedTextRange").is_some();
+        }
+        CFRelease(focused);
+        typing
+    }
+}
+
+/// `SKYSHOT_TYPES_TEST=1`: a window of the test's own with a text field in it is put in front,
+/// the field focused, and `types_in` asked of Skyshot itself (it must say typing); then the
+/// window itself is focused, with no field (it must say not). The log says ("types test: ...")
+/// whether Accessibility is allowed, and each answer. Nothing of any other app is touched.
+pub fn types_test() {
+    let me = std::process::id() as i32;
+    super::log(&format!("types test: Accessibility allowed {}", unsafe { AXIsProcessTrusted() }));
+    unsafe {
+        let mtm = objc2::MainThreadMarker::new().expect("main thread");
+        let _ = mtm;
+        let frame = objc2_foundation::NSRect::new(objc2_foundation::NSPoint::new(200.0, 200.0), objc2_foundation::NSSize::new(320.0, 120.0));
+        let win: Allocated<AnyObject> = msg_send![class!(NSWindow), alloc];
+        // (titled, closable)
+        let win: Retained<AnyObject> = msg_send![win, initWithContentRect: frame, styleMask: 3usize, backing: 2usize, defer: false];
+        let _: () = msg_send![&*win, setReleasedWhenClosed: false];
+        let field_frame = objc2_foundation::NSRect::new(objc2_foundation::NSPoint::new(20.0, 40.0), objc2_foundation::NSSize::new(280.0, 24.0));
+        let field: Allocated<AnyObject> = msg_send![class!(NSTextField), alloc];
+        let field: Retained<AnyObject> = msg_send![field, initWithFrame: field_frame];
+        let content: Retained<AnyObject> = msg_send![&*win, contentView];
+        let _: () = msg_send![&*content, addSubview: &*field];
+        let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
+        let _: () = msg_send![&*app, activateIgnoringOtherApps: true];
+        let _: () = msg_send![&*win, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
+        let _: bool = msg_send![&*win, makeFirstResponder: &*field];
+        let keep = (win, field);
+        // (asked from a thread of its own: this app's main thread is what answers it)
+        let ask = move |what: &'static str| {
+            std::thread::spawn(move || super::log(&format!("types test: {what}: typing {} ({})", types_in(me), focus_said(me))));
+        };
+        super::later(0.6, move || {
+            ask("a text field focused");
+            let again = keep.clone();
+            super::later(0.4, move || {
+                let keep = again;
+                let (win, _field) = &keep;
+                let _: bool = msg_send![&**win, makeFirstResponder: std::ptr::null::<AnyObject>()];
+                ask("no field focused");
+            });
+            super::later(1.0, move || {
+                let (win, _f) = &keep;
+                let _: () = msg_send![&**win, close];
+                super::log("types test: done");
+                super::later(0.3, super::quit);
+            });
+        });
+    }
+}
+
 /// The process id of the app in front (0 when none is).
 fn front_pid() -> i32 {
     unsafe {
@@ -566,6 +699,7 @@ fn perform(act: Act) {
                         let ws: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
                         msg_send![&*ws, frontmostApplication]
                     };
+                    w.before_types = w.before.as_ref().map(|a| types_in(unsafe { msg_send![&**a, processIdentifier] })).unwrap_or(false);
                     w.solid = 1.0;
                     unsafe {
                         let _: () = msg_send![&*w.surface.win, setAlphaValue: 1.0f64];
@@ -676,6 +810,12 @@ fn put_and(e: Entry, paste: bool) {
     // (a test can ask for another app to seem in front by then: `SKYSHOT_HISTORY_OTHER_FRONT=1`)
     let expect = if super::test_env("SKYSHOT_HISTORY_OTHER_FRONT").is_some() { Some(-1) } else { expect };
     let expect = expect.filter(|&p| p != 0 && p != std::process::id() as i32);
+    // It pastes only where the user was typing (a text field focused there): settled as the
+    // window opened, or for the pinned window by the app in front at the click; else a click
+    // only copies, says "Copied", and sends nothing (owner's choice, as on Windows).
+    let typing = WIN.with(|c| c.borrow().as_ref().map(|w| if w.view.pinned { expect.map(types_in).unwrap_or(false) } else { w.before_types })).unwrap_or(false);
+    let typing = typing || super::test_env("SKYSHOT_HISTORY_TYPING").is_some();
+    let paste = paste && typing;
     // (the pinned window searched has the keyboard: it goes back first, for Cmd+V to land there)
     give_keys_back();
     if !put(&e) {

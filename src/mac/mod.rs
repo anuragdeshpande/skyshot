@@ -1515,6 +1515,10 @@ fn tests(args: &[String]) {
             });
             later(2.5, quit);
         }
+        // `SKYSHOT_TYPES_TEST=1`: where the history would paste (history.rs `types_test`).
+        if test_env("SKYSHOT_TYPES_TEST").is_some() {
+            later(0.5, history::types_test);
+        }
         // `SKYSHOT_SIGN_TEST=1`: the sign that something was done, at each place (signal.rs).
         if test_env("SKYSHOT_SIGN_TEST").is_some() {
             later(0.3, signal::test_drive);
