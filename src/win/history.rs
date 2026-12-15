@@ -167,13 +167,11 @@ impl Win {
         self.render();
     }
 
-    /// Reads the list again, keeping the chosen entry chosen wherever it went.
+    /// Reads the list again, keeping the chosen entry chosen wherever it went, and what is read
+    /// at the top of a scrolled list where it is (`take_entries`).
     fn reload(&mut self) {
-        let chosen = self.view.entries.get(self.view.selected).map(|e| e.id());
         (self.seen, self.found) = crate::ui::history::Found::snapshot();
-        self.view.entries = self.found.shown();
-        self.view.selected = chosen.and_then(|c| self.view.entries.iter().position(|e| e.id() == c)).unwrap_or(0);
-        follow(&mut self.view);
+        crate::ui::history::take_entries(&mut self.view, self.found.shown());
     }
 
     /// The search field changed: the list shows what has its words now, from the top.
