@@ -214,11 +214,11 @@ fn tell_once() {
     super::notify("Allow Skyshot to read what you copy", "Paste from Other Apps: Allow, then quit and open Skyshot");
 }
 
-/// A clip arrived from another computer (on a connection's thread): to the main thread.
-/// (`_from`: that computer's name, for the sign of it; see docs/FEATURES.md)
-fn arrived(text: String, _from: String) {
+/// A clip arrived from another computer (on a connection's thread): to the main thread, with
+/// that computer's name (`from`), for the sign of it.
+fn arrived(text: String, from: String) {
     // (only the newest waits: the clipboard holds one thing, so older ones are let go)
-    let was = PENDING_TEXT.lock().map(|mut p| p.replace(text).is_some()).unwrap_or(true);
+    let was = PENDING_TEXT.lock().map(|mut p| p.replace((text, from)).is_some()).unwrap_or(true);
     if !was {
         super::clip_arrived(0);
     }
@@ -226,8 +226,8 @@ fn arrived(text: String, _from: String) {
 
 /// What came from another computer and waits for the main thread: at most one text and one
 /// screenshot, the newest of each, however fast they come.
-static PENDING_TEXT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-static PENDING_PICTURE: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
+static PENDING_TEXT: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+static PENDING_PICTURE: std::sync::Mutex<Option<(Vec<u8>, String)>> = std::sync::Mutex::new(None);
 
 /// Empties the pasteboard for what came from the group, and says it stays on this Mac: not
 /// handed on by Universal Clipboard to other Apple devices outside the group.
@@ -240,16 +240,17 @@ fn prepare_local(pb: &AnyObject) {
 
 /// A screenshot arrived from another computer (on a connection's thread; sync has already put
 /// it in the history): to the main thread.
-fn arrived_picture(png: Vec<u8>, _from: String) {
-    let was = PENDING_PICTURE.lock().map(|mut p| p.replace(png).is_some()).unwrap_or(true);
+fn arrived_picture(png: Vec<u8>, from: String) {
+    let was = PENDING_PICTURE.lock().map(|mut p| p.replace((png, from)).is_some()).unwrap_or(true);
     if !was {
         super::picture_arrived(0);
     }
 }
 
-/// Puts a screenshot that arrived on the pasteboard, as a PNG (on the main thread).
+/// Puts a screenshot that arrived on the pasteboard, as a PNG (on the main thread); with the
+/// notes on, its card slides in at the corner and says where it came from (as on Windows).
 pub fn put_picture(_ptr: usize) {
-    let Some(png) = PENDING_PICTURE.lock().ok().and_then(|mut p| p.take()) else { return };
+    let Some((png, from)) = PENDING_PICTURE.lock().ok().and_then(|mut p| p.take()) else { return };
     // (the switch may have been turned off while the picture was on its way)
     if !config::get().share_pictures || !crate::sync::active() {
         return;
@@ -264,6 +265,12 @@ pub fn put_picture(_ptr: usize) {
     OURS.with(|o| o.set(n));
     SEEN.with(|s| s.set(n));
     super::log(&format!("sharing: a screenshot of {} KB put on the pasteboard", png.len() / 1024));
+    if config::get().toasts && super::signal::may_show() {
+        if let Some(img) = crate::output::decode_png(&png) {
+            crate::sound::play(crate::sound::Sound::TextCopied);
+            super::thumb::show_from(img, &from);
+        }
+    }
     // (for the tests: what the pasteboard now holds, into SKYSHOT_SYNC_CLIP + ".png")
     if let Some(f) = super::test_env("SKYSHOT_SYNC_CLIP") {
         let _ = std::fs::write(format!("{f}.png"), test_png().unwrap_or_default());
@@ -277,8 +284,10 @@ pub fn sharing_pictures() -> bool {
 }
 
 /// Puts a clip that arrived on the pasteboard (on the main thread).
+/// With the notes on, a small chip near the corner says where it came from (nothing more: text
+/// comes often, and must not be in the way). As on Windows.
 pub fn put(_ptr: usize) {
-    let Some(text) = PENDING_TEXT.lock().ok().and_then(|mut p| p.take()) else { return };
+    let Some((text, from)) = PENDING_TEXT.lock().ok().and_then(|mut p| p.take()) else { return };
     // (sharing may have been switched off, or the group left, while the clip was on its way)
     if !config::get().share_clip || !crate::sync::active() {
         return;
@@ -293,6 +302,10 @@ pub fn put(_ptr: usize) {
     let n = change_count(&pb);
     OURS.with(|o| o.set(n));
     SEEN.with(|s| s.set(n));
+    if config::get().toasts {
+        crate::sound::play(crate::sound::Sound::TextCopied);
+        super::signal::chip_near_corner(&super::signal::text_from(&from));
+    }
 }
 
 /// Starts watching (once, at launch).

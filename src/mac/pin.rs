@@ -57,6 +57,11 @@ struct Pin {
     send: bool,
     /// The computers it was sent to be pinned on (as `sync::pin_targets` names them).
     sent: Vec<String>,
+    /// The sign of what was just done (ui/signal.rs: the picture pulses, a chip with the word
+    /// on it), and since when; with the drawing under it, which each of its frames starts from
+    /// (a large picture is slow to draw again). As on Windows (win/pin.rs).
+    sign: Option<(&'static str, Instant)>,
+    base: Option<Vec<u8>>,
 }
 
 enum Act {
@@ -188,7 +193,50 @@ impl Pin {
         let v = View { pm: &self.pm, zoom: self.zoom, over: self.over, hover: self.hover, send: self.send };
         let (bw, bh) = (self.surface.w, self.surface.h);
         pin::draw_with(&mut self.surface.buf, bw, bh, k as f32, pw, ph, &v, self.clear);
+        // (the sign over it: the drawing is kept, for its next frames to start from)
+        self.base = None;
+        if let Some((word, at)) = self.sign {
+            self.base = Some(self.surface.buf.clone());
+            pin::draw_signal(&mut self.surface.buf, bw, bh, k as f32, pw, ph, word, crate::ui::anim::since(at).as_secs_f32());
+        }
         self.surface.invalidate(None);
+    }
+
+    /// Shows the sign of what was just done (`word`: "Copied", "Pinned") on the picture.
+    fn sign(&mut self, word: &'static str) {
+        self.sign = Some((word, crate::ui::anim::now()));
+        self.show();
+        super::start_timer(super::Timer::Signal, 1.0 / 60.0);
+    }
+
+    /// A frame of the sign: the drawing under it, and the sign as it is now; once over, the
+    /// drawing alone. True while it goes on.
+    fn sign_frame(&mut self) -> bool {
+        let Some((word, at)) = self.sign else { return false };
+        let t = crate::ui::anim::since(at).as_secs_f32();
+        let over = !crate::ui::signal::busy(t);
+        if over {
+            self.sign = None;
+        }
+        // (while a zoom goes on, its stretched drawing shows: the proper one comes after it)
+        if self.surface.is_stretched() {
+            return !over;
+        }
+        let (pw, ph) = self.size();
+        let (bw, bh, k) = (self.surface.w, self.surface.h, self.k as f32);
+        match self.base.as_ref().filter(|b| b.len() == self.surface.buf.len()) {
+            Some(base) => {
+                self.surface.buf.copy_from_slice(base);
+                if over {
+                    self.base = None;
+                } else {
+                    pin::draw_signal(&mut self.surface.buf, bw, bh, k, pw, ph, word, t);
+                }
+                self.surface.invalidate(None);
+            }
+            None => self.show(),
+        }
+        !over
     }
 
     /// Only puts the window where the picture stands, as it is drawn: while it is dragged the
@@ -311,6 +359,68 @@ pub fn at(x: f64, y: f64) -> Option<u32> {
 /// (main thread) Pins a picture (pixels of the screen it was taken on, `k` to the point) with
 /// its top-left corner at (x, y) in points. False when it could not be (too many are pinned
 /// already, or no window could be made).
+/// Does `f` with the pin `id`, when it is there and free.
+fn with_pin(id: u32, f: impl FnOnce(&mut Pin)) {
+    PINS.with(|p| {
+        if let Ok(mut p) = p.try_borrow_mut() {
+            if let Some(x) = p.iter_mut().find(|x| x.id == id) {
+                f(x);
+            }
+        }
+    });
+}
+
+/// The picture pinned last shows the sign of what was done (`word`: "Pinned", from the card),
+/// with the quiet click.
+pub fn sign_newest(word: &'static str) {
+    crate::sound::play(crate::sound::Sound::TextCopied);
+    if !super::signal::may_show() {
+        return;
+    }
+    PINS.with(|p| {
+        if let Ok(mut p) = p.try_borrow_mut() {
+            if let Some(x) = p.last_mut() {
+                x.sign(word);
+            }
+        }
+    });
+}
+
+/// The frames of the signs on pinned pictures (signal.rs `frame`); true while one goes on.
+pub fn sign_frames() -> bool {
+    PINS.with(|p| {
+        let Ok(mut p) = p.try_borrow_mut() else { return true };
+        let mut any = false;
+        for x in p.iter_mut() {
+            any |= x.sign_frame();
+        }
+        any
+    })
+}
+
+/// (before the screen is taken) Every sign on a pinned picture goes at once: it is never in a
+/// screenshot. True when there was one.
+pub fn hush() -> bool {
+    PINS.with(|p| {
+        let Ok(mut p) = p.try_borrow_mut() else { return false };
+        let mut any = false;
+        for x in p.iter_mut().filter(|x| x.sign.is_some()) {
+            x.sign = None;
+            x.show();
+            unsafe {
+                let _: () = msg_send![&*x.surface.win, display];
+            }
+            any = true;
+        }
+        any
+    })
+}
+
+/// For the live test: the sign on the pinned picture made last (its word), if one shows.
+pub fn test_sign() -> Option<&'static str> {
+    PINS.with(|p| p.try_borrow().ok().and_then(|p| p.last().and_then(|x| x.sign.map(|s| s.0))))
+}
+
 pub fn open(img: Image, x: f64, y: f64, k: f64) -> bool {
     open_with(img, x, y, k, false)
 }
@@ -340,7 +450,7 @@ pub fn open_with(img: Image, x: f64, y: f64, k: f64, clear: bool) -> bool {
     let (w, h) = (img.w as f64 * zoom as f64 / k, img.h as f64 * zoom as f64 / k);
     // (a panel that never takes the keyboard nor brings Skyshot forward)
     let Some(surface) = Surface::new_styled(Kind::Pinned(id), x - m, y - m, w + 2.0 * m, h + 2.0 * m, k, LEVEL_FLOAT, false, false, NONACTIVATING) else { return false };
-    let mut p = Pin { id, surface, img, pm, zoom, x, y, k, density: k, over: false, hover: None, press: None, drag: None, last_up: None, wheel: 0.0, resize: None, send: false, sent: Vec::new(), clear, fading_to: Cell::new(None), pinch_gen: Cell::new(0) };
+    let mut p = Pin { id, surface, img, pm, zoom, x, y, k, density: k, over: false, hover: None, press: None, drag: None, last_up: None, wheel: 0.0, resize: None, send: false, sent: Vec::new(), clear, fading_to: Cell::new(None), pinch_gen: Cell::new(0), sign: None, base: None };
     p.show();
     p.surface.show(false);
     PINS.with(|pins| pins.borrow_mut().push(p));
@@ -541,8 +651,10 @@ fn perform(id: u32, act: Act) {
             let Some((img, k)) = copy() else { return };
             let copied = if clear { super::overlay::copy_clear(&img, k) } else { super::overlay::copy_out(img, k) };
             if copied {
-                if config::get().toasts {
-                    crate::notify("Copied to the clipboard", "");
+                // (said on the picture itself: it pulses, "Copied" on it, and the quiet click)
+                crate::sound::play(crate::sound::Sound::TextCopied);
+                if super::signal::may_show() {
+                    with_pin(id, |p| p.sign("Copied"));
                 }
             } else {
                 crate::sound::play(crate::sound::Sound::Error);

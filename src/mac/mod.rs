@@ -25,6 +25,7 @@ pub mod print;
 pub mod secret;
 pub mod settings;
 pub mod setside;
+pub mod signal;
 pub mod welcome;
 pub mod wholetest;
 pub mod selftest;
@@ -133,6 +134,9 @@ pub enum Timer {
     Hand,
     /// The recording control's frames on its way in from a countdown and on its way out.
     RecFrame,
+    /// The frames of the sign that something was done: the chip near the corner, the signs on
+    /// pinned pictures (signal.rs).
+    Signal,
 }
 
 /// The frames counted by `Timer::Probe`.
@@ -179,6 +183,11 @@ define_class!(
         #[unsafe(method(recFrame:))]
         fn rec_frame(&self, _t: Option<&AnyObject>) {
             rec::frame();
+        }
+
+        #[unsafe(method(signalFrame:))]
+        fn signal_frame(&self, _t: Option<&AnyObject>) {
+            signal::frame();
         }
 
         #[unsafe(method(handFrame:))]
@@ -524,6 +533,7 @@ pub fn dispatch(kind: Kind, ev: Ev) {
         Kind::Hand => byhand::event(ev),
         Kind::TestPage => wholetest::event(ev),
         Kind::Count(i) => overlay::count_event(i, ev),
+        Kind::Signal => signal::event(ev),
     }
 }
 
@@ -564,6 +574,7 @@ pub fn start_timer(which: Timer, secs: f64) {
         Timer::Probe => sel!(probeTick:),
         Timer::Hand => sel!(handFrame:),
         Timer::RecFrame => sel!(recFrame:),
+        Timer::Signal => sel!(signalFrame:),
     };
     // Frames (a timer of a frame's length or less) come with the screen's own refresh, as
     // often as it shows a new picture: 120 times a second on a ProMotion screen, 60 on most
@@ -1503,6 +1514,10 @@ fn tests(args: &[String]) {
                 log(&format!("settings keys: nothing changed by it {}", config::get().guides == c.guides && config::get().capture_menu == c.capture_menu));
             });
             later(2.5, quit);
+        }
+        // `SKYSHOT_SIGN_TEST=1`: the sign that something was done, at each place (signal.rs).
+        if test_env("SKYSHOT_SIGN_TEST").is_some() {
+            later(0.3, signal::test_drive);
         }
         // `SKYSHOT_SIDE_DRAG_TEST=1`: Settings dragged with its preview out (setside.rs).
         if test_env("SKYSHOT_SIDE_DRAG_TEST").is_some() {

@@ -65,6 +65,9 @@ struct Win {
     inside: bool,
     /// The entry that was just pasted (true) or copied, and how far the sign of it has faded.
     flash: Option<((bool, String), f32, Did)>,
+    /// The window that is not pinned, after a click on an entry: it stays for the sign of it
+    /// (`signal::HOLD_S`) and then goes, and pastes (`held`). Clicks and keys wait meanwhile.
+    hold: Option<Hold>,
     last: Instant,
     ticking: bool,
     /// The history as it is searched (ui/history.rs `Found`).
@@ -88,10 +91,12 @@ impl Win {
         let dt = self.last.elapsed().as_secs_f32().min(0.05);
         self.last = Instant::now();
         let mut moving = anim::approach(&mut self.solid, if self.view.pinned && !self.inside { 0.0 } else { 1.0 }, dt, 0.16);
-        if let Some((id, p, pasted)) = self.flash.take() {
-            let p = p + dt / 1.1;
-            if p < 1.0 && !anim::reduced() {
-                self.flash = Some((id, p, pasted));
+        // (the sign of what was done: a pulse and a chip, ui/signal.rs; with less motion the
+        // chip still shows, and fades)
+        if let Some((id, p, did)) = self.flash.take() {
+            let p = p + dt / crate::ui::signal::CHIP_S;
+            if p < 1.0 {
+                self.flash = Some((id, p, did));
                 moving = true;
             }
         }
@@ -249,7 +254,7 @@ fn open_at(at: Option<(f64, f64)>) {
     // (the list and the change count it is as new as, read as `reload` reads them)
     let (seen, found) = crate::ui::history::Found::snapshot();
     let view = View { entries: found.shown(), scroll: 0, selected: 0, hover: None, this: "This Mac", pinned, flash: None };
-    let mut w = Win { surface, bd, s, view, before, wheel: 0.0, seen, drag: None, solid: 1.0, inside: true, flash: None, last: Instant::now(), ticking: false, found, hidden: false };
+    let mut w = Win { surface, bd, s, view, before, wheel: 0.0, seen, drag: None, solid: 1.0, inside: true, flash: None, hold: None, last: Instant::now(), ticking: false, found, hidden: false };
     w.render();
     WIN.with(|c| *c.borrow_mut() = Some(w));
     WIN.with(|c| {
@@ -268,7 +273,9 @@ pub fn tick() {
         let Ok(mut g) = c.try_borrow_mut() else { return };
         let Some(w) = g.as_mut() else { return };
         let mut again = false;
-        if crate::history::changes() != w.seen {
+        // (not while it shows the sign of a click before it goes: the entry stays in its row
+        // under its sign, and does not jump to the top)
+        if crate::history::changes() != w.seen && w.hold.is_none() {
             w.reload();
             w.rehover();
             again = true;
@@ -691,25 +698,113 @@ fn put_and(e: Entry, paste: bool) {
         }
         w.view.pinned
     });
+    // (the quiet click of the sign that something was done, ui/signal.rs)
+    crate::sound::play(crate::sound::Sound::TextCopied);
+    let hold = Hold { paste, keys, expect, id: e.id() };
     if !pinned {
-        close(true);
-        if !paste && config::get().toasts {
-            crate::notify("Copied to the clipboard", "");
+        // The row shows the sign first, the window waiting for it; only then does it close
+        // and paste (as on Windows, win/history.rs `click_then`). With nothing to show it on,
+        // or while a capture or a recording is under way, at once.
+        let shown = super::signal::may_show() && sign(&e, if paste && keys { Did::Pasted } else { Did::Copied });
+        if shown {
+            wait_for_sign(hold);
+        } else {
+            held(hold);
         }
-    }
-    if paste && !keys && expect.is_none() && !pinned {
-        crate::notify("Copied: paste it with Cmd+V", "Skyshot could not tell where to paste it.");
+        return;
     }
     if let (true, Some(pid)) = (keys, expect) {
-        // (unpinned, the app that had the keyboard needs a moment to have it back)
-        paste_keys(if pinned { 0.03 } else { 0.15 }, pid, e.id());
+        paste_keys(0.03, pid, e.id());
     }
+}
+
+/// What the window that is not pinned still has to do once the sign of a click was seen.
+#[derive(Clone)]
+struct Hold {
+    paste: bool,
+    /// Whether Cmd+V can be sent (`can_send_keys`), to `expect`.
+    keys: bool,
+    expect: Option<i32>,
+    id: (bool, String),
+}
+
+/// The wait (`signal::HOLD_S`): the window keeps what is left to do, and takes no clicks or
+/// keys meanwhile.
+fn wait_for_sign(hold: Hold) {
+    let kept = WIN.with(|c| {
+        let mut g = c.borrow_mut();
+        let Some(w) = g.as_mut() else { return false };
+        w.hold = Some(hold.clone());
+        true
+    });
+    if !kept {
+        return held(hold);
+    }
+    super::later(crate::ui::signal::HOLD_S as f64, || {
+        let hold = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.as_mut().and_then(|w| w.hold.take())));
+        if let Some(h) = hold {
+            held(h);
+        }
+    });
+}
+
+/// After the sign: the window closes, giving the keyboard back to the app the user was typing
+/// in; for a paste, Cmd+V goes there. When it could not, the entry is on the pasteboard and a
+/// note says so.
+fn held(hold: Hold) {
+    close(true);
+    if hold.paste && !hold.keys && hold.expect.is_none() {
+        crate::notify("Copied: paste it with Cmd+V", "Skyshot could not tell where to paste it.");
+    }
+    if let (true, Some(pid)) = (hold.keys, hold.expect) {
+        // (the app that had the keyboard needs a moment to have it back)
+        paste_keys(0.15, pid, hold.id);
+    }
+}
+
+/// The row of an entry shows what was done with it (a pulse and a chip: ui/signal.rs). False
+/// when there is no such row in the window, or no window.
+fn sign(e: &Entry, did: Did) -> bool {
+    WIN.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return false };
+        let Some(w) = g.as_mut() else { return false };
+        let id = e.id();
+        if !w.view.entries.iter().any(|x| x.id() == id) {
+            return false;
+        }
+        w.flash = Some((id, 0.0, did));
+        w.last = Instant::now();
+        w.render();
+        true
+    })
+}
+
+/// (before the screen is taken) The sign of what was done goes at once: it is never in a
+/// screenshot. True when there was one.
+pub fn hush() -> bool {
+    WIN.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return false };
+        let Some(w) = g.as_mut().filter(|w| w.flash.is_some()) else { return false };
+        w.flash = None;
+        w.render();
+        true
+    })
+}
+
+/// For the live test: the sign on a row (its entry's words, how far it has come, what was
+/// done), and whether the window waits before it goes.
+pub fn test_sign() -> Option<(Option<(f32, Did)>, bool)> {
+    WIN.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|w| (w.flash.as_ref().map(|f| (f.1, f.2)), w.hold.is_some()))))
 }
 
 pub fn event(ev: Ev) {
     let act = WIN.with(|c| {
         let Ok(mut g) = c.try_borrow_mut() else { return Act::None };
         let Some(w) = g.as_mut() else { return Act::None };
+        // (showing the sign of a click before it goes: no other click or key is taken)
+        if w.hold.is_some() && matches!(ev, Ev::MouseUp(..) | Ev::RightUp(..) | Ev::MouseDown(..) | Ev::Key(_) | Ev::Wheel(..)) {
+            return Act::None;
+        }
         match ev {
             Ev::Draw(dirty) => {
                 w.surface.blit(dirty);

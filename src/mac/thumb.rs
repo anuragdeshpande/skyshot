@@ -57,6 +57,14 @@ struct Thumb {
     fly: Option<Fly>,
     /// How much of the card has grown in (0 to 1; 1 once it is there).
     grown: f32,
+    /// The sign of what was just done (ui/signal.rs): a pulse on that button, or with None on
+    /// the whole card, and since when.
+    pulse: Option<(Option<Item>, Instant)>,
+    /// A picture that came from another computer: "From <its name>" on it (`show_from`)...
+    from: Option<String>,
+    /// ...and it slides in from the screen's right edge: since when, and from how far to the
+    /// right of its place (points).
+    slide_in: Option<(Instant, f32)>,
 }
 
 /// Where the pointer is (points); a test puts it somewhere of its own instead.
@@ -132,7 +140,7 @@ fn show_of(img: Image, k: f64, label: &str, card: Card, file: Option<PathBuf>, c
     let path = fly::flight_of(from, (img.w, img.h), (wx, wy), (small.width(), small.height()), screen.scale, fly::reduced(), Some((mx, my)));
     let flying = path.and_then(|p| Fly::new(p, thumb::Sprite::new(full, small.width(), clear), screen.scale));
     let grown = if flying.is_some() { 0.0 } else { 1.0 };
-    let mut t = Thumb { surface, img, clear, k, small, bd, view: View { label: label.into(), hover: None }, s, x, y, start: Instant::now(), card, file, press: None, gesture: None, dx: 0.0, track: (Instant::now(), 0.0, 0.0), settle: None, hidden: false, enter: None, fly: flying, grown };
+    let mut t = Thumb { surface, img, clear, k, small, bd, view: View { label: label.into(), hover: None }, s, x, y, start: Instant::now(), card, file, press: None, gesture: None, dx: 0.0, track: (Instant::now(), 0.0, 0.0), settle: None, hidden: false, enter: None, fly: flying, grown, pulse: None, from: None, slide_in: None };
     t.render();
     t.surface.set_alpha(0);
     t.surface.show(false);
@@ -153,6 +161,31 @@ fn show_of(img: Image, k: f64, label: &str, card: Card, file: Option<PathBuf>, c
     });
     SHOWN.with(|n| n.set(n.get() + 1));
     super::start_timer(super::Timer::Thumb, 1.0 / 60.0);
+}
+
+/// The card of a screenshot that came from another computer of the group and is on the
+/// pasteboard now: it slides in from the screen's right edge, says where it is from, and
+/// pulses once it is in. (With less motion it is simply there.) As on Windows.
+pub fn show_from(img: Image, from: &str) {
+    // (it flies from nowhere: a capture made a moment ago is not where it comes from)
+    let _ = fly::take_from();
+    show(img, 2.0, "On the clipboard");
+    THUMB.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return };
+        let Some(t) = g.as_mut() else { return };
+        t.from = Some(thumb::from_words(from));
+        // (from just past the edge of its screen: its window's left side on that edge)
+        let screen = capture::screen_at(t.x + 1.0, t.y + 1.0);
+        let dist = screen.map(|s| (s.x + s.w - (t.x - M as f64)).max(0.0) as f32).unwrap_or(0.0);
+        t.slide_in = (!anim::reduced()).then(|| (anim::now(), dist));
+        t.render();
+    });
+}
+
+/// For the live test: the card's pulse (on which button, how long since), what it says it is
+/// from, and whether it is still sliding in.
+pub fn test_sign() -> Option<(Option<(Option<Item>, f32)>, Option<String>, bool)> {
+    THUMB.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|t| (t.pulse.map(|(o, at)| (o, anim::since(at).as_secs_f32())), t.from.clone(), t.slide_in.is_some()))))
 }
 
 pub fn is_open() -> bool {
@@ -176,6 +209,12 @@ impl Thumb {
             let feather = 12.0 * self.s;
             let r = thumb::reveal(self.grown, lw, lh, [x as f32, y as f32, self.small.width() as f32, self.small.height() as f32], feather);
             thumb::mask(&mut self.surface.buf, lw, lh, r, feather);
+        }
+        if let Some(words) = &self.from {
+            thumb::draw_from(&mut self.surface.buf, lw, lh, self.s, words);
+        }
+        if let Some((on, at)) = self.pulse {
+            thumb::draw_signal(&mut self.surface.buf, lw, lh, self.s, self.card, on, anim::since(at).as_secs_f32());
         }
         self.surface.invalidate(None);
     }
@@ -265,9 +304,35 @@ pub fn tick() {
         if t.pointer_over() || t.press.is_some() {
             t.hold();
         }
+        // (a card from another computer slides in from the screen's edge, and pulses once in)
+        let mut slid = 1.0;
+        if let Some((at, dist)) = t.slide_in {
+            let ms = anim::since(at).as_secs_f32() * 1000.0;
+            match thumb::slide_at(ms, dist, anim::reduced()) {
+                Some(d) => {
+                    t.slide(d);
+                    slid = thumb::slide_alpha(ms);
+                    t.hold();
+                }
+                None => {
+                    t.slide_in = None;
+                    t.slide(0.0);
+                    if super::signal::may_show() {
+                        t.pulse = Some((None, anim::now()));
+                    }
+                }
+            }
+        }
+        // (the frames of the pulse; once over, drawn without it)
+        if let Some((_, at)) = t.pulse {
+            if anim::since(at).as_secs_f32() >= crate::ui::signal::PULSE_S || anim::reduced() {
+                t.pulse = None;
+            }
+            t.render();
+        }
         match note::alpha_at(t.start.elapsed().as_millis(), thumb::hold_ms(t.card)) {
             Some(a) => {
-                t.surface.set_alpha((a as f32 * thumb::swipe_alpha(t.dx)).round() as u8);
+                t.surface.set_alpha((a as f32 * thumb::swipe_alpha(t.dx) * slid).round() as u8);
                 false
             }
             None => true,
@@ -499,7 +564,10 @@ fn perform(item: Item) {
             if super::pin::count() >= crate::ui::pin::MAX {
                 crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "Pin limit reached. Close a pinned picture and try again.");
-            } else if !super::pin::open_with(img, x, y, k, clear) {
+            } else if super::pin::open_with(img, x, y, k, clear) {
+                // (the card is gone: the picture it became says so)
+                super::pin::sign_newest("Pinned");
+            } else {
                 crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The picture could not be pinned.");
             }
@@ -519,9 +587,9 @@ fn perform(item: Item) {
                 // says when "Ask where to save each file" is on; cancelled there, nothing)
                 let Some(path) = output::target(false, "Screenshot", "png", 0) else { return };
                 let ok = output::encode_cut_at(&img, "png", clear, (k * 100.0).round() as u32).map(|d| super::overlay::write_beside(&path, &d)).unwrap_or(false);
+                // (the capture was counted when it was taken: saving it again from its card is
+                // no new one, as on Windows)
                 if ok {
-                    crate::config::count(crate::config::Counted::Shot);
-                    crate::sound::play(crate::sound::Sound::Shutter);
                     "Saved"
                 } else {
                     if std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(false) {
@@ -530,15 +598,25 @@ fn perform(item: Item) {
                     "Could not save"
                 }
             };
-            THUMB.with(|c| {
-                if let Some(t) = c.borrow_mut().as_mut() {
-                    t.view.label = said.into();
-                    // (what was done shows, until the pointer moves)
-                    t.view.hover = None;
-                    t.hold();
-                    t.render();
+            // (done: that button pulses and the quiet click is heard, as on Windows'
+            // `said_on`)
+            let done = matches!(said, "Copied" | "Saved");
+            let shown = THUMB.with(|c| {
+                let mut g = c.borrow_mut();
+                let Some(t) = g.as_mut() else { return false };
+                t.view.label = said.into();
+                // (what was done shows, until the pointer moves)
+                t.view.hover = None;
+                t.hold();
+                if done && super::signal::may_show() {
+                    t.pulse = Some((Some(item), anim::now()));
                 }
+                t.render();
+                true
             });
+            if shown && done {
+                crate::sound::play(crate::sound::Sound::TextCopied);
+            }
         }
     }
 }

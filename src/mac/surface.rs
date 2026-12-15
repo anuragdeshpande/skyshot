@@ -46,6 +46,8 @@ pub enum Kind {
     /// A countdown's windows while the screen is live (count.rs): 0 its shape, 1 to 4 the thin
     /// ones along the area's edges.
     Count(u8),
+    /// The chip near the corner that says text came from another computer (signal.rs).
+    Signal,
 }
 
 /// What happened in a window. Positions are in pixels of its buffer, from the top-left.

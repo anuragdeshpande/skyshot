@@ -389,6 +389,7 @@ pub fn kept_out_of_captures(window: u32) -> bool {
 /// One window, whole, wherever it lies (across screens, or under others), at `scale` pixels
 /// to the point, with the pointer in it when `cursor`. `window` is its number.
 pub fn capture_window(window: u32, scale: f64, cursor: bool) -> Option<(i32, i32, Vec<u8>)> {
+    super::signal::hush();
     to_bgra(window_image(window, scale, cursor)?)
 }
 
@@ -475,6 +476,8 @@ fn capture_points_plain(x: f64, y: f64, w: f64, h: f64) -> Option<(i32, i32, Vec
 /// cursor in screenshots" switch). Taken through a filter for that display, whose settings
 /// say whether the pointer is drawn; None when that cannot be done.
 pub fn capture_screen(screen: &Screen, cursor: bool) -> Option<(i32, i32, Vec<u8>)> {
+    // (no sign that something was done is ever in a capture: signal.rs)
+    super::signal::hush();
     let out = kept_out();
     if out.is_empty() {
         return screen_through(screen, cursor, NSArray::new());
