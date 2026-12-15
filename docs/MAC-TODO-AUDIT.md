@@ -84,3 +84,33 @@ capture:
 H06 (a reordered pinned entry glides), H08 (an arriving entry eases in), H10, H11, P06, P08, C03,
 C04, C05 and R04 (capture fallbacks: a separate verification), D01-D04, D06-D09, D13, O02-O09,
 R03, R05, R06, V13, V15, W11, W13-W16.
+
+## Second pass
+
+The rest of the audit, done on Windows and in the shared code (15 Dec 2026). Shared code that
+needs no Mac copy, only a look: the overlay's menus, marks and hover times (O03-O07), the
+countdown tests (O08, O09), the fading highlight left behind in Settings and the welcome
+(D01, D02), the history's glides (H06, H10, H11), the whole page's warning and words (R06,
+V15 drawing), the shared close glyph (V13). New shared helpers: `anim::{ARRIVE_S, RISE,
+LEAVE_S, HOVER_IN, HOVER_OUT, SWAP_S, Leave, Press, lit}`, `ui::lit::{Hot, Lit}` (also as
+`ui::panel::Hot`), `ui::pin::Lit`, `draw::close_ink`. Nothing to do for C05 and R04: the Mac
+always keeps the card and the recording control out of captures.
+
+| Id | Where | What to do |
+|---|---|---|
+| O02 | mac/overlay.rs `Action::CopyColor` (about line 1043) | Take the pointer's place as `copy_picked` does; after `close()`, `signal::chip_at(&hex, x, y)` (the quiet click with it, as Windows) instead of the note "Copied the colour". The error note stays. |
+| D03 | mac/settings.rs render (about line 79) | Replace the `dt * 16` height chase with `moving \|= ui::settings::glide_height(&mut self.view, self.s)` (on the clock, 200 ms, turns round where it is, at once with less motion). |
+| D04, W11 | mac/settings.rs (about line 76-90), mac/welcome.rs (about line 195), mac/print.rs (about line 180) | Tab slide and window rise 8 units (`anim::RISE`), not 10; the arrival over `anim::ARRIVE_S`. Draw these with `anim::ease_out`, not AppKit's easeOut. |
+| D06, D13 | mac/setup.rs, mac/update.rs | Ask for frames while `ui::setup::animating()` / `ui::update::animating()` (the switch slides, the installed check pops, a failure's words fade in); call `ui::setup::closed()` / `ui::update::closed()` when the window opens and closes. |
+| W15 | mac/print.rs, mac/trim.rs | Mouse down on an enabled button: `view.lit.press(Some(item))`; mouse up or exit: `view.lit.release()` (act on mouse up as now). Trim: set `view.animate = true` and ask for frames while `view.animating()`; Print already asks while `View::animating`. |
+| H08 | mac/history.rs `reload` (about line 158) | Replace the lines that keep the chosen entry and call `follow` with `crate::ui::history::take_entries(&mut self.view, self.found.shown())` (keeps the chosen entry and, in a scrolled list, the top one where it is; a new entry rises in). |
+| W13, W14 | mac/flyout.rs | `ui::panel::press(item_at)` on mouse down; `ui::panel::release()` on mouse up (before acting) and on mouse exit. The fades already run through `ui::panel::animating()`. |
+| D07, D08, D09, W13, W14 | mac/devices.rs | `ui::devices::press` on mouse down, `release` on mouse up and exit. After every render ask for frames while `ui::devices::animating()`, page changes from go, joined and tick included. Work out `hover` again from the stored pointer place on each draw (a row may glide under a still pointer). Always draw into the same `surface.buf`: the new page fades in over its last contents. |
+| W16, W13 | mac/pick.rs | `ui::pick::opened()` when it shows, `closed()` when it goes; frames while `ui::pick::animating()`; `press` on mouse down, `release` on mouse up and exit; clear `hover` when the pointer leaves (Enter then does nothing until an arrow key picks a row, as Windows). |
+| P06 | mac/pin.rs | Keep a `ui::pin::Lit<Item>` per pin: `step(over, hover)` before each drawing, draw with `draw_lit`, frames while `busy()`; `lit.press.down(item)` on mouse down, `lit.press.release()` on mouse up or exit. Optional: redraw only `tools_rects` from kept parts, as win/pin.rs `tools_frame`. |
+| P08 | mac/pin.rs close | An explicit close (X, double click, middle button) fades the window's alpha from where it is to 0 over 110 ms (`anim::LEAVE_S`, `ignoresMouseEvents` at once), then orders it out. At once before a capture (hush), for Mark up and with less motion. |
+| C04 | mac/thumb.rs | The same `ui::pin::Lit` with `ui::thumb::draw_lit`; redraw while `busy()`; press down and release as above (a swipe, a drag or the card going releases it). The pulse stays for success only. |
+| C03 | mac/thumb.rs, its X | Fades from its present alpha over 110 ms, taking no clicks; at once when replaced, before a capture and with less motion. |
+| R03 | mac/rec.rs (about line 834) | Draw with `recpill::render_with` and a `Look`: `swap` going 0 to 1 over `recpill::SWAP_S` after Pause/Resume (state and clock still at once), `lit` from a hover easing 90 ms in and 120 ms out and an `anim::Press` (held: firmer until let go; act on mouse up only over the button that went down). Frames while any of these moves. |
+| R05 | mac/byhand.rs (about line 509) | Once the page is put together, fade the control's window with `hand::leave(t, anim::reduced())` (160 ms, only its strength), ending it before any capture; at once after Esc and with less motion. |
+| R06 | mac/byhand.rs | Ease Done's hover 90 ms in, 120 ms out and pass it to `hand::render_with(…, says, hot)`. The warning sign and the words kept 8 units clear of Done are shared. |
