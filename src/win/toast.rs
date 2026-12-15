@@ -165,10 +165,11 @@ fn show_note(title: &str, detail: &str, trim: bool) {
         }
         // A note never shows up in a screenshot or a recording (the test switch lets a
         // screen grab see it, to check its look).
-        let kept_out = std::env::var_os("SKYSHOT_SELFTEST_TOAST").is_none() && SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0;
+        // (the test that grabs the screen to see it counts it as kept out: it is meant to be seen)
+        let kept_out = std::env::var_os("SKYSHOT_SELFTEST_TOAST").is_some() || SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0;
         // (where Windows will not keep it out, it does not show while a recording runs: it
         // would be in it)
-        if !kept_out && std::env::var_os("SKYSHOT_SELFTEST_TOAST").is_none() && !super::signal::may_show() {
+        if !kept_out && !super::signal::may_show() {
             DestroyWindow(hwnd);
             return;
         }

@@ -58,7 +58,7 @@ capture:
 
 | Id | Where |
 |---|---|
-| W01 | mac/flyout.rs close (about line 96) |
+| W01 | mac/flyout.rs close (about line 96): only when dismissed (Esc, a click beside it); a row's command closes it at once, as a capture must neither wait for it nor find it |
 | W02 | mac/history.rs `close` (about line 322) |
 | W03 | mac/settings.rs close (about line 235), and the preview (mac/setside.rs) with it when it stands out whole; half out it goes at once |
 | W04 | mac/welcome.rs close (about line 320) |
