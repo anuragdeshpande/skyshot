@@ -1722,13 +1722,12 @@ pub fn test_main() {
     }
     // (a file stands in for the clipboard: what arrives is appended to it)
     if crate::test_env("SKYSHOT_SYNC_CLIP").is_some() {
-        on_clip(|t, from| {
+        on_clip(|t, _from| {
             if let Some(f) = crate::test_env("SKYSHOT_SYNC_CLIP") {
                 if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
                     let _ = writeln!(out, "{t}");
                 }
             }
-            log(&format!("text came from {}", if from.is_empty() { "an unknown computer" } else { &from }));
             // (as a real clipboard would: the change this causes comes back to be sent, and must not go)
             log(&format!("echo sent back: {}", send_text(&t)));
         });

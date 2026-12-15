@@ -732,7 +732,11 @@ fn sign(e: &Entry, did: Did) -> bool {
         }
         w.flash = Some((id, 0.0, did));
         w.last = Instant::now();
-        w.render();
+        // (its frames: the first a moment from now)
+        if !w.ticking {
+            unsafe { SetTimer(w.hwnd, T_FRAME, 15, None) };
+            w.ticking = true;
+        }
         true
     })
 }

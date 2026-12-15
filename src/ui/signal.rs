@@ -151,8 +151,9 @@ pub fn chip_size(word: &str, s: f32) -> (f32, f32) {
 }
 
 thread_local! {
-    /// The chips drawn lately, by word and scale (each is drawn once and then only placed).
-    static CHIPS: std::cell::RefCell<Vec<(String, u32, Pixmap)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The chip drawn last, with its word and scale: drawn once, then only placed, frame
+    /// after frame (one sign shows at a time).
+    static CHIP: std::cell::RefCell<Option<(String, u32, Pixmap)>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The chip's picture at its own size: the pill with room around it for its shadow.
@@ -192,21 +193,13 @@ pub fn draw_chip_as(buf: &mut [u8], lw: i32, lh: i32, cx: f32, cy: f32, word: &s
         return;
     }
     let key = s.to_bits();
-    let made = CHIPS.with(|m| m.borrow().iter().any(|(w, k, _)| w == word && *k == key));
-    if !made {
-        let Some(pix) = chip_picture(word, s) else { return };
-        CHIPS.with(|m| {
-            let mut m = m.borrow_mut();
-            if m.len() >= 6 {
-                m.remove(0);
-            }
-            m.push((word.to_string(), key, pix));
-        });
-    }
     let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
-    CHIPS.with(|m| {
-        let m = m.borrow();
-        let Some((_, _, pix)) = m.iter().find(|(w, k, _)| w == word && *k == key) else { return };
+    CHIP.with(|m| {
+        let mut m = m.borrow_mut();
+        if !m.as_ref().is_some_and(|(w, k, _)| w == word && *k == key) {
+            *m = chip_picture(word, s).map(|pix| (word.to_string(), key, pix));
+        }
+        let Some((_, _, pix)) = m.as_ref() else { return };
         let (pw, ph) = (pix.width() as f32, pix.height() as f32);
         let cy = cy - c.rise * s;
         let (tf, quality) = if (c.scale - 1.0).abs() < 0.001 {
