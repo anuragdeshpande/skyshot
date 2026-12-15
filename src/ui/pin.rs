@@ -394,9 +394,9 @@ pub fn draw_with(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, v: 
 /// The sign that something was done with the pinned picture (Copy; and a picture that was
 /// just pinned from the card): the whole picture pulses and a chip with `word` stands in its
 /// middle, `t` seconds after the click (ui/signal.rs). Drawn over what `draw_with` drew, into
-/// the same buffer: the picture is pw x ph pixels, `M` units in.
-/// (the Mac's pin does not call it yet: docs/FEATURES.md)
-#[allow(clippy::too_many_arguments, dead_code)]
+/// the same buffer: the picture is pw x ph pixels, `M` units in. Both pins call it
+/// (win/pin.rs and mac/pin.rs `sign_frame`).
+#[allow(clippy::too_many_arguments)]
 pub fn draw_signal(buf: &mut [u8], lw: i32, lh: i32, s: f32, pw: i32, ph: i32, word: &str, t: f32) {
     let o = (M * s).round();
     let (w, h) = (pw as f32, ph as f32);

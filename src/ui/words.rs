@@ -88,9 +88,10 @@ impl Words {
         }
     }
 
-    /// The word at a point (with a little room around it).
-    pub fn at(&self, x: f32, y: f32, room: f32) -> Option<usize> {
-        self.list.iter().position(|w| x >= w.x - room && x < w.x + w.w + room && y >= w.y - room && y < w.y + w.h + room)
+    /// Whether any word meets the rectangle from (l, t) to (r, b) (with a little room around
+    /// each word): what a drag from one corner to the other went over.
+    pub fn meets(&self, l: f32, t: f32, r: f32, b: f32, room: f32) -> bool {
+        self.list.iter().any(|w| l < w.x + w.w + room && r >= w.x - room && t < w.y + w.h + room && b >= w.y - room)
     }
 
     /// The word nearest to a point: on the line nearest to it, the word nearest along the line.
@@ -124,8 +125,13 @@ mod tests {
         assert_eq!(words.all(), "Meeting moved\ncargo build --release");
         assert_eq!(words.text(1, 2), "moved\ncargo");
         assert_eq!(words.text(3, 3), "build");
-        assert_eq!(words.at(85.0, 20.0, 2.0), Some(1));
-        assert_eq!(words.at(300.0, 300.0, 2.0), None);
+        // (a drag over the first line meets it; one in the room between the lines, or below
+        // everything, meets nothing)
+        assert!(words.meets(0.0, 15.0, 500.0, 16.0, 2.0));
+        assert!(words.meets(85.0, 0.0, 86.0, 100.0, 0.0));
+        assert!(!words.meets(75.0, 0.0, 76.0, 100.0, 0.0));
+        assert!(!words.meets(0.0, 34.0, 500.0, 46.0, 2.0));
+        assert!(!words.meets(0.0, 100.0, 500.0, 300.0, 2.0));
         // far to the right of the first line: its last word; below everything: the last line
         assert_eq!(words.nearest(500.0, 15.0), Some(1));
         assert_eq!(words.nearest(0.0, 400.0), Some(2));

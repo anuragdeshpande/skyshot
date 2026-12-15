@@ -2087,14 +2087,32 @@ fn no_words_leave_the_overlay_as_it_is() {
 }
 
 #[test]
-fn with_words_read_the_toolbar_has_only_copy_and_close() {
+fn with_words_read_there_is_no_toolbar_nor_ring() {
     let mut o = ov();
     make(&mut o, Tool::Arrow, 0);
     assert!(o.set_words(words()));
-    let bar = o.layout().unwrap();
-    assert!(bar.items.len() == 2 && bar.items[0].0 == Btn::Copy && bar.items[1].0 == Btn::Close);
+    assert!(o.layout().is_none(), "no toolbar: a drag over the words copies them");
     assert!(o.row_layout().is_none() && o.tool == Tool::None);
     frame(&o);
+    // (the label says what to do)
+    assert_eq!(o.label_rect(SEL).1, "Drag over the text to copy it · Enter copies all");
+    // (opened to copy text: no toolbar before the words, nor after them)
+    let mut o = ov();
+    o.text = true;
+    assert!(o.layout().is_none());
+    o.set_words(words());
+    assert!(o.layout().is_none());
+    // (with a ring: it goes once the words are read, and does not come back for a drag)
+    for kind in [radial::Kind::One, radial::Kind::Two] {
+        let mut o = ring_ov(kind);
+        assert!(o.ring_live());
+        o.set_words(words());
+        assert!(!o.ring_live() && o.layout().is_none());
+        assert!(drag(&mut o, (SEL.l + 170, SEL.t + 70), (SEL.l + 330, SEL.t + 72)) == Action::TextPicked);
+        assert_eq!(o.picked, "reads these");
+        assert!(!o.ring_live());
+        frame(&o);
+    }
 }
 
 #[test]
@@ -2106,22 +2124,52 @@ fn enter_copies_all_the_words_when_none_is_picked() {
 }
 
 #[test]
-fn a_drag_over_words_picks_them_and_copy_takes_only_those() {
+fn letting_go_of_a_drag_over_words_copies_only_those_at_once() {
     let mut o = ov();
     o.set_words(words());
-    drag(&mut o, (SEL.l + 170, SEL.t + 70), (SEL.l + 330, SEL.t + 72));
+    // (while the mouse is down they show as picked)
+    o.mouse_move(SEL.l + 170, SEL.t + 70);
+    o.lbutton_down(SEL.l + 170, SEL.t + 70);
+    o.mouse_move(SEL.l + 330, SEL.t + 72);
     assert_eq!(o.pick, Some((1, 2)));
     frame(&o);
-    assert!(press(&mut o, Btn::Copy) == Action::TextPicked);
+    assert!(o.lbutton_up(SEL.l + 330, SEL.t + 72) == Action::TextPicked);
     assert_eq!(o.picked, "reads these");
+    // (from the margin before the first word to past the last: all of them)
+    let mut o = ov();
+    o.set_words(words());
+    assert!(drag(&mut o, (SEL.l + 10, SEL.t + 64), (SEL.l + 600, SEL.t + 80)) == Action::TextPicked);
+    assert_eq!(o.picked, "Skyshot reads these words");
 }
 
 #[test]
-fn ctrl_a_picks_every_word_and_esc_gives_the_words_up() {
+fn a_plain_click_or_a_drag_over_no_word_does_nothing() {
+    let mut o = ov();
+    o.set_words(words());
+    // (a click on a word, and one beside every word)
+    for at in [(SEL.l + 200, SEL.t + 70), (SEL.l + 300, SEL.t + 300)] {
+        assert!(click(&mut o, at.0, at.1) == Action::None);
+        assert!(o.pick.is_none() && o.words.is_some() && o.picked.is_empty());
+    }
+    // (a drag below the words, and one above them: inside the area, over no word)
+    for (a, b) in [((SEL.l + 40, SEL.t + 200), (SEL.l + 500, SEL.t + 260)), ((SEL.l + 40, SEL.t + 10), (SEL.l + 500, SEL.t + 40))] {
+        assert!(drag(&mut o, a, b) == Action::None);
+        assert!(o.pick.is_none() && o.words.is_some() && o.picked.is_empty());
+    }
+    frame(&o);
+}
+
+#[test]
+fn ctrl_a_picks_every_word_ctrl_c_copies_and_esc_gives_the_words_up() {
+    let mut o = ov();
+    o.set_words(words());
+    assert!(ctrl(&mut o, b'A') == Action::None);
+    assert_eq!(o.pick, Some((0, 3)));
+    assert!(ctrl(&mut o, b'C') == Action::TextPicked);
+    assert_eq!(o.picked, "Skyshot reads these words");
     let mut o = ov();
     o.set_words(words());
     ctrl(&mut o, b'A');
-    assert_eq!(o.pick, Some((0, 3)));
     assert!(o.key_down(Key::Esc, false, false) == Action::None);
     assert!(o.words.is_none() && o.sel == Some(SEL));
 }
@@ -2908,11 +2956,10 @@ fn the_size_of_a_mark_is_the_setting_that_made_it() {
 fn the_menus_copy_copies_the_words_when_words_are_read() {
     let mut o = ov();
     o.set_words(words());
-    drag(&mut o, (SEL.l + 290, SEL.t + 70), (SEL.l + 330, SEL.t + 72));
     o.rbutton_up(700, 400);
     let r = o.menu_layout().unwrap().1.into_iter().find(|(m, _)| *m == Mi::Copy).unwrap().1;
     assert!(click(&mut o, (r.l + r.r) / 2, (r.t + r.b) / 2) == Action::TextPicked);
-    assert_eq!(o.picked, "these");
+    assert_eq!(o.picked, "Skyshot reads these words");
 }
 
 #[test]

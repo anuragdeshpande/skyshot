@@ -1273,8 +1273,8 @@ fn ocr_wait(gen: u64) {
     }
 }
 
-/// Copies the words picked (all of them when none were), closes the overlay and says how the
-/// text begins.
+/// Copies the words picked (all of them when none were) and closes the overlay; the quiet
+/// click and a chip "Copied" by the pointer say it was done (no note), as on Windows.
 fn copy_picked() {
     let Some(t) = OV.with(|o| o.borrow().as_ref().map(|h| h.ov.picked.clone())).filter(|t| !t.is_empty()) else { return };
     // (a test writes the text to a file and leaves the clipboard alone)
@@ -1290,11 +1290,13 @@ fn copy_picked() {
         return;
     }
     remember_shot();
-    close();
+    // (where the mouse is, in points on the screen: the chip stands there once the overlay is
+    // gone)
+    let at = close().map(|h| (h.screen.x + h.ov.mouse.0 as f64 / h.screen.scale, h.screen.y + h.ov.mouse.1 as f64 / h.screen.scale));
     crate::sound::play(crate::sound::Sound::TextCopied);
-    let first: String = t.lines().next().unwrap_or("").chars().take(46).collect();
-    let more = t.chars().count() > first.chars().count();
-    crate::notify("Copied the text", &format!("{}{}", first, if more { "…" } else { "" }));
+    if let Some((x, y)) = at {
+        super::signal::chip_at("Copied", x, y);
+    }
 }
 
 /// What is selected, without the marks (the screen as it was), as a picture.
@@ -1810,30 +1812,33 @@ pub fn test_words() -> usize {
     OV.with(|o| o.borrow().as_ref().and_then(|h| h.ov.words.as_ref().map(|(w, _)| w.list.len())).unwrap_or(0))
 }
 
-/// For the tests: the first two words picked with the mouse (`pick`), then what Enter asks for
-/// done (Copy).
+/// For the tests: the first two words dragged over with the mouse (`pick`: letting go copies
+/// them), or Enter (all of them); what that asks for is then done (Copy).
 pub fn test_pick_and_copy(pick: bool) {
     let act = OV.with(|o| {
         let Ok(mut g) = o.try_borrow_mut() else { return Action::None };
         let Some(h) = g.as_mut() else { return Action::None };
-        if pick {
-            let at = h.ov.words.as_ref().and_then(|(w, (ox, oy))| {
-                let a = w.list.first()?;
-                let b = w.list.get(1).unwrap_or(a);
-                let mid = |x: &crate::ui::words::Word| (ox + (x.x + x.w / 2.0) as i32, oy + (x.y + x.h / 2.0) as i32);
-                Some((mid(a), mid(b)))
-            });
-            if let Some(((ax, ay), (bx, by))) = at {
+        // (a drag over them copies them as it is let go)
+        let at = h.ov.words.as_ref().filter(|_| pick).and_then(|(w, (ox, oy))| {
+            let a = w.list.first()?;
+            let b = w.list.get(1).unwrap_or(a);
+            let mid = |x: &crate::ui::words::Word| (ox + (x.x + x.w / 2.0) as i32, oy + (x.y + x.h / 2.0) as i32);
+            Some((mid(a), mid(b)))
+        });
+        let a = match at {
+            Some(((ax, ay), (bx, by))) => {
+                h.ov.mouse_move(ax, ay);
                 h.ov.lbutton_down(ax, ay);
+                h.ov.mouse_move((ax + bx) / 2, (ay + by) / 2 + 6);
                 h.ov.mouse_move(bx, by);
-                let _ = h.ov.lbutton_up(bx, by);
+                h.ov.lbutton_up(bx, by)
             }
-        }
-        let a = h.ov.key_down(crate::ui::overlay::Key::Enter, false, false);
+            None => h.ov.key_down(crate::ui::overlay::Key::Enter, false, false),
+        };
         h.invalidate();
         a
     });
-    super::log(&format!("ocr test: Enter asked for TextPicked: {}", act == Action::TextPicked));
+    super::log(&format!("ocr test: {} asked for TextPicked: {}", if pick { "letting go of the drag" } else { "Enter" }, act == Action::TextPicked));
     perform(act);
 }
 

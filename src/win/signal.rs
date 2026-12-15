@@ -1,6 +1,7 @@
 //! The sign that something was done (ui/signal.rs: a pulse, a chip with a word, the quiet
-//! click) on Windows: when it may show, how it goes before the screen is taken, and the small
-//! chip near the corner that says text came from another computer of the group.
+//! click) on Windows: when it may show, how it goes before the screen is taken, the small
+//! chip near the corner that says text came from another computer of the group, and the chip
+//! by the pointer that says Copy text copied the words (`chip_at`).
 //!
 //! It is never in a screenshot or a recording: none is shown while a capture or a recording
 //! is under way (`may_show`), every one still showing goes before the screen is taken
@@ -70,13 +71,42 @@ pub fn chip_near_corner(word: &str) {
         let mut at: POINT = zeroed();
         GetCursorPos(&mut at);
         let s = crate::scale_at(at.x, at.y);
-        let mut mi: MONITORINFO = zeroed();
-        mi.cbSize = size_of::<MONITORINFO>() as u32;
-        GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mut mi);
-        let wa = mi.rcWork;
+        let wa = work_area(at);
         let (cw, _) = signal::chip_size(word, s);
         let edge = crate::ui::thumb::EDGE * s;
         let (cx, cy) = (wa.right as f32 - edge - cw * s / 2.0, wa.bottom as f32 - edge - CHIP_H * s / 2.0);
+        show_chip(word, cx, cy, s);
+    }
+}
+
+/// Shows a chip with `word` ("Copied") for something done at (x, y) on the screen, in
+/// pixels: just above that point (`signal::chip_above`), on its screen. As the chip near the
+/// corner, it shows and fades by itself, takes no clicks and is never in a capture.
+pub fn chip_at(word: &str, x: i32, y: i32) {
+    close_chip();
+    if !may_show() {
+        return;
+    }
+    let s = crate::scale_at(x, y);
+    let wa = work_area(POINT { x, y });
+    let area = [wa.left as f32, wa.top as f32, (wa.right - wa.left) as f32, (wa.bottom - wa.top) as f32];
+    let (cx, cy) = signal::chip_above(word, x as f32, y as f32, area, s);
+    show_chip(word, cx, cy, s);
+}
+
+/// The work area (the screen without the taskbar) of the screen a point is on.
+fn work_area(at: POINT) -> RECT {
+    unsafe {
+        let mut mi: MONITORINFO = zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mut mi);
+        mi.rcWork
+    }
+}
+
+/// The chip's window, its middle at (cx, cy) on the screen in pixels, at scale `s`.
+fn show_chip(word: &str, cx: f32, cy: f32, s: f32) {
+    unsafe {
         let [bx, by, bw, bh] = signal::chip_bounds(word, cx, cy, s);
         let (x, y, w, h) = (bx.floor() as i32, by.floor() as i32, bw.ceil() as i32 + 2, bh.ceil() as i32 + 2);
         let hinst = GetModuleHandleW(null_mut());

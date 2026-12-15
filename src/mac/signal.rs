@@ -57,15 +57,35 @@ pub fn chip_near_corner(word: &str) {
     }
     let (mx, my) = capture::mouse();
     let Some(screen) = capture::screen_at(mx, my) else { return };
-    let s = screen.scale as f32;
     let (vx, vy, vw, vh) = screen.visible;
     let (cw, _) = signal::chip_size(word, 1.0);
     let edge = crate::ui::thumb::EDGE as f64;
     // (the chip's middle, in points on the screen)
     let (cx, cy) = (vx + vw - edge - cw as f64 / 2.0, vy + vh - edge - CHIP_H as f64 / 2.0);
+    show_chip(word, cx, cy, screen.scale);
+}
+
+/// Shows a chip with `word` ("Copied") for something done at (x, y) on the screen, in points:
+/// just above that point (`signal::chip_above`), on its screen. As on Windows
+/// (win/signal.rs `chip_at`): it shows and fades by itself, takes no clicks and is never in a
+/// capture.
+pub fn chip_at(word: &str, x: f64, y: f64) {
+    close_chip();
+    if !may_show() {
+        return;
+    }
+    let Some(screen) = capture::screen_at(x, y) else { return };
+    let (vx, vy, vw, vh) = screen.visible;
+    let (cx, cy) = signal::chip_above(word, x as f32, y as f32, [vx as f32, vy as f32, vw as f32, vh as f32], 1.0);
+    show_chip(word, cx as f64, cy as f64, screen.scale);
+}
+
+/// The chip's window, its middle at (cx, cy) on the screen in points, on a screen of `scale`.
+fn show_chip(word: &str, cx: f64, cy: f64, scale: f64) {
+    let s = scale as f32;
     let [bx, by, bw, bh] = signal::chip_bounds(word, cx as f32, cy as f32, 1.0);
     let (x, y, w, h) = ((bx as f64).floor(), (by as f64).floor(), (bw as f64).ceil() + 2.0, (bh as f64).ceil() + 2.0);
-    let Some(surface) = Surface::new_styled(Kind::Signal, x, y, w, h, screen.scale, LEVEL_FLOAT, false, false, NONACTIVATING) else { return };
+    let Some(surface) = Surface::new_styled(Kind::Signal, x, y, w, h, scale, LEVEL_FLOAT, false, false, NONACTIVATING) else { return };
     surface.click_through();
     surface.hide_from_capture();
     if !super::fly::kept_out(&surface) {

@@ -221,9 +221,51 @@ pub fn chip_bounds(word: &str, cx: f32, cy: f32, s: f32) -> [f32; 4] {
     [cx - w / 2.0, cy - h / 2.0 - RISE * s, w, h + RISE * s]
 }
 
+/// Where the chip of `word` stands for something done at a point (px, py), such as the
+/// mouse let go over the words of Copy text: its middle `ABOVE` units above the point, so
+/// that the pointer does not cover it, and kept inside `area` ([x, y, w, h], the screen's
+/// part for windows), below the point where there is no room above. In pixels at scale `s`
+/// (a Mac passes points and 1).
+pub fn chip_above(word: &str, px: f32, py: f32, area: [f32; 4], s: f32) -> (f32, f32) {
+    let (cw, ch) = chip_size(word, s);
+    let (hw, hh) = ((cw / 2.0 + 4.0) * s, (ch / 2.0 + 4.0) * s);
+    let [ax, ay, aw, ah] = area;
+    let cx = px.clamp(ax + hw, (ax + aw - hw).max(ax + hw));
+    let up = py - ABOVE * s;
+    let cy = if up - hh >= ay { up } else { py + ABOVE * s };
+    (cx, cy.clamp(ay + hh, (ay + ah - hh).max(ay + hh)))
+}
+
+/// How far above the point it is about the chip of `chip_above` stands, in units.
+pub const ABOVE: f32 = 30.0;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_chip_for_a_point_stands_above_it_and_on_the_screen() {
+        let area = [0.0, 0.0, 1920.0, 1080.0];
+        for s in [1.0f32, 1.5, 2.0] {
+            // (in the open: right above the point, clear of the pointer)
+            let (cx, cy) = chip_above("Copied", 800.0, 500.0, area, s);
+            assert_eq!(cx, 800.0);
+            assert_eq!(cy, 500.0 - ABOVE * s);
+            assert!(500.0 - cy > (CHIP_H / 2.0) * s, "the pointer does not cover it");
+            // (at the top of the screen: below the point instead)
+            let (_, cy) = chip_above("Copied", 800.0, 10.0, area, s);
+            assert!(cy > 10.0);
+            // (at the sides: whole on the screen)
+            let (cw, _) = chip_size("Copied", s);
+            let (cx, _) = chip_above("Copied", 2.0, 500.0, area, s);
+            assert!(cx - cw * s / 2.0 >= 0.0);
+            let (cx, _) = chip_above("Copied", 1919.0, 500.0, area, s);
+            assert!(cx + cw * s / 2.0 <= 1920.0);
+        }
+        // (a screen that does not begin at 0: a second one on the left, at 100 %)
+        let (cx, cy) = chip_above("Copied", -1910.0, 300.0, [-1920.0, 0.0, 1920.0, 1080.0], 1.0);
+        assert!(cx > -1920.0 + 30.0 && cy == 300.0 - ABOVE);
+    }
 
     #[test]
     fn the_pulse_widens_outward_and_fades_in_about_420_ms() {
