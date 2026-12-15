@@ -558,6 +558,7 @@ pub struct Flight {
 /// on the card. None when there is none: the area is not known, less motion is asked for
 /// (`reduced`: the card only fades in), or the card does not show the whole picture (a tall
 /// page shows its top).
+#[cfg_attr(windows, allow(dead_code))]
 pub fn flight(area: Option<[f32; 4]>, img: (u32, u32), to: [f32; 4], reduced: bool) -> Option<Flight> {
     flight_at(area, img, to, reduced, None)
 }
