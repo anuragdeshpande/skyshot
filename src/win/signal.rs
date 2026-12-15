@@ -33,6 +33,8 @@ pub fn hush() {
     let mut any = super::history::hush();
     any |= super::pin::hush();
     any |= close_chip();
+    // (a note is kept out of captures by Windows; where it is not, it goes too)
+    any |= super::toast::hush();
     if any {
         unsafe {
             windows_sys::Win32::Graphics::Dwm::DwmFlush();
