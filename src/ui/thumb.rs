@@ -576,7 +576,7 @@ pub const POINTER_BOX: [f32; 2] = [360.0, 240.0];
 /// scale there): a large area's picture sets off from the pointer (`FROM_POINTER`).
 pub fn flight_at(area: Option<[f32; 4]>, img: (u32, u32), to: [f32; 4], reduced: bool, pointer: Option<([f32; 2], f32)>) -> Option<Flight> {
     let area = match (area, pointer) {
-        (Some(a), Some((p, s))) if a[2] * a[3] > FROM_POINTER * s * s => Some(at_pointer(img, p, s)),
+        (Some(a), Some((p, s))) if a[2] * a[3] > FROM_POINTER * s * s => Some(at_pointer(a, img, p, s)),
         (a, _) => a,
     };
     let [ax, ay, aw, ah] = area?;
@@ -596,13 +596,18 @@ pub fn flight_at(area: Option<[f32; 4]>, img: (u32, u32), to: [f32; 4], reduced:
     Some(Flight { from: [ax + (aw - w) / 2.0, ay + (ah - h) / 2.0, w, h], to })
 }
 
-/// Where a large area's picture sets off: in its own shape, no larger than `POINTER_BOX`, its
-/// middle on the pointer `p` (screen pixels, at scale `s`).
-fn at_pointer(img: (u32, u32), p: [f32; 2], s: f32) -> [f32; 4] {
+/// Where a large area's picture sets off: in its own shape, no larger than `POINTER_BOX`, on
+/// the part of the area nearest the pointer `p` (screen pixels, at scale `s`): its middle on
+/// the pointer when that is well inside, else as near it as the area allows. One rule for
+/// every capture: the picture always leaves from its own place (owner's choice, 15 Dec 2026).
+fn at_pointer(area: [f32; 4], img: (u32, u32), p: [f32; 2], s: f32) -> [f32; 4] {
     let (iw, ih) = (img.0.max(1) as f32, img.1.max(1) as f32);
     let k = (POINTER_BOX[0] * s / iw).min(POINTER_BOX[1] * s / ih).min(1.0);
     let (w, h) = (iw * k, ih * k);
-    [p[0] - w / 2.0, p[1] - h / 2.0, w, h]
+    let [ax, ay, aw, ah] = area;
+    let near = |v: f32, lo: f32, len: f32, size: f32| if len > size { v.clamp(lo + size / 2.0, lo + len - size / 2.0) } else { lo + len / 2.0 };
+    let (cx, cy) = (near(p[0], ax, aw, w), near(p[1], ay, ah, h));
+    [cx - w / 2.0, cy - h / 2.0, w, h]
 }
 
 /// How far the flight has come at `t` (0 to 1): it starts from rest, is fastest early and
@@ -1184,6 +1189,10 @@ mod tests {
             assert!(f.from[2] <= POINTER_BOX[0] * s + 0.01 && f.from[3] <= POINTER_BOX[1] * s + 0.01, "{s}: {:?}", f.from);
             assert!((f.from[0] + f.from[2] / 2.0 - 1900.0).abs() < 0.01 && (f.from[1] + f.from[3] / 2.0 - 600.0).abs() < 0.01);
             assert!((f.from[2] / f.from[3] - 1382.0 / 1502.0).abs() < 0.001);
+            // the pointer outside the area (Copy on the toolbar below it): it leaves from the
+            // area's edge nearest the pointer, never from over the toolbar
+            let f = flight_at(Some([1229.0, -51.0, 1382.0, 1502.0]), big, [2214.0, 1152.0, w as f32, h as f32], false, Some(([1900.0, 1500.0], s))).unwrap();
+            assert!((f.from[1] + f.from[3] - 1451.0).abs() < 0.01 && (f.from[0] + f.from[2] / 2.0 - 1900.0).abs() < 0.01, "{s}: {:?}", f.from);
             let small = flight_at(Some([100.0, 100.0, 300.0 * s, 200.0 * s]), (300, 200), lands((300, 200), s, 1500.0, 700.0), false, Some(([900.0, 900.0], s))).unwrap();
             assert_eq!((small.from[0], small.from[1]), (100.0, 100.0));
         }
