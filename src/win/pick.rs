@@ -29,6 +29,10 @@ struct Pick {
     then: Option<Box<dyn FnOnce(usize)>>,
 }
 
+/// Frames while the tile under the pointer moves (`pick::animating`).
+const T_FRAME: usize = 2;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
 thread_local! {
     static PICK: RefCell<Option<Pick>> = const { RefCell::new(None) };
 }
@@ -39,6 +43,14 @@ impl Pick {
         pick::draw(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref());
         let (a, dy) = self.fade.step(self.hwnd, self.s);
         self.layer.present(self.hwnd, self.pos.0, self.pos.1 + dy, a);
+        // (frames while the tile glides or fades, or a press eases back)
+        unsafe {
+            if pick::animating() {
+                SetTimer(self.hwnd, T_FRAME, 15, None);
+            } else {
+                KillTimer(self.hwnd, T_FRAME);
+            }
+        }
     }
 }
 
@@ -49,6 +61,7 @@ pub fn is_open() -> bool {
 
 pub fn close() {
     if let Some(t) = PICK.with(|t| t.try_borrow_mut().ok().and_then(|mut g| g.take())) {
+        pick::closed();
         unsafe {
             DestroyWindow(t.hwnd);
         }
@@ -94,6 +107,7 @@ pub fn open(title: &str, rows: &[String], marks: &[bool], then: impl FnOnce(usiz
             DestroyWindow(hwnd);
             return;
         };
+        pick::opened();
         let mut p = Pick { hwnd, layer, bd, s, pos: (x, y), view, then: Some(Box::new(then)), fade: super::fade::Fade::new() };
         p.render();
         PICK.with(|c| *c.borrow_mut() = Some(p));
@@ -115,7 +129,7 @@ fn pick_row(i: usize) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let (mx, my) = ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
     match msg {
-        WM_TIMER if wp == super::fade::T_FADE => {
+        WM_TIMER if wp == super::fade::T_FADE || wp == T_FRAME => {
             PICK.with(|c| {
                 if let Ok(mut g) = c.try_borrow_mut() {
                     if let Some(p) = g.as_mut().filter(|p| p.hwnd == hwnd) {
@@ -129,6 +143,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             PICK.with(|c| {
                 if let Ok(mut g) = c.try_borrow_mut() {
                     if let Some(p) = g.as_mut().filter(|p| p.hwnd == hwnd) {
+                        // (told when the pointer leaves: its tile then fades)
+                        let mut t: TRACKMOUSEEVENT = zeroed();
+                        t.cbSize = size_of::<TRACKMOUSEEVENT>() as u32;
+                        t.dwFlags = TME_LEAVE;
+                        t.hwndTrack = hwnd;
+                        TrackMouseEvent(&mut t);
                         let h = p.view.row_at(mx as f32 / p.s - M, my as f32 / p.s - M);
                         if h != p.view.hover {
                             p.view.hover = h;
@@ -139,7 +159,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             });
             return 0;
         }
+        // A row held down shows so at once; it is picked when let go, as before.
+        WM_LBUTTONDOWN | WM_MOUSELEAVE => {
+            PICK.with(|c| {
+                if let Ok(mut g) = c.try_borrow_mut() {
+                    if let Some(p) = g.as_mut().filter(|p| p.hwnd == hwnd) {
+                        if msg == WM_LBUTTONDOWN {
+                            pick::press(p.view.row_at(mx as f32 / p.s - M, my as f32 / p.s - M));
+                        } else {
+                            pick::release();
+                            p.view.hover = None;
+                        }
+                        p.render();
+                    }
+                }
+            });
+            return 0;
+        }
         WM_LBUTTONUP => {
+            pick::release();
             let row = PICK.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().filter(|p| p.hwnd == hwnd).and_then(|p| p.view.row_at(mx as f32 / p.s - M, my as f32 / p.s - M))));
             if let Some(i) = row {
                 pick_row(i);
