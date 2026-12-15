@@ -15,7 +15,33 @@ pub fn set_reduced(on: bool) {
 }
 
 pub fn reduced() -> bool {
+    #[cfg(test)]
+    if let Some(r) = TEST_REDUCED.with(|c| c.get()) {
+        return r;
+    }
     REDUCED.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own clock (`test_clock`) and its own wish for less motion (`test_reduced`): on
+    /// its thread only, so that tests running beside it keep the real clock and full motion.
+    static TEST_US: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static TEST_REDUCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// For a test: the clock of this thread stands at `us` microseconds from a fixed start until set
+/// again (`None`: the real clock). Other threads, other tests, are not touched.
+#[cfg(test)]
+pub fn test_clock(us: Option<u64>) {
+    FILM_BASE.get_or_init(std::time::Instant::now);
+    TEST_US.with(|c| c.set(us));
+}
+
+/// For a test: less motion on this thread only (`None`: as the system says).
+#[cfg(test)]
+pub fn test_reduced(on: Option<bool>) {
+    TEST_REDUCED.with(|c| c.set(on));
 }
 
 /// The film's clock (`set_film_time`): microseconds from `FILM_BASE`, or `u64::MAX` while the
@@ -27,6 +53,10 @@ static FILM_BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock:
 /// time of the frame being drawn, so that each frame is exactly what the eye would see at that
 /// moment however long drawing it took, and motion in the film is never uneven.
 pub fn now() -> std::time::Instant {
+    #[cfg(test)]
+    if let Some(us) = TEST_US.with(|c| c.get()) {
+        return *FILM_BASE.get_or_init(std::time::Instant::now) + std::time::Duration::from_micros(us);
+    }
     match FILM_US.load(Ordering::Acquire) {
         u64::MAX => std::time::Instant::now(),
         us => *FILM_BASE.get_or_init(std::time::Instant::now) + std::time::Duration::from_micros(us),
@@ -160,5 +190,206 @@ impl Glide {
 
     pub fn busy(&self) -> bool {
         self.from != self.to && crate::ui::anim::since(self.since).as_secs_f32() < self.time
+    }
+}
+
+// ---------------------------------------------------------------- the shared timings
+
+/// A window arriving: it fades in over this and rises `RISE` units (docs/DESIGN.md, "Motion").
+pub const ARRIVE_S: f32 = 0.16;
+/// How far a window, a tab's content or a page travels as it arrives (design units).
+pub const RISE: f32 = 8.0;
+/// A window the user closes goes in this.
+pub const LEAVE_S: f32 = 0.11;
+/// A highlight under the pointer fades in over this ...
+pub const HOVER_IN: f32 = 0.09;
+/// ... and out over this, once the pointer has left it.
+pub const HOVER_OUT: f32 = 0.12;
+/// Content that changes in place (a tab, a page) cross-fades over this.
+pub const SWAP_S: f32 = 0.18;
+
+/// The highlight of what the pointer just left: rather than go out in one frame it fades to
+/// nothing over `HOVER_OUT` from as lit as it was, while the new one fades in (each surface's own
+/// `hover_a`). Kept by the shared drawing, so that every host gets it without a line of its own:
+/// the drawing tells it each frame what is lit (`track`), asks how lit a thing still is (`of`)
+/// and keeps asking for frames while `busy`. With less motion it is gone at once.
+#[derive(Clone, Copy)]
+pub struct Leave<T: Copy + PartialEq> {
+    hot: Option<T>,
+    hot_a: f32,
+    left: Option<(T, f32, std::time::Instant)>,
+}
+
+impl<T: Copy + PartialEq> Leave<T> {
+    pub const fn new() -> Leave<T> {
+        Leave { hot: None, hot_a: 0.0, left: None }
+    }
+
+    /// What is lit at this frame, and how much (0 to 1).
+    pub fn track(&mut self, hot: Option<T>, a: f32) {
+        if hot != self.hot {
+            if let Some(was) = self.hot {
+                if !reduced() && self.hot_a > 0.01 {
+                    self.left = Some((was, self.hot_a, now()));
+                }
+            }
+            // (what comes back under the pointer takes over from its own fading)
+            if self.left.is_some_and(|(l, ..)| Some(l) == hot) {
+                self.left = None;
+            }
+        }
+        self.hot = hot;
+        self.hot_a = a;
+    }
+
+    /// How lit `item` still is as the pointer leaves it: 0 for anything else.
+    pub fn of(&self, item: T) -> f32 {
+        match self.left {
+            Some((l, from, at)) if l == item => self.left_a(from, at),
+            _ => 0.0,
+        }
+    }
+
+    /// The thing being left and how lit it still is, if any.
+    pub fn leaving(&self) -> Option<(T, f32)> {
+        self.left.map(|(l, from, at)| (l, self.left_a(from, at))).filter(|(_, a)| *a > 0.0)
+    }
+
+    fn left_a(&self, from: f32, at: std::time::Instant) -> f32 {
+        if reduced() {
+            return 0.0;
+        }
+        let t = since(at).as_secs_f32() / HOVER_OUT;
+        if t >= 1.0 { 0.0 } else { from * (1.0 - t) }
+    }
+
+    /// Still fading.
+    pub fn busy(&self) -> bool {
+        self.leaving().is_some()
+    }
+
+    /// Forgets it all (a window that opens again, a page that changes).
+    pub fn clear(&mut self) {
+        *self = Leave::new();
+    }
+}
+
+/// A button held down: it shows at once (a firmer tile under it) and, let go, eases back to its
+/// hover over `HOVER_IN`. Its amount is 0 to 1; a host keeps one per window.
+#[derive(Clone, Copy)]
+pub struct Press<T: Copy + PartialEq> {
+    item: Option<T>,
+    up: Option<(T, std::time::Instant)>,
+}
+
+impl<T: Copy + PartialEq> Press<T> {
+    pub const fn new() -> Press<T> {
+        Press { item: None, up: None }
+    }
+
+    /// The button goes down (None: nothing pressable under the pointer).
+    pub fn down(&mut self, item: Option<T>) {
+        self.item = item;
+        self.up = None;
+    }
+
+    /// Let go (or the press is given up): it eases back.
+    pub fn release(&mut self) {
+        if let Some(i) = self.item.take() {
+            if !reduced() {
+                self.up = Some((i, now()));
+            }
+        }
+    }
+
+    /// What is held down now, if anything.
+    pub fn held(&self) -> Option<T> {
+        self.item
+    }
+
+    /// How pressed `item` looks, 0 to 1.
+    pub fn of(&self, item: T) -> f32 {
+        if self.item == Some(item) {
+            return 1.0;
+        }
+        match self.up {
+            Some((i, at)) if i == item && !reduced() => (1.0 - since(at).as_secs_f32() / HOVER_IN).max(0.0),
+            _ => 0.0,
+        }
+    }
+
+    /// Still easing back.
+    pub fn busy(&self) -> bool {
+        self.up.is_some_and(|(i, _)| self.of(i) > 0.0)
+    }
+}
+
+/// How lit a button is with its hover (`hot`, 0 to 1) and its press (`down`, 0 to 1): a pressed
+/// one is firmer than any hover (up to 1.5, which `draw::hover_tile` takes).
+pub fn lit(hot: f32, down: f32) -> f32 {
+    hot.max(down) + 0.5 * down
+}
+
+#[cfg(test)]
+mod shared_tests {
+    use super::*;
+
+    #[test]
+    fn what_the_pointer_leaves_fades_out_and_what_comes_back_takes_over() {
+        test_clock(Some(1_000_000));
+        let mut l: Leave<u8> = Leave::new();
+        l.track(Some(1), 1.0);
+        assert_eq!(l.of(1), 0.0, "nothing is left yet");
+        l.track(Some(2), 0.0);
+        assert!((l.of(1) - 1.0).abs() < 1e-3, "the one left starts as lit as it was");
+        assert!(l.busy());
+        test_clock(Some(1_000_000 + 60_000));
+        assert!((l.of(1) - 0.5).abs() < 0.01, "half way at 60 ms: {}", l.of(1));
+        assert_eq!(l.of(2), 0.0);
+        test_clock(Some(1_000_000 + 130_000));
+        assert_eq!(l.of(1), 0.0);
+        assert!(!l.busy());
+        // back to the one being left: it takes over from its own fading
+        test_clock(Some(2_000_000));
+        l.track(Some(1), 1.0);
+        l.track(Some(2), 1.0);
+        l.track(Some(1), 0.3);
+        assert_eq!(l.of(1), 0.0);
+        assert!((l.of(2) - 1.0).abs() < 1e-3);
+        test_clock(None);
+    }
+
+    #[test]
+    fn a_press_shows_at_once_and_eases_back_in_90_ms() {
+        test_clock(Some(5_000_000));
+        let mut p: Press<u8> = Press::new();
+        p.down(Some(3));
+        assert_eq!(p.of(3), 1.0);
+        assert_eq!(p.of(4), 0.0);
+        p.release();
+        assert_eq!(p.held(), None);
+        assert!((p.of(3) - 1.0).abs() < 1e-3);
+        test_clock(Some(5_000_000 + 45_000));
+        assert!((p.of(3) - 0.5).abs() < 0.01);
+        test_clock(Some(5_000_000 + 95_000));
+        assert_eq!(p.of(3), 0.0);
+        assert!(!p.busy());
+        assert!((lit(1.0, 1.0) - 1.5).abs() < 1e-6);
+        assert_eq!(lit(0.4, 0.0), 0.4);
+        test_clock(None);
+    }
+
+    #[test]
+    fn with_less_motion_nothing_lingers() {
+        test_reduced(Some(true));
+        let mut l: Leave<u8> = Leave::new();
+        l.track(Some(1), 1.0);
+        l.track(None, 0.0);
+        assert_eq!(l.of(1), 0.0);
+        let mut p: Press<u8> = Press::new();
+        p.down(Some(1));
+        p.release();
+        assert_eq!(p.of(1), 0.0);
+        test_reduced(None);
     }
 }
