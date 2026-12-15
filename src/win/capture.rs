@@ -90,7 +90,10 @@ pub fn capture_rect(x: i32, y: i32, w: i32, h: i32, with_cursor: bool) -> Option
     // (a window still on its way out is never in it: not in a screenshot, nor in the glass
     // of the window that opens as it goes)
     // (nor the control of a page put together, fading as its card comes: scroll.rs)
-    if super::fade::hush() | super::scroll::hush_tail() {
+    // (on another thread, a Whole page's, the windows going are not this thread's to hush:
+    // Windows leaves each out of captures, and the screen is put together once more in case
+    // one only just started to go: fade.rs)
+    if super::fade::hush() | super::scroll::hush_tail() | super::fade::elsewhere() {
         unsafe {
             windows_sys::Win32::Graphics::Dwm::DwmFlush();
             windows_sys::Win32::Graphics::Dwm::DwmFlush();

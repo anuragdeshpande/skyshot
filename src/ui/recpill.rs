@@ -85,8 +85,9 @@ impl Look {
 }
 
 /// How long the Pause and Play glyphs take to cross over when the recording is paused or goes
-/// on (the state and the clock change at once; DESIGN: hover and small changes, 90 ms).
-pub const SWAP_S: f32 = crate::ui::anim::HOVER_IN;
+/// on (the state and the clock change at once; DESIGN: hover and small changes, 90 ms). Not
+/// `anim::SWAP_S`, the 180 ms of a whole page's content crossing over: a glyph is a small change.
+pub const GLYPH_S: f32 = crate::ui::anim::HOVER_IN;
 
 /// The control: `secs` of recorded time, a dot that blinks, the two buttons; or "Saving…"
 /// once it was stopped.

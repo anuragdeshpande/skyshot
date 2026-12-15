@@ -206,7 +206,8 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         // Header: the feather, what this window does, the version.
         draw_logo(&mut pm, u(P + 4.0), u(P + 6.0), 52.0 * s);
         labels.push(("Screenshots and screen recording", P + 70.0, P + 40.0, Font::Small, muted()));
-        labels.push((version, W - P - 4.0 - tw(version, Font::Small), P + 40.0, Font::Small, faint()));
+        // (`quiet`: 4.5 to 1 on any glass, light, dark and OLED; `faint` read at 2.3 on light)
+        labels.push((version, W - P - 4.0 - tw(version, Font::Small), P + 40.0, Font::Small, quiet()));
 
         // The card in the middle.
         let top = u(CARD_Y).round();
@@ -285,8 +286,8 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
 
         // The footer: a word about what comes next, and the buttons.
         if v.page == Page::Ask {
-            draw_icon(&mut pm, Icon::Info, u(P + 12.0), u(y_foot + FOOT_H / 2.0), 15.0 * s, faint());
-            labels.push((sys("Windows will ask for permission", "macOS may ask for permission"), P + 26.0, y_foot + (FOOT_H - th(Font::Small)) / 2.0, Font::Small, faint()));
+            draw_icon(&mut pm, Icon::Info, u(P + 12.0), u(y_foot + FOOT_H / 2.0), 15.0 * s, quiet());
+            labels.push((sys("Windows will ask for permission", "macOS may ask for permission"), P + 26.0, y_foot + (FOOT_H - th(Font::Small)) / 2.0, Font::Small, quiet()));
         }
         for (item, [x, y, w, h]) in items(v) {
             let hot = v.hover == Some(item);
