@@ -156,8 +156,8 @@ impl Win {
         for (k, t) in self.view.knobs.iter_mut().zip(knob_targets()) {
             moving |= anim::approach(k, t, dt, 0.14);
         }
-        moving |= anim::approach(&mut self.view.hover_a, 1.0, dt, 0.09);
-        moving |= anim::approach(&mut self.shown, 1.0, dt, 0.16);
+        moving |= anim::approach(&mut self.view.hover_a, 1.0, dt, anim::HOVER_IN);
+        moving |= anim::approach(&mut self.shown, 1.0, dt, anim::ARRIVE_S);
         moving |= anim::approach(&mut self.cross, 1.0, dt, 0.22);
         moving |= anim::approach(&mut self.view.dot, self.view.page as f32, dt, 0.2);
         // (a check mark pops when its permission is given; it goes at once when taken away)
@@ -191,8 +191,8 @@ impl Win {
         unsafe {
             let _: () = msg_send![&*self.surface.win, setAlphaValue: anim::ease_out(self.shown) as f64];
         }
-        // (it rises 10 points into place as it fades in, as on Windows)
-        let rise = (1.0 - anim::ease_out(self.shown) as f64) * 10.0;
+        // (it rises `anim::RISE` points into place as it fades in, as on Windows)
+        let rise = ((1.0 - anim::ease_out(self.shown)) * anim::RISE) as f64;
         if (rise - self.risen).abs() > 0.01 {
             self.surface.shift(0.0, rise - self.risen);
             self.risen = rise;

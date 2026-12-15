@@ -33,6 +33,10 @@ struct Win {
     scroll: usize,
     /// The wheel's fine movement not yet a whole line (a trackpad's).
     wheel: f64,
+    /// How often the window's timer gives it frames now (s), if it runs: at the screen's rate
+    /// while a failure's words fade in (`ui::update::animating`); slower for the travelling
+    /// bar while it works.
+    frames: Option<f64>,
 }
 
 thread_local! {
@@ -185,7 +189,9 @@ fn open(release: Release) {
     let m = M as f64;
     let Some(surface) = Surface::new(Kind::Update, x - m, y - m, W as f64 + 2.0 * m, h as f64 + 2.0 * m, screen.scale, LEVEL_FLOAT, true, false) else { return };
     let view = View { page: Page::Offer, hover: None, phase: 0.0 };
-    let mut w = Win { surface, bd, s, view, release, started: Instant::now(), news, scroll: 0, wheel: 0.0 };
+    // (the pages start afresh)
+    crate::ui::update::closed();
+    let mut w = Win { surface, bd, s, view, release, started: Instant::now(), news, scroll: 0, wheel: 0.0, frames: None };
     w.render();
     WIN.with(|c| *c.borrow_mut() = Some(w));
     WIN.with(|c| {
@@ -202,6 +208,27 @@ impl Win {
         let news = (!self.news.is_empty()).then_some((&self.news[..], self.scroll));
         draw_with(&mut self.surface.buf, lw, lh, self.s, &self.view, self.bd.as_ref(), &self.release.version, news);
         self.surface.invalidate(None);
+        self.pace();
+    }
+
+    /// Keeps the window's timer running for exactly as long as something moves: a failure's
+    /// words fading in (`ui::update::animating`), and the bar while it works (it stands still
+    /// with less motion: no frames for it).
+    fn pace(&mut self) {
+        let want = if crate::ui::update::animating() {
+            Some(1.0 / 60.0)
+        } else if self.view.page == Page::Working && !crate::ui::anim::reduced() {
+            Some(0.03)
+        } else {
+            None
+        };
+        if want != self.frames {
+            match want {
+                Some(t) => super::start_timer(super::Timer::Update, t),
+                None => super::stop_timer(super::Timer::Update),
+            }
+            self.frames = want;
+        }
     }
 
     /// Scrolls what is new by `lines` (up when below zero), within its lines.
@@ -331,6 +358,7 @@ fn perform(act: Act) {
 
 fn close() {
     super::stop_timer(super::Timer::Update);
+    crate::ui::update::closed();
     if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
         // (its short way out: fade.rs)
         super::fade::fade_out(w.surface);
@@ -345,15 +373,12 @@ fn start_work() {
         w.view.page = Page::Working;
         w.view.hover = None;
         w.started = Instant::now();
+        // (the bar's frames come with it: `pace`)
         w.render();
         Some(w.release.clone())
     });
     let Some(release) = url else { return };
     AUTOSTART.store(super::autostart_on(), Ordering::SeqCst);
-    // (with less motion the bar stands still: no frames for it)
-    if !crate::ui::anim::reduced() {
-        super::start_timer(super::Timer::Update, 0.03);
-    }
     std::thread::spawn(move || {
         let t0 = Instant::now();
         let ok = fetch_and_replace(&release);
@@ -562,7 +587,6 @@ pub fn finished(ok: bool) {
     // there, and what only this called is left out of it)
     #[cfg(feature = "appstore")]
     return;
-    super::stop_timer(super::Timer::Update);
     super::log(&format!("update: new version in place: {ok}"));
     if !ok {
         WIN.with(|c| {
@@ -606,7 +630,9 @@ pub fn tick() {
     WIN.with(|c| {
         if let Ok(mut g) = c.try_borrow_mut() {
             if let Some(w) = g.as_mut() {
-                w.view.phase = (w.started.elapsed().as_millis() % 1600) as f32 / 1600.0;
+                if w.view.page == Page::Working {
+                    w.view.phase = (w.started.elapsed().as_millis() % 1600) as f32 / 1600.0;
+                }
                 w.render();
             }
         }

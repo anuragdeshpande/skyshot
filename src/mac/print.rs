@@ -178,7 +178,7 @@ impl Print {
         let t = self.view.arrived();
         self.surface.set_alpha((t * 255.0).round() as u8);
         let m = M as f64;
-        let rise = (1.0 - t as f64) * 10.0;
+        let rise = ((1.0 - t) * crate::ui::anim::RISE) as f64;
         self.surface.resize(self.x - m, self.y - m + rise, W as f64 + 2.0 * m, H as f64 + 2.0 * m);
         // (frames for as long as something glides, and none after)
         if self.view.animating() && !self.ticking {
@@ -382,6 +382,10 @@ pub fn event(ev: Ev) {
                 if p.view.on_title(ux, uy) {
                     let (mx, my) = capture::mouse();
                     p.moving = Some((mx, my, p.x, p.y));
+                } else if let Some(i) = p.view.item_at(ux, uy).filter(|i| p.view.enabled(*i)) {
+                    // (held down: its tile is firmer at once, until it is let go)
+                    p.view.lit.press(Some(i));
+                    p.render();
                 }
                 None
             }
@@ -402,7 +406,10 @@ pub fn event(ev: Ev) {
                 None
             }
             Ev::Exited => {
-                if p.view.hover.take().is_some() {
+                // (a press the pointer took away is given up)
+                let held = p.view.lit.down_any();
+                p.view.lit.release();
+                if p.view.hover.take().is_some() || held {
                     p.render();
                 }
                 None
@@ -412,7 +419,11 @@ pub fn event(ev: Ev) {
                     return None;
                 }
                 let (ux, uy) = p.units(x, y);
-                let item = p.view.item_at(ux, uy)?;
+                p.view.lit.release();
+                let Some(item) = p.view.item_at(ux, uy) else {
+                    p.render();
+                    return None;
+                };
                 let act = p.view.click(item);
                 p.render();
                 act
