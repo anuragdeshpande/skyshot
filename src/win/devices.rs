@@ -137,7 +137,8 @@ pub fn open() {
 
 fn close() {
     if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
-        if w.view.page == Page::Code {
+        let shows_code = w.view.page == Page::Code;
+        if shows_code {
             sync::close_pairing();
         }
         // (a joining still on its way does not join behind a closed window)
@@ -149,8 +150,10 @@ fn close() {
             KillTimer(w.hwnd, T_TICK);
             KillTimer(w.hwnd, T_FRAME);
             crate::ui::devices::closed();
-            DestroyWindow(w.hwnd);
         }
+        // (it fades out over 110 ms; a pairing code it shows goes at once)
+        let a = if shows_code { 0 } else { w.fade.alpha_now() };
+        super::fade::fade_out(w.hwnd, w.layer, w.x, w.y, a);
     }
 }
 

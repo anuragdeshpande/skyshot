@@ -266,9 +266,9 @@ pub fn open(path: &Path) -> bool {
 pub fn close() {
     if let Some(mut t) = TRIM.with(|t| t.try_borrow_mut().ok().and_then(|mut g| g.take())) {
         t.stop_playing();
-        unsafe {
-            DestroyWindow(t.hwnd);
-        }
+        // (it fades out over 110 ms, taking no clicks: win/fade.rs)
+        let a = t.fade.alpha_now();
+        super::fade::fade_out(t.hwnd, t.layer, t.pos.0, t.pos.1, a);
     }
 }
 

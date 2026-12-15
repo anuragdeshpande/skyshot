@@ -65,6 +65,14 @@ pub fn capture_rect(x: i32, y: i32, w: i32, h: i32, with_cursor: bool) -> Option
     if w <= 0 || h <= 0 {
         return None;
     }
+    // (a window still on its way out is never in it: not in a screenshot, nor in the glass
+    // of the window that opens as it goes)
+    if super::fade::hush() {
+        unsafe {
+            windows_sys::Win32::Graphics::Dwm::DwmFlush();
+            windows_sys::Win32::Graphics::Dwm::DwmFlush();
+        }
+    }
     unsafe {
         let screen = GetDC(null_mut());
         let mem = CreateCompatibleDC(screen);

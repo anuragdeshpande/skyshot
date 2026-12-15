@@ -62,3 +62,139 @@ impl Fade {
         ((a * 255.0) as u8, ((1.0 - a) * 8.0 * s) as i32)
     }
 }
+
+impl Fade {
+    /// How opaque the arrival has the window at this moment (0 to 255), without asking for
+    /// frames: where a window that goes starts its way out from.
+    pub fn alpha_now(&self) -> u8 {
+        if self.done {
+            return 255;
+        }
+        (anim::ease_out(anim::progress(self.start.elapsed().as_secs_f32(), 0.16)) * 255.0) as u8
+    }
+}
+
+// ---------------------------------------------------------------- the way out
+
+/// How long a window takes to go when the user closes it (docs/DESIGN.md, "Motion": 110 ms
+/// out, the arrival's 160 in reverse, quicker).
+pub const OUT_S: f32 = 0.11;
+
+/// A window on its way out: its last picture, fading.
+struct Ghost {
+    hwnd: HWND,
+    layer: super::layer::Layer,
+    x: i32,
+    y: i32,
+    from: u8,
+    at: Instant,
+}
+
+thread_local! {
+    static GHOSTS: std::cell::RefCell<Vec<Ghost>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The thread's timer that draws them (none while there is none).
+    static GHOST_TIMER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How opaque a window that began to go `t` seconds ago from `from` is now; None once gone.
+pub fn out_alpha(from: u8, t: f32) -> Option<u8> {
+    if t >= OUT_S {
+        return None;
+    }
+    Some((from as f32 * (1.0 - anim::ease_out(t / OUT_S))).round() as u8)
+}
+
+/// Lets a window the user closed go: rather than vanish in one frame, it fades from `alpha`
+/// (as it shows now) to nothing over `OUT_S`, its last picture (`layer`) at (x, y), and is then
+/// destroyed. Clicks go through it at once, and it never takes the keyboard back; the screen
+/// is never taken with it on (`hush`, called before every capture). With less motion, or with
+/// nothing showing, it goes at once.
+pub fn fade_out(hwnd: HWND, layer: super::layer::Layer, x: i32, y: i32, alpha: u8) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        if anim::reduced() || alpha == 0 || IsWindowVisible(hwnd) == 0 || cfg!(test) {
+            DestroyWindow(hwnd);
+            return;
+        }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) as isize);
+        // (its own frames end: only its alpha changes from here)
+        KillTimer(hwnd, T_FADE);
+    }
+    GHOSTS.with(|g| g.borrow_mut().push(Ghost { hwnd, layer, x, y, from: alpha, at: Instant::now() }));
+    if GHOST_TIMER.get() == 0 {
+        let id = unsafe { SetTimer(std::ptr::null_mut(), 0, 15, Some(ghost_tick)) };
+        GHOST_TIMER.set(id);
+    }
+}
+
+unsafe extern "system" fn ghost_tick(_: HWND, _: u32, _: usize, _: u32) {
+    let gone: Vec<HWND> = GHOSTS.with(|g| {
+        let Ok(mut g) = g.try_borrow_mut() else { return Vec::new() };
+        let mut gone = Vec::new();
+        g.retain(|x| match out_alpha(x.from, x.at.elapsed().as_secs_f32()) {
+            Some(a) => {
+                x.layer.present(x.hwnd, x.x, x.y, a);
+                true
+            }
+            None => {
+                gone.push(x.hwnd);
+                false
+            }
+        });
+        gone
+    });
+    for h in gone {
+        windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(h);
+    }
+    stop_if_none();
+}
+
+fn stop_if_none() {
+    let none = GHOSTS.with(|g| g.try_borrow().map(|g| g.is_empty()).unwrap_or(false));
+    let id = GHOST_TIMER.get();
+    if none && id != 0 {
+        unsafe { KillTimer(std::ptr::null_mut(), id) };
+        GHOST_TIMER.set(0);
+    }
+}
+
+/// (before the screen is taken, or a window's glass) Every window still on its way out goes
+/// at once. True when there was one (the caller waits for the screen to be put together).
+pub fn hush() -> bool {
+    let all: Vec<Ghost> = GHOSTS.with(|g| g.try_borrow_mut().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default());
+    let any = !all.is_empty();
+    for x in all {
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(x.hwnd) };
+    }
+    stop_if_none();
+    any
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The way out: from where the window is, fast at first, gone by 110 ms.
+    #[test]
+    fn a_window_goes_in_110_ms_from_where_it_is() {
+        assert_eq!(out_alpha(255, 0.0), Some(255));
+        assert_eq!(out_alpha(200, 0.0), Some(200));
+        let half = out_alpha(255, OUT_S / 2.0).unwrap();
+        assert!(half < 64, "eased out: most of the way in the first half ({half})");
+        let mut last = 255;
+        for i in 1..11 {
+            let a = out_alpha(255, i as f32 * 0.01).unwrap();
+            assert!(a <= last);
+            last = a;
+        }
+        assert_eq!(out_alpha(255, OUT_S), None);
+        assert!(OUT_S < 0.16, "quicker than the arrival");
+        // (nothing to fade: no ghost, no timer)
+        assert!(!hush());
+        assert_eq!(GHOST_TIMER.get(), 0);
+    }
+}

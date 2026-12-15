@@ -141,8 +141,10 @@ pub fn close() {
     if let Some(t) = PRINT.with(|t| t.try_borrow_mut().ok().and_then(|mut g| g.take())) {
         unsafe {
             KillTimer(t.hwnd, 1);
-            DestroyWindow(t.hwnd);
         }
+        // (it fades out over 110 ms, taking no clicks: win/fade.rs)
+        let a = (t.view.arrived() * 255.0).round() as u8;
+        super::fade::fade_out(t.hwnd, t.layer, t.pos.0, t.pos.1, a);
     }
 }
 

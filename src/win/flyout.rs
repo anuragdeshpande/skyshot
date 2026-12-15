@@ -144,9 +144,10 @@ pub fn close() {
     end_capture();
     panel::closed();
     if let Some(f) = FLY.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
-        unsafe {
-            DestroyWindow(f.hwnd);
-        }
+        unsafe { KillTimer(f.hwnd, T_MOVE) };
+        // (it fades out over 110 ms, taking no clicks; never in a capture that follows)
+        let a = f.fade.alpha_now();
+        super::fade::fade_out(f.hwnd, f.layer, f.x, f.y, a);
     }
 }
 

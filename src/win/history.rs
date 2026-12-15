@@ -90,6 +90,8 @@ struct Win {
     /// Hidden while a picture of it opens in the capture overlay (`mark_up`): it is not closed
     /// for losing the keyboard then, and comes back when the overlay did not open.
     hidden: bool,
+    /// How opaque it was shown last (0 to 255): where its way out starts (`fade::fade_out`).
+    shown: u8,
 }
 
 thread_local! {
@@ -122,7 +124,8 @@ impl Win {
         moving |= crate::ui::history::animating();
         let (a, dy) = self.fade.step(self.hwnd, self.s);
         let opacity = IDLE + (1.0 - IDLE) * anim::ease_out(self.solid);
-        self.layer.present(self.hwnd, self.x, self.y + dy, (a as f32 * opacity) as u8);
+        self.shown = (a as f32 * opacity) as u8;
+        self.layer.present(self.hwnd, self.x, self.y + dy, self.shown);
         unsafe {
             if moving && !self.ticking {
                 SetTimer(self.hwnd, T_FRAME, 15, None);
@@ -290,6 +293,7 @@ fn open_at(at: Option<(i32, i32)>) {
             found,
             high: None,
             hidden: false,
+            shown: 0,
         };
         w.render();
         WIN.with(|c| *c.borrow_mut() = Some(w));
@@ -313,7 +317,9 @@ fn close(back: bool) -> bool {
             KillTimer(w.hwnd, T_LOOK);
             KillTimer(w.hwnd, T_FRAME);
             KillTimer(w.hwnd, T_DONE);
-            DestroyWindow(w.hwnd);
+            // (it fades out over 110 ms, taking no clicks; at once when it is hidden or with
+            // less motion: win/fade.rs)
+            super::fade::fade_out(w.hwnd, w.layer, w.x, w.y, w.shown);
             crate::ui::history::closed();
             if back && !w.view.pinned && !w.before.is_null() && IsWindow(w.before) != 0 {
                 SetForegroundWindow(w.before);
@@ -1289,7 +1295,7 @@ mod tests {
             assert!(!hwnd.is_null());
             let view = View { entries: Vec::new(), scroll: 0, selected: 0, hover: None, this: "This PC", pinned: true, flash: None };
             let (seen, found) = crate::ui::history::Found::snapshot();
-            let mut w = Win { hwnd, layer: Layer::new(w1, h1).unwrap(), bd: None, s: 1.0, x: 100, y: 100, view, before: null_mut(), before_types: false, tracking: false, wheel: 0, seen, fade: super::super::fade::Fade::done(), solid: 1.0, inside: true, flash: None, hold: None, last: Instant::now(), ticking: false, found, high: None, hidden: false };
+            let mut w = Win { hwnd, layer: Layer::new(w1, h1).unwrap(), bd: None, s: 1.0, x: 100, y: 100, view, before: null_mut(), before_types: false, tracking: false, wheel: 0, seen, fade: super::super::fade::Fade::done(), solid: 1.0, inside: true, flash: None, hold: None, last: Instant::now(), ticking: false, found, high: None, hidden: false, shown: 0 };
             w.render();
             WIN.with(|c| *c.borrow_mut() = Some(w));
             let state = || WIN.with(|c| c.borrow().as_ref().map(|w| (w.s, w.layer.w, w.layer.h, w.bd.as_ref().map(|b| (b.width(), b.height())))).unwrap());
@@ -1471,7 +1477,7 @@ mod tests {
             let below = entries[ROWS + 2].clone();
             let view = View { entries, scroll: 0, selected: 0, hover: None, this: "This PC", pinned: false, flash: None };
             let (seen, found) = crate::ui::history::Found::snapshot();
-            let mut w = Win { hwnd, layer: Layer::new(w1, h1).unwrap(), bd: None, s: 1.0, x: 100, y: 100, view, before: null_mut(), before_types: false, tracking: false, wheel: 0, seen, fade: super::super::fade::Fade::done(), solid: 1.0, inside: true, flash: None, hold: None, last: Instant::now(), ticking: false, found, high: None, hidden: false };
+            let mut w = Win { hwnd, layer: Layer::new(w1, h1).unwrap(), bd: None, s: 1.0, x: 100, y: 100, view, before: null_mut(), before_types: false, tracking: false, wheel: 0, seen, fade: super::super::fade::Fade::done(), solid: 1.0, inside: true, flash: None, hold: None, last: Instant::now(), ticking: false, found, high: None, hidden: false, shown: 0 };
             w.render();
             WIN.with(|c| *c.borrow_mut() = Some(w));
             // (an entry that is not in the list has no row to show it on)
