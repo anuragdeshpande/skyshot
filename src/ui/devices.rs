@@ -761,7 +761,7 @@ fn draw_frame(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pi
                 Item::Close => {
                     // (pointed at: the glowing tile of the rest of Skyshot, red on the close button)
                     hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, lit, true, true, s);
-                    draw_icon(&mut pm, Icon::Close, u(x + w / 2.0), u(y + h / 2.0), 14.0 * s, if hot { lit_ink(true) } else { muted() });
+                    draw_icon(&mut pm, Icon::Close, u(x + w / 2.0), u(y + h / 2.0), crate::draw::CLOSE_GLYPH * s, crate::draw::close_ink(hot));
                 }
             }
         }

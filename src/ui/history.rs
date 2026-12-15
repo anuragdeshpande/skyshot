@@ -935,7 +935,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         if hot {
             hover_tile(&mut pm, u(W - P - 26.0), u(P - 4.0), 28.0 * s, 28.0 * s, 7.0 * s, 1.0, true, true, s);
         }
-        draw_icon(&mut pm, Icon::Close, u(W - P - 12.0), u(P + 10.0), 14.0 * s, if hot { lit_ink(true) } else { muted() });
+        draw_icon(&mut pm, Icon::Close, u(W - P - 12.0), u(P + 10.0), crate::draw::CLOSE_GLYPH * s, crate::draw::close_ink(hot));
         if PINS {
             // The window's pin: coloured while the window is pinned.
             let (x, y) = (W - P - 26.0 - 32.0, P - 4.0);

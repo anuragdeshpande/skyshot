@@ -363,7 +363,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             match item {
                 Item::Close => {
                     hover_tile(&mut pm, u(x), u(y), w * s, bh * s, 7.0 * s, lit, true, true, s);
-                    draw_icon(&mut pm, Icon::Close, u(x + w / 2.0), u(y + bh / 2.0), 14.0 * s, if hot { lit_ink(true) } else { soft() });
+                    draw_icon(&mut pm, Icon::Close, u(x + w / 2.0), u(y + bh / 2.0), crate::draw::CLOSE_GLYPH * s, crate::draw::close_ink(hot));
                 }
                 Item::Save => {
                     let can = v.state != State::Saving;

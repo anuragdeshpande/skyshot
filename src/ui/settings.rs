@@ -1849,7 +1849,7 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
         // The tab's title and the ×.
         big.push((TABS[v.tab.min(TABS.len() - 1)].0.into(), cx + dx, 20.0, 20.0, ink()));
         hover_tile(&mut pm, u(W - P - 24.0), u(P - 6.0), 28.0 * s, 28.0 * s, 7.0 * s, hot_of(v, Item::Close), true, true, s);
-        draw_icon(&mut pm, Icon::Close, u(W - P - 10.0), u(P + 8.0), 14.0 * s, if v.hover == Some(Item::Close) { lit_ink(true) } else { muted() });
+        draw_icon(&mut pm, Icon::Close, u(W - P - 10.0), u(P + 8.0), crate::draw::CLOSE_GLYPH * s, crate::draw::close_ink(v.hover == Some(Item::Close)));
 
         // Cards, and a hairline over every row but a card's first.
         for [y, h] in &cards {

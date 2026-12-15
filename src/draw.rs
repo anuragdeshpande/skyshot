@@ -277,6 +277,17 @@ pub fn lit_ink(danger: bool) -> u32 {
     }
 }
 
+/// How large the X that closes a window is in its header (design units), the same in every
+/// window (history, Settings, welcome, Devices, Print, Trim; audit V13). The floating pin keeps
+/// its own, on its darker tile.
+pub const CLOSE_GLYPH: f32 = 14.0;
+
+/// The colour of a window's closing X: quiet at rest (`quiet`, 4.5 to 1 on every theme's glass),
+/// the red tile's ink under the pointer.
+pub fn close_ink(hot: bool) -> u32 {
+    if hot { lit_ink(true) } else { quiet() }
+}
+
 /// The tile under what is in use (the tool, its variant): the accent, quieter than the hover tile.
 pub fn in_use_tile(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, on: f32) {
     let (hl, edge, k) = lit_colors(false);

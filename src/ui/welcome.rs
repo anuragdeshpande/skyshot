@@ -481,7 +481,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         glass::panel(&mut pm, bd, o, o, W * s, bottom - o, 16.0 * s, s, 132);
 
         hover_tile(&mut pm, u(W - 16.0 - 28.0), u(12.0), 28.0 * s, 28.0 * s, 7.0 * s, hot_in(v, Item::Close), true, true, s);
-        draw_icon(&mut pm, Icon::Close, u(W - 16.0 - 14.0), u(26.0), 14.0 * s, if v.hover == Some(Item::Close) { lit_ink(true) } else { muted() });
+        draw_icon(&mut pm, Icon::Close, u(W - 16.0 - 14.0), u(26.0), crate::draw::CLOSE_GLYPH * s, crate::draw::close_ink(v.hover == Some(Item::Close)));
 
         let card = |pm: &mut PixmapMut, y: f32, h: f32| {
             let top = u(y).round();

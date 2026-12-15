@@ -895,6 +895,27 @@ fn the_new_icons_draw() {
     }
 }
 
+/// The X that closes a window looks the same in every header (audit V13): 14 units, `quiet` at
+/// rest, reading at 4.5 to 1 on every theme's glass, and the red tile's ink under the pointer.
+#[test]
+fn every_window_closes_with_the_same_quiet_x() {
+    let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let before = theme();
+    // (the headers' glass as the audit measured it, darkest light case included)
+    let under = [[0x2d3445, 0x363d4b], [0xb6bccc, 0xb0b5c4], [0x050507, 0x141518]];
+    for t in 0..3u8 {
+        set_theme(t);
+        assert_eq!(close_ink(false), quiet());
+        assert_eq!(close_ink(true), lit_ink(true));
+        for bg in under[t as usize] {
+            let c = contrast(close_ink(false), bg);
+            assert!(c >= 4.5, "theme {t} on {bg:06x}: {c:.2}");
+        }
+    }
+    set_theme(before);
+    assert_eq!(CLOSE_GLYPH, 14.0);
+}
+
 /// The words the animation audit of 15 Dec 2026 found under 4.5 to 1 read at 4.5 or more now,
 /// on the very backgrounds it measured under them (ideas/audit-anim/contrast.csv: the colour
 /// most often under the words, at 100 %, in the dark, the light and the OLED theme): the
