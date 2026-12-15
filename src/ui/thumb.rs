@@ -450,6 +450,13 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
 /// The same for a card of any kind.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_of(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, kind: Kind, bd: Option<&Pixmap>, pic: &Pixmap) {
+    draw_lit(buf, lw, lh, s, v, kind, bd, pic, &crate::ui::pin::Lit::still(true, v.hover))
+}
+
+/// The same with its buttons as lit as `lit` has them at this moment: a hover that eases in
+/// and out, a button held down firmer at once (audit C04; ui/pin.rs `Lit`).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_lit(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, kind: Kind, bd: Option<&Pixmap>, pic: &Pixmap, lit: &crate::ui::pin::Lit<Item>) {
     buf.fill(0);
     let o = (M * s).round();
     let u = |x: f32| o + x * s;
@@ -499,12 +506,11 @@ pub fn draw_of(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, kind: Kind, b
                 Item::MarkUp => Icon::Pen,
                 Item::Picture => continue,
             };
-            let hot = v.hover == Some(item);
-            // (pointed at: the glowing tile of the rest of Skyshot, red on the close button)
-            if hot {
-                hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, 1.0, item == Item::Close, true, s);
-            }
-            draw_icon(&mut pm, icon, u(x + w / 2.0), u(y + h / 2.0), 15.0 * s, if hot { lit_ink(item == Item::Close) } else { soft() });
+            let on = lit.of(item);
+            // (pointed at: the glowing tile of the rest of Skyshot, red on the close button;
+            // firmer while held down)
+            hover_tile(&mut pm, u(x), u(y), w * s, h * s, 7.0 * s, on, item == Item::Close, true, s);
+            draw_icon(&mut pm, icon, u(x + w / 2.0), u(y + h / 2.0), 15.0 * s, crate::ui::pin::mix_rgb(soft(), lit_ink(item == Item::Close), on));
         }
     }
     let words = says_of(v, kind);
@@ -1735,5 +1741,50 @@ mod tests {
             }
             assert!(inked > 0);
         }
+    }
+
+    /// The card's buttons as the pointer leaves one, and held down (audit C04): `draw_of` is
+    /// the eased drawing at rest; a button held down is firmer than under the pointer, and one
+    /// being left is between lit and unlit.
+    #[test]
+    fn a_button_held_down_is_firmer_and_one_left_fades() {
+        use crate::ui::pin::Lit;
+        let pic = Pixmap::new(120, 80).unwrap();
+        let (lw, lh) = (((W + 2.0 * M) * 1.0).round() as i32, ((H + 2.0 * M) * 1.0).round() as i32);
+        let render = |hover: Option<Item>, lit: &Lit<Item>| {
+            let mut buf = vec![0u8; (lw * lh * 4) as usize];
+            draw_lit(&mut buf, lw, lh, 1.0, &View { label: "Copied".into(), hover }, Kind::Shot, None, &pic, lit);
+            buf
+        };
+        let mut plain = vec![0u8; (lw * lh * 4) as usize];
+        draw_of(&mut plain, lw, lh, 1.0, &View { label: "Copied".into(), hover: Some(Item::Copy) }, Kind::Shot, None, &pic);
+        let hot = render(Some(Item::Copy), &Lit::still(true, Some(Item::Copy)));
+        assert!(plain == hot, "at rest as before");
+        let mut held = Lit::still(true, Some(Item::Copy));
+        held.press.down(Some(Item::Copy));
+        let down = render(Some(Item::Copy), &held);
+        let r = items().into_iter().find(|(i, _)| *i == Item::Copy).unwrap().1;
+        // (how much of the accent lies on the button: its blue against its red)
+        let blue = |b: &[u8]| -> i64 {
+            let mut t = 0i64;
+            for y in (M + r[1]) as i32..(M + r[1] + r[3]) as i32 {
+                for x in (M + r[0]) as i32..(M + r[0] + r[2]) as i32 {
+                    let i = ((y * lw + x) * 4) as usize;
+                    t += b[i] as i64 - b[i + 2] as i64;
+                }
+            }
+            t
+        };
+        let none = render(None, &Lit::still(true, None));
+        assert!(blue(&down) > blue(&hot) && blue(&hot) > blue(&none), "{} {} {}", blue(&down), blue(&hot), blue(&none));
+        // the pointer left it a moment ago: between the two
+        crate::ui::anim::test_clock(Some(20_000_000));
+        let mut left = Lit::still(true, Some(Item::Copy));
+        left.step(true, Some(Item::Copy));
+        left.step(true, None);
+        crate::ui::anim::test_clock(Some(20_060_000));
+        let half = render(None, &left);
+        crate::ui::anim::test_clock(None);
+        assert!(blue(&half) < blue(&hot) && blue(&half) > blue(&none), "{} {} {}", blue(&half), blue(&hot), blue(&none));
     }
 }
