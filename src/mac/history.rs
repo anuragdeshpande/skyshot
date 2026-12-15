@@ -97,9 +97,10 @@ impl Win {
         let mut moving = anim::approach(&mut self.solid, if self.view.pinned && !self.inside { 0.0 } else { 1.0 }, dt, 0.16);
         // (the sign of what was done: a pulse and a chip, ui/signal.rs; with less motion the
         // chip still shows, and fades)
+        // (only for as long as the pulse lasts: the word is in a chip of its own window)
         if let Some((id, p, did)) = self.flash.take() {
             let p = p + dt / crate::ui::signal::CHIP_S;
-            if p < 1.0 {
+            if !crate::ui::history::flash_over(p) {
                 self.flash = Some((id, p, did));
                 moving = true;
             }
@@ -319,7 +320,8 @@ fn close(back: bool) {
     super::stop_timer(super::Timer::History);
     super::stop_timer(super::Timer::HistoryFrame);
     if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
-        w.surface.close();
+        // (its short way out, also after the hold of a click: fade.rs)
+        super::fade::fade_out(w.surface);
         crate::ui::history::closed();
         if back && !w.view.pinned {
             if let Some(app) = &w.before {
@@ -369,11 +371,17 @@ fn click(w: &mut Win, item: Item, right: bool) -> Act {
         Item::Pin if !right => Act::PinWindow,
         Item::Clear if !right => {
             // (the pinned entries stay; a list that could not be written is left as it was)
+            let had = crate::ui::history::total();
             if !crate::history::clear() {
                 crate::notify("Skyshot", "The history could not be cleared. Try again.");
+            } else if crate::ui::history::cleared_any(had, crate::ui::history::total()) && super::signal::may_show() {
+                // (said by the pointer: only that it was done, nothing of what went)
+                super::signal::chip_by_pointer(crate::ui::history::CLEARED);
             }
             w.reload();
             w.view.scroll = 0;
+            // (other rows lie under the pointer now)
+            w.rehover();
             w.render();
             Act::None
         }
@@ -402,8 +410,16 @@ fn click(w: &mut Win, item: Item, right: bool) -> Act {
                     w.view.selected = row;
                     crate::ui::history::follow(&mut w.view);
                 }
-                w.flash = Some((key, 0.0, if e.pinned { Did::Unpinned } else { Did::Pinned }));
-                w.last = Instant::now();
+                // (not while a capture or a recording is under way: it would be in it; the pulse
+                // not with less motion, the word by the pointer even so)
+                let did = if e.pinned { Did::Unpinned } else { Did::Pinned };
+                if super::signal::may_show() {
+                    if !anim::reduced() {
+                        w.flash = Some((key, 0.0, did));
+                        w.last = Instant::now();
+                    }
+                    super::signal::chip_by_pointer(did.word());
+                }
             }
             w.rehover();
             w.render();
@@ -644,25 +660,29 @@ fn paste_keys(after: f64, expect: i32, id: (bool, String)) {
 
 /// The pinned window's row of that entry says what was done (false when there is no such
 /// window to say it).
+/// Also, for either window, the word of what was done by the pointer: only now is it known
+/// whether the keys went ("Pasted") or the entry is only on the pasteboard ("Copied").
 fn said(id: &(bool, String), did: Did) -> bool {
-    WIN.with(|c| {
+    let pinned = WIN.with(|c| {
         let Ok(mut g) = c.try_borrow_mut() else { return false };
         let Some(w) = g.as_mut() else { return false };
         if !w.view.pinned {
             return false;
         }
-        w.flash = Some((id.clone(), 0.0, did));
-        w.last = Instant::now();
-        w.render();
+        // (asked again now: a result that comes after a recording began must not pulse)
+        let row = w.view.entries.iter().position(|x| x.id() == *id);
+        if super::signal::may_show() && !anim::reduced() && row.is_some_and(|r| crate::ui::history::row_in_view(&w.view, r)) {
+            w.flash = Some((id.clone(), 0.0, did));
+            w.last = Instant::now();
+            w.render();
+        }
         super::log(&format!("history: the row says {}", did.word()));
         true
-    }) && {
-        // (the word beside the pointer: the row itself only pulses)
-        if super::signal::may_show() {
-            super::signal::chip_by_pointer(did.word());
-        }
-        true
+    });
+    if super::signal::may_show() {
+        super::signal::chip_by_pointer(did.word());
     }
+    pinned
 }
 
 fn perform(act: Act) {
@@ -691,6 +711,10 @@ fn perform(act: Act) {
                 let Ok(mut g) = c.try_borrow_mut() else { return };
                 let Some(w) = g.as_mut() else { return };
                 w.view.pinned = now;
+                // (its pin's tile pulses once: what was clicked answers, as a row does)
+                if super::signal::may_show() {
+                    crate::ui::history::window_pinned();
+                }
                 // (pinned, it has the keyboard only while its search field is clicked)
                 crate::ui::history::set_focus(!now);
                 if now {
@@ -837,9 +861,11 @@ fn put_and(e: Entry, paste: bool) {
             w.reload();
             // (the row says "Pasted" only once the keys were sent: see `paste_keys`)
             if !keys {
-                w.flash = Some((e.id(), 0.0, Did::Copied));
-                w.last = Instant::now();
                 if super::signal::may_show() {
+                    if !anim::reduced() {
+                        w.flash = Some((e.id(), 0.0, Did::Copied));
+                        w.last = Instant::now();
+                    }
                     super::signal::chip_by_pointer(Did::Copied.word());
                 }
             }
@@ -854,7 +880,13 @@ fn put_and(e: Entry, paste: bool) {
         // The row shows the sign first, the window waiting for it; only then does it close
         // and paste (as on Windows, win/history.rs `click_then`). With nothing to show it on,
         // or while a capture or a recording is under way, at once.
-        let shown = super::signal::may_show() && sign(&e, if paste && keys { Did::Pasted } else { Did::Copied });
+        let shown = super::signal::may_show() && sign(&e, if paste { Did::Pasted } else { Did::Copied });
+        // (a copy is done already: "Copied" by the pointer now, in a chip of its own that stays
+        // while the window goes. A paste says its word only once the keys went: `said`, from
+        // `paste_keys`)
+        if !(paste && keys) && super::signal::may_show() {
+            super::signal::chip_by_pointer(Did::Copied.word());
+        }
         if shown {
             wait_for_sign(hold);
         } else {
@@ -911,26 +943,26 @@ fn held(hold: Hold) {
     }
 }
 
-/// The row of an entry shows what was done with it (a pulse and a chip: ui/signal.rs). False
-/// when there is no such row in the window, or no window.
+/// The row of an entry pulses for what was done with it (ui/signal.rs). (Its word is in a chip
+/// by the pointer: `put_and`, `said`.) False when there is nothing to
+/// see: no window, no such row, its row scrolled out of sight, or less motion (no pulse then):
+/// the window then goes at once, with no wait.
 fn sign(e: &Entry, did: Did) -> bool {
+    if anim::reduced() {
+        return false;
+    }
     WIN.with(|c| {
         let Ok(mut g) = c.try_borrow_mut() else { return false };
         let Some(w) = g.as_mut() else { return false };
         let id = e.id();
-        if !w.view.entries.iter().any(|x| x.id() == id) {
+        if !w.view.entries.iter().position(|x| x.id() == id).is_some_and(|row| crate::ui::history::row_in_view(&w.view, row)) {
             return false;
         }
         w.flash = Some((id, 0.0, did));
         w.last = Instant::now();
         w.render();
         true
-    }) && {
-        // (the word beside the pointer: the row itself only pulses; the chip outlives the
-        // window that closes after it)
-        super::signal::chip_by_pointer(did.word());
-        true
-    }
+    })
 }
 
 /// (before the screen is taken) The sign of what was done goes at once: it is never in a
@@ -938,7 +970,8 @@ fn sign(e: &Entry, did: Did) -> bool {
 pub fn hush() -> bool {
     WIN.with(|c| {
         let Ok(mut g) = c.try_borrow_mut() else { return false };
-        let Some(w) = g.as_mut().filter(|w| w.flash.is_some()) else { return false };
+        let pin = crate::ui::history::hush_pin();
+        let Some(w) = g.as_mut().filter(|w| w.flash.is_some() || pin) else { return false };
         w.flash = None;
         w.render();
         true

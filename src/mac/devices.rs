@@ -96,10 +96,13 @@ fn close() {
     // (a join still under way is called off: it must not put this Mac in a group afterwards)
     sync::cancel_join();
     if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
+        // (its short way out, but at once while it shows a pairing code: fade.rs)
         if w.view.page == Page::Code {
             sync::close_pairing();
+            w.surface.close();
+        } else {
+            super::fade::fade_out(w.surface);
         }
-        w.surface.close();
     }
     // (opening the window started sharing; outside a group there is nothing to keep it for)
     if !sync::view().in_group {
@@ -229,6 +232,8 @@ fn click(w: &mut Win, item: Item) -> Act {
             // (off: text from the others is refused here too)
             crate::sync::take_text(w.view.share_clip);
             w.render();
+            // (its knob travels in the shared drawing: frames while it does)
+            glide();
         }
         (Item::SharePictures, _) => {
             crate::config::update(|c| c.share_pictures = !c.share_pictures);
@@ -236,6 +241,7 @@ fn click(w: &mut Win, item: Item) -> Act {
             // (off: screenshots from the others are refused here too)
             sync::take_pictures(w.view.share_pictures);
             w.render();
+            glide();
         }
         (Item::Primary, Page::Main) => {
             if sync::open_pairing().is_some() {
@@ -252,6 +258,11 @@ fn click(w: &mut Win, item: Item) -> Act {
             w.view.error.clear();
             w.started = Instant::now();
             w.go(Page::Joining);
+            // (its bar travels on the frames, not on the half-second look: smooth; not with
+            // less motion)
+            if !crate::ui::anim::reduced() {
+                super::start_timer(super::Timer::DevicesFrame, 0.015);
+            }
             return Act::Join(w.view.typed.clone());
         }
         (Item::Secondary, Page::Main) if w.view.sync.in_group => {
@@ -466,16 +477,20 @@ fn glide() {
     }
 }
 
-/// One frame of the gliding tile; the frames stop when it is there.
+/// One frame of the gliding tile, a switch's knob, or the joining bar; the frames stop when
+/// nothing of them moves (the bar: once the page is another).
 pub fn frame() {
-    WIN.with(|c| {
-        if let Ok(mut g) = c.try_borrow_mut() {
-            if let Some(w) = g.as_mut() {
-                w.render();
-            }
+    let joining = WIN.with(|c| {
+        let Ok(mut g) = c.try_borrow_mut() else { return false };
+        let Some(w) = g.as_mut() else { return false };
+        let joining = w.view.page == Page::Joining && !crate::ui::anim::reduced();
+        if joining {
+            w.view.phase = (w.started.elapsed().as_millis() % 1600) as f32 / 1600.0;
         }
+        w.render();
+        joining
     });
-    if !crate::ui::devices::animating() {
+    if !crate::ui::devices::animating() && !joining {
         super::stop_timer(super::Timer::DevicesFrame);
     }
 }

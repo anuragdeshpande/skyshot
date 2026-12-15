@@ -403,7 +403,8 @@ pub fn close() {
     if let Some(mut w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
         w.stop_playing();
         super::stop_timer(super::Timer::Trim);
-        w.surface.close();
+        // (its short way out: fade.rs)
+        super::fade::fade_out(w.surface);
     }
 }
 

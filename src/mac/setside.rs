@@ -57,6 +57,16 @@ impl Drop for Side {
     }
 }
 
+/// Goes with the Settings window that closes: its short way out when it stands out whole, at
+/// once when it is still sliding (fade.rs).
+pub fn leave(side: Side) {
+    let whole = side.shown && side.put.map(|(vis, _)| vis >= side.surface.w).unwrap_or(false);
+    if whole {
+        let win = Retained::as_ptr(&side.surface.win) as *const AnyObject;
+        super::fade::fade_window(win, move || drop(side));
+    }
+}
+
 /// For the test: what came of the frame timer and of the preview's window since last reset,
 /// to tell apart a frame timer that does not tick, ticks that find the window busy, and a
 /// preview that is not drawn although frames come.

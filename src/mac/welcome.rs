@@ -317,7 +317,8 @@ pub fn close() {
     super::stop_timer(super::Timer::Welcome);
     super::stop_timer(super::Timer::WelcomeFrame);
     if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
-        w.surface.close();
+        // (its short way out: fade.rs)
+        super::fade::fade_out(w.surface);
     }
 }
 

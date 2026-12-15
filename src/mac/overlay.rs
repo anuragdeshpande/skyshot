@@ -1110,6 +1110,9 @@ fn perform(act: Action) {
             remember_shot();
             close();
             crate::sound::play(crate::sound::Sound::Shutter);
+            // (the new pin pulses and "Pinned" shows by the pointer, now that the overlay is
+            // gone; the shutter is its one sound)
+            super::pin::sign_newest("Pinned", true, false);
         }
         Action::Save | Action::SavePdf => {
             // (made before the question where to: a picture too large for its backdrop is said

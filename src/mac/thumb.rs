@@ -566,7 +566,7 @@ fn perform(item: Item) {
                 crate::notify("Skyshot", "Pin limit reached. Close a pinned picture and try again.");
             } else if super::pin::open_with(img, x, y, k, clear) {
                 // (the card is gone: the picture it became says so)
-                super::pin::sign_newest("Pinned");
+                super::pin::sign_newest("Pinned", true, true);
             } else {
                 crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The picture could not be pinned.");

@@ -24,7 +24,9 @@ pub fn may_show() -> bool {
 /// (main thread, before the screen is taken) Every sign that still shows goes at once, and the
 /// screen is put together without it. True when there was one.
 pub fn hush() -> bool {
-    let mut any = super::history::hush();
+    // (windows still on their way out go too: fade.rs)
+    let mut any = super::fade::end_all();
+    any |= super::history::hush();
     any |= super::pin::hush();
     any |= close_chip();
     if any {
@@ -190,8 +192,8 @@ pub fn test_drive() {
         super::history::test_key(36, "\r");
         say(format!("history, Return: sign {:?}, window open {}; the chip {:?} (the pointer at {:?})", super::history::test_sign(), super::history::is_open(), test_chip(), capture::mouse()));
     });
-    later(1.6, move || say(format!("history after 0.2 s: sign {:?}, window open {}", super::history::test_sign(), super::history::is_open())));
-    later(2.0, move || say(format!("history after 0.6 s: window open {} (gone after the wait)", super::history::is_open())));
+    later(1.6, move || say(format!("history after 0.2 s: sign {:?}, window open {}; the chip {:?}", super::history::test_sign(), super::history::is_open(), test_chip().map(|c| c.0))));
+    later(2.0, move || say(format!("history after 0.6 s: window open {} (gone after the wait), going out {}; the chip {:?}", super::history::is_open(), super::fade::going(), test_chip().map(|c| c.0))));
     later(2.3, move || super::thumb::show(pic(), 2.0, "Copied"));
     later(3.0, move || {
         super::thumb::test_click(Item::Copy);
@@ -215,6 +217,10 @@ pub fn test_drive() {
         let had = hush();
         say(format!("before the screen is taken: hushed {had}, the pin says {:?}", super::pin::test_sign()));
     });
+    later(5.5, move || {
+        super::pin::test_copy_save(false);
+        say(format!("pin, Save: {:?}; the chip {:?}", super::pin::test_sign(), test_chip().map(|c| c.0)));
+    });
     later(5.8, move || {
         chip_near_corner(&text_from("Test PC"));
         say(format!("text from another computer: chip {:?}", test_chip()));
@@ -236,8 +242,27 @@ pub fn test_drive() {
     }
     later(8.6, || {
         super::thumb::close();
-        log("sign test: done");
-        super::quit();
+        // (the way out: Settings opened and closed, its opacity while it goes)
+        super::settings::open(Some(0));
+        later(0.6, || {
+            super::settings::close();
+            log(&format!("sign test: Settings closed: going out {}", super::fade::going()));
+            for ms in [30u32, 70, 130] {
+                later(ms as f64 / 1000.0, move || log(&format!("sign test: {ms} ms after: going out {}", super::fade::going())));
+            }
+            // (opened and closed again, then the screen taken at once: it is gone first)
+            later(0.3, || {
+                super::settings::open(Some(0));
+                later(0.6, || {
+                    super::settings::close();
+                    let before = super::fade::going();
+                    let _ = super::capture::capture_points(0.0, 0.0, 10.0, 10.0);
+                    log(&format!("sign test: closed, then the screen taken: going out {before} before, {} after", super::fade::going()));
+                    log("sign test: done");
+                    later(0.3, super::quit);
+                });
+            });
+        });
     });
 }
 

@@ -25,6 +25,7 @@ pub mod print;
 pub mod secret;
 pub mod settings;
 pub mod setside;
+pub mod fade;
 pub mod signal;
 pub mod welcome;
 pub mod wholetest;
@@ -137,6 +138,8 @@ pub enum Timer {
     /// The frames of the sign that something was done: the chip near the corner, the signs on
     /// pinned pictures (signal.rs).
     Signal,
+    /// The frames of windows on their short way out (fade.rs).
+    Fade,
 }
 
 /// The frames counted by `Timer::Probe`.
@@ -188,6 +191,11 @@ define_class!(
         #[unsafe(method(signalFrame:))]
         fn signal_frame(&self, _t: Option<&AnyObject>) {
             signal::frame();
+        }
+
+        #[unsafe(method(fadeFrame:))]
+        fn fade_frame(&self, _t: Option<&AnyObject>) {
+            fade::frame();
         }
 
         #[unsafe(method(handFrame:))]
@@ -575,6 +583,7 @@ pub fn start_timer(which: Timer, secs: f64) {
         Timer::Hand => sel!(handFrame:),
         Timer::RecFrame => sel!(recFrame:),
         Timer::Signal => sel!(signalFrame:),
+        Timer::Fade => sel!(fadeFrame:),
     };
     // Frames (a timer of a frame's length or less) come with the screen's own refresh, as
     // often as it shows a new picture: 120 times a second on a ProMotion screen, 60 on most
@@ -887,7 +896,7 @@ fn icon_clicked(right: bool) {
     }
     // (open when the button went down: this click closes it, however long it was held)
     if flyout::is_open() || open_at_press {
-        flyout::close();
+        flyout::dismiss();
         return;
     }
     if flyout::just_closed() {

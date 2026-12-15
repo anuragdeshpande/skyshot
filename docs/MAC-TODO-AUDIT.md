@@ -16,7 +16,7 @@ New shared helpers for the items below: `ui::history::{flash_over, row_in_view, 
 cleared_any, CLEARED, window_pinned, hush_pin}`, `ui::recpill::button_at_xy`,
 `ui::note::held_at`.
 
-Already done on the Mac (8240dd7): H01, H03 (pinned history), P01, O01. Already so on the Mac: C02 (mac/thumb.rs rechecks `may_show` on landing), P05 (the pin's rest snaps with less motion).
+Already done on the Mac (8240dd7): H01, H03 (pinned history), P01, O01. Done on the Mac after the audit (16 Dec 2026, see FEATURES): H02, H04, H05, H07, H09, H12, H13, H14, P02, P03, P04, P07, W01-W06, W12, W07, W10, D05, D10, D11, D12, R01, N01. Already so on the Mac: C02 (mac/thumb.rs rechecks `may_show` on landing), P05 (the pin's rest snaps with less motion).
 
 ## History
 

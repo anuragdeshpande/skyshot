@@ -142,9 +142,17 @@ pub fn tick() {
     let over = TOAST.with(|t| {
         let Ok(mut g) = t.try_borrow_mut() else { return false };
         let Some(t) = g.as_mut() else { return false };
-        // (a note with a button stays while the pointer is on its button)
-        if t.look.action.as_ref().map(|(_, hot)| *hot).unwrap_or(false) && t.start.elapsed().as_millis() > note::FADE_IN {
-            t.start = Instant::now() - std::time::Duration::from_millis(note::FADE_IN as u64);
+        // (a note with a button stays whole while the pointer is anywhere on it, moving or
+        // not: `note::held_at`, as on Windows)
+        let on = t.look.action.is_some() && {
+            let (mx, my) = capture::mouse();
+            let [x, y, w, h] = super::fly::frame_of(&t.surface);
+            mx >= x && mx < x + w && my >= y && my < y + h
+        };
+        let e = t.start.elapsed().as_millis();
+        let held = note::held_at(e, on);
+        if held != e {
+            t.start = Instant::now() - std::time::Duration::from_millis(held as u64);
         }
         match note::alpha_at(t.start.elapsed().as_millis(), t.hold) {
             Some(a) => {

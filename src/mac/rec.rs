@@ -7,7 +7,7 @@ use super::ffi::*;
 use super::surface::{Ev, Kind, Surface, LEVEL_FLOAT};
 use crate::output;
 use crate::ui::overlay::count::{self, Handoff};
-use crate::ui::recpill::{self, button_at, Button, PH, PM, PW};
+use crate::ui::recpill::{self, button_at_xy, Button, PH, PM, PW};
 use block2::RcBlock;
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyObject, AnyProtocol};
@@ -737,8 +737,10 @@ pub fn event(kind: Kind, ev: Ev) {
         let Ok(mut g) = c.try_borrow_mut() else { return None };
         let r = g.as_mut()?;
         match ev {
-            Ev::MouseMove(x, _) => {
-                let h = button_at(x, r.scale);
+            // (the buttons answer only on the control's own height, not in the shadow above or
+            // below it: `button_at_xy`, as on Windows; positions count from the top)
+            Ev::MouseMove(x, y) => {
+                let h = button_at_xy(x, y, r.scale);
                 if h != r.hover {
                     r.hover = h;
                     r.render();
@@ -751,7 +753,7 @@ pub fn event(kind: Kind, ev: Ev) {
                 }
                 None
             }
-            Ev::MouseUp(x, _) => button_at(x, r.scale),
+            Ev::MouseUp(x, y) => button_at_xy(x, y, r.scale),
             _ => None,
         }
     });

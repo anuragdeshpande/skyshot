@@ -204,6 +204,10 @@ impl Pin {
 
     /// Shows the sign of what was just done (`word`: "Copied", "Pinned") on the picture.
     fn sign(&mut self, word: &'static str) {
+        // (no pulse with less motion: its word is by the pointer, where it is said)
+        if crate::ui::anim::reduced() {
+            return;
+        }
         self.sign = Some((word, crate::ui::anim::now()));
         self.show();
         super::start_timer(super::Timer::Signal, 1.0 / 60.0);
@@ -214,7 +218,8 @@ impl Pin {
     fn sign_frame(&mut self) -> bool {
         let Some((word, at)) = self.sign else { return false };
         let t = crate::ui::anim::since(at).as_secs_f32();
-        let over = !crate::ui::signal::busy(t);
+        // (the picture only pulses: over with the pulse)
+        let over = t >= crate::ui::signal::PULSE_S;
         if over {
             self.sign = None;
         }
@@ -370,10 +375,15 @@ fn with_pin(id: u32, f: impl FnOnce(&mut Pin)) {
     });
 }
 
-/// The picture pinned last shows the sign of what was done (`word`: "Pinned", from the card),
-/// with the quiet click.
-pub fn sign_newest(word: &'static str) {
-    crate::sound::play(crate::sound::Sound::TextCopied);
+/// The picture pinned last shows the sign of what was done (`word`: "Pinned"): it pulses; its
+/// word by the pointer (`by_pointer`), with the quiet click (`click`). One confirmation for a
+/// new pin from anywhere, as on Windows: from the card (by the pointer, with the click), from
+/// the capture (by the pointer, the shutter its one sound), from another computer (only the
+/// pulse, its note says the rest).
+pub fn sign_newest(word: &'static str, by_pointer: bool, click: bool) {
+    if click {
+        crate::sound::play(crate::sound::Sound::TextCopied);
+    }
     if !super::signal::may_show() {
         return;
     }
@@ -384,6 +394,9 @@ pub fn sign_newest(word: &'static str) {
             }
         }
     });
+    if by_pointer {
+        super::signal::chip_by_pointer(word);
+    }
 }
 
 /// The frames of the signs on pinned pictures (signal.rs `frame`); true while one goes on.
@@ -560,6 +573,8 @@ pub fn arrived(_ptr: usize) {
         }
         super::log(&format!("pin: a picture of {} x {} px came from {name} to be pinned", img.w, img.h));
         if open_with(img, x, y, k, clear) {
+            // (it pulses once there; the note says where it came from)
+            sign_newest("Pinned", false, false);
             crate::notify(&format!("Pinned from {name}"), "");
         } else {
             crate::notify("Skyshot", &format!("A picture came from {name} to be pinned, but too many are pinned here already."));
@@ -677,6 +692,11 @@ fn perform(id: u32, act: Act) {
             }
             config::count(config::Counted::Shot);
             crate::sound::play(crate::sound::Sound::Shutter);
+            // (the picture pulses and "Saved" shows by the pointer; the note of the file stays)
+            if super::signal::may_show() {
+                with_pin(id, |p| p.sign("Saved"));
+                super::signal::chip_by_pointer("Saved");
+            }
             if config::get().toasts {
                 crate::notify("Screenshot saved", &path.to_string_lossy());
             }

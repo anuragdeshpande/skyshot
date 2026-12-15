@@ -332,7 +332,8 @@ fn perform(act: Act) {
 fn close() {
     super::stop_timer(super::Timer::Update);
     if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
-        w.surface.close();
+        // (its short way out: fade.rs)
+        super::fade::fade_out(w.surface);
     }
 }
 
@@ -349,7 +350,10 @@ fn start_work() {
     });
     let Some(release) = url else { return };
     AUTOSTART.store(super::autostart_on(), Ordering::SeqCst);
-    super::start_timer(super::Timer::Update, 0.03);
+    // (with less motion the bar stands still: no frames for it)
+    if !crate::ui::anim::reduced() {
+        super::start_timer(super::Timer::Update, 0.03);
+    }
     std::thread::spawn(move || {
         let t0 = Instant::now();
         let ok = fetch_and_replace(&release);

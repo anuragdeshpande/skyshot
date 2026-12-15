@@ -230,9 +230,12 @@ pub fn close() {
         if capturing().is_some() {
             flyout::end_capture();
         }
-        // (the preview's window first, while the one it is a child of is still there)
-        w.side = None;
-        w.surface.close();
+        // (the preview's window first, while the one it is a child of is still there; both
+        // go their short way out: fade.rs)
+        if let Some(side) = w.side.take() {
+            setside::leave(side);
+        }
+        super::fade::fade_out(w.surface);
         // (nothing plays any more, and nothing is kept for the next window)
         crate::ui::settings::closed();
     }

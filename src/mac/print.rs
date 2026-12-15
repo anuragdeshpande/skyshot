@@ -173,7 +173,8 @@ impl Print {
         let pic = self.pic.as_ref().map(|(c, g)| if self.view.in_color() { c } else { g });
         ui::draw(&mut self.surface.buf, lw, lh, self.s, &self.view, self.bd.as_ref(), pic);
         self.surface.invalidate(None);
-        // (while it arrives it fades in and rises a little)
+        // (while it arrives it fades in and rises a little: this alone moves it in, as on
+        // Windows; the window is shown plainly)
         let t = self.view.arrived();
         self.surface.set_alpha((t * 255.0).round() as u8);
         let m = M as f64;
@@ -220,7 +221,8 @@ pub fn is_open() -> bool {
 pub fn close() {
     if let Some(p) = PRINT.with(|t| t.try_borrow_mut().ok().and_then(|mut g| g.take())) {
         super::stop_timer(super::Timer::Print);
-        p.surface.close();
+        // (its short way out: fade.rs)
+        super::fade::fade_out(p.surface);
     }
 }
 
@@ -251,7 +253,7 @@ pub fn open(img: Image) -> bool {
     PRINT.with(|c| *c.borrow_mut() = Some(p));
     PRINT.with(|c| {
         if let Some(p) = c.borrow().as_ref() {
-            p.surface.appear(true);
+            p.surface.show(true);
         }
     });
     // The printers are asked once the window shows (a printer on the network can take a
@@ -286,7 +288,7 @@ fn perform(act: Act) {
                         p.ask(None);
                         p.render();
                     }
-                    p.surface.appear(true);
+                    p.surface.show(true);
                 });
             });
         }
@@ -304,7 +306,7 @@ fn perform(act: Act) {
                         p.ask(Some(info));
                     }
                     p.render();
-                    p.surface.appear(true);
+                    p.surface.show(true);
                 }
             });
         }

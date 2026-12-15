@@ -87,13 +87,28 @@ pub fn end_capture() {
 }
 
 pub fn close() {
+    close_with(false);
+}
+
+/// Closed by the user (Esc, a click beside it, the menu bar icon again): it goes its short way
+/// out (fade.rs). A row's command closes it at once instead (`close`): a capture must neither
+/// wait for it nor find it.
+pub fn dismiss() {
+    close_with(true);
+}
+
+fn close_with(fade: bool) {
     end_capture();
     if let Some(f) = FLY.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
         panel::closed();
         if !crate::update::checking() {
             super::stop_timer(super::Timer::Panel);
         }
-        f.surface.close();
+        if fade {
+            super::fade::fade_out(f.surface);
+        } else {
+            f.surface.close();
+        }
         unsafe {
             if let Some(app) = &f.before {
                 let _: bool = msg_send![&**app, activateWithOptions: 0usize];
@@ -163,11 +178,11 @@ pub fn event(ev: Ev) {
         Err(_) => None,
     });
     match act {
-        Some(Act::Close) => close(),
+        Some(Act::Close) => dismiss(),
         // (the keyboard went elsewhere, as it does when the menu bar icon is pressed: that
         // press must not open it again; any other close leaves the icon free)
         Some(Act::Lost) => {
-            close();
+            dismiss();
             CLOSED.with(|c| c.set(Some(Instant::now())));
         }
         Some(Act::Click(item)) => click(item),

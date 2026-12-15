@@ -441,6 +441,10 @@ pub fn capture_points_behind(x: f64, y: f64, w: f64, h: f64, own: u32) -> Option
 /// A picture of a rectangle of the screen (points), as (width, height, BGRA pixels). Windows
 /// kept out of captures are not in it.
 pub fn capture_points(x: f64, y: f64, w: f64, h: f64) -> Option<(i32, i32, Vec<u8>)> {
+    // (a window on its way out is never in the glass of the one that opens next)
+    if super::fade::end_all() {
+        std::thread::sleep(std::time::Duration::from_millis(34));
+    }
     if w <= 0.0 || h <= 0.0 {
         return None;
     }
