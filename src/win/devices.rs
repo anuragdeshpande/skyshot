@@ -38,6 +38,9 @@ struct Win {
     view: View,
     started: Instant,
     tracking: bool,
+    /// Where the pointer is on the window while it is there (pixels): what it is on is looked
+    /// at again whenever the window is drawn, as the list can change under a still pointer.
+    mouse: Option<(i32, i32)>,
     fade: super::fade::Fade,
 }
 
@@ -60,10 +63,17 @@ impl Win {
             self.view.editing = None;
             self.view.removing = None;
         }
+        // (the computers can come, go or change places under a still pointer: what it is on
+        // is what is there now)
+        if let Some((mx, my)) = self.mouse {
+            self.view.hover = self.item_at(mx, my);
+        }
         let (lw, lh) = (self.layer.w, self.layer.h);
         draw(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref());
         let (a, dy) = self.fade.step(self.hwnd, self.s);
         self.layer.present(self.hwnd, self.x, self.y + dy, a);
+        // (a new page, a row that moves or comes, a hover or a press: frames meanwhile)
+        self.frames();
     }
 
     /// The window came onto a screen of another scale (WM_DPICHANGED): laid out, drawn and put
@@ -132,7 +142,7 @@ pub fn open() {
         let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_APPWINDOW, class.as_ptr(), wide("Skyshot Devices").as_ptr(), WS_POPUP, x, y, ww, wh, null_mut(), null_mut(), hinst, null_mut());
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
         let view = View { page: Page::Main, hover: None, sync: sync::view(), typed: String::new(), share_clip: crate::config::get().share_clip, share_pictures: crate::config::get().share_pictures, clip_note: None, error: String::new(), phase: 0.0, editing: None, caret: None, removing: None };
-        let mut w = Win { hwnd, layer, bd, s, x, y, view, started: Instant::now(), tracking: false, fade: super::fade::Fade::new() };
+        let mut w = Win { hwnd, layer, bd, s, x, y, view, started: Instant::now(), tracking: false, mouse: None, fade: super::fade::Fade::new() };
         crate::ui::devices::opened();
         w.render();
         WIN.with(|c| *c.borrow_mut() = Some(w));
@@ -346,24 +356,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     TrackMouseEvent(&mut t);
                     w.tracking = true;
                 }
+                w.mouse = Some((mx, my));
                 let h = w.item_at(mx, my);
                 if h != w.view.hover {
                     w.view.hover = h;
                     w.render();
-                    if crate::ui::devices::animating() {
-                        SetTimer(hwnd, T_FRAME, 15, None);
-                    }
                 }
                 Some(Act::None)
             }
             WM_MOUSELEAVE => {
                 w.tracking = false;
-                if w.view.hover.take().is_some() {
-                    w.render();
-                    if crate::ui::devices::animating() {
-                        SetTimer(hwnd, T_FRAME, 15, None);
-                    }
-                }
+                w.mouse = None;
+                // (a button held down while the pointer left: given up, it eases back)
+                crate::ui::devices::release();
+                w.view.hover = None;
+                w.render();
+                Some(Act::None)
+            }
+            // A button held down shows so at once; it acts when let go, as before.
+            WM_LBUTTONDOWN => {
+                crate::ui::devices::press(w.item_at(mx, my));
+                w.render();
                 Some(Act::None)
             }
             WM_SETCURSOR if (lp & 0xffff) as u32 == HTCLIENT => {
@@ -371,7 +384,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some(Act::None)
             }
             // (a click on an empty spot keeps a name being typed, as on a Mac)
-            WM_LBUTTONUP => Some(match w.item_at(mx, my) {
+            WM_LBUTTONUP => Some(match {
+                crate::ui::devices::release();
+                w.item_at(mx, my)
+            } {
                 // (a click in the name being typed puts the caret there)
                 Some(Item::Name(n)) if w.view.editing.is_some() && crate::ui::devices::row_of(&w.view, n).map(|r| r.0) == w.view.editing.as_ref().map(|e| e.0.clone()) => {
                     w.view.caret = Some(crate::ui::devices::caret_at(&w.view, mx as f32 / w.s - M, w.s));
