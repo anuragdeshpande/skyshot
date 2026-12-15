@@ -655,6 +655,8 @@ fn perform(id: u32, act: Act) {
                 crate::sound::play(crate::sound::Sound::TextCopied);
                 if super::signal::may_show() {
                     with_pin(id, |p| p.sign("Copied"));
+                    // (the word beside the pointer: the picture itself only pulses)
+                    super::signal::chip_by_pointer("Copied");
                 }
             } else {
                 crate::sound::play(crate::sound::Sound::Error);

@@ -76,8 +76,15 @@ pub fn chip_at(word: &str, x: f64, y: f64) {
     }
     let Some(screen) = capture::screen_at(x, y) else { return };
     let (vx, vy, vw, vh) = screen.visible;
-    let (cx, cy) = signal::chip_above(word, x as f32, y as f32, [vx as f32, vy as f32, vw as f32, vh as f32], 1.0);
+    // (beside the pointer's arrow, where it is still: `signal::chip_by`, as on Windows)
+    let (cx, cy) = signal::chip_by(word, x as f32, y as f32, [vx as f32, vy as f32, vw as f32, vh as f32], 1.0);
     show_chip(word, cx as f64, cy as f64, screen.scale);
+}
+
+/// The chip beside the pointer where it is now (the history's row, a pin's Copy).
+pub fn chip_by_pointer(word: &str) {
+    let (x, y) = capture::mouse();
+    chip_at(word, x, y);
 }
 
 /// The chip's window, its middle at (cx, cy) on the screen in points, on a screen of `scale`.
@@ -181,7 +188,7 @@ pub fn test_drive() {
     });
     later(1.4, move || {
         super::history::test_key(36, "\r");
-        say(format!("history, Return: sign {:?}, window open {}", super::history::test_sign(), super::history::is_open()));
+        say(format!("history, Return: sign {:?}, window open {}; the chip {:?} (the pointer at {:?})", super::history::test_sign(), super::history::is_open(), test_chip(), capture::mouse()));
     });
     later(1.6, move || say(format!("history after 0.2 s: sign {:?}, window open {}", super::history::test_sign(), super::history::is_open())));
     later(2.0, move || say(format!("history after 0.6 s: window open {} (gone after the wait)", super::history::is_open())));
@@ -204,7 +211,7 @@ pub fn test_drive() {
     later(5.0, move || say(format!("the pin after 1.2 s: {:?}", super::pin::test_sign())));
     later(5.2, move || {
         super::pin::test_copy_save(true);
-        say(format!("pin, Copy: {:?}", super::pin::test_sign()));
+        say(format!("pin, Copy: {:?}; the chip {:?} (the pointer at {:?})", super::pin::test_sign(), test_chip(), capture::mouse()));
         let had = hush();
         say(format!("before the screen is taken: hushed {had}, the pin says {:?}", super::pin::test_sign()));
     });

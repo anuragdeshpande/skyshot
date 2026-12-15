@@ -656,7 +656,13 @@ fn said(id: &(bool, String), did: Did) -> bool {
         w.render();
         super::log(&format!("history: the row says {}", did.word()));
         true
-    })
+    }) && {
+        // (the word beside the pointer: the row itself only pulses)
+        if super::signal::may_show() {
+            super::signal::chip_by_pointer(did.word());
+        }
+        true
+    }
 }
 
 fn perform(act: Act) {
@@ -833,6 +839,9 @@ fn put_and(e: Entry, paste: bool) {
             if !keys {
                 w.flash = Some((e.id(), 0.0, Did::Copied));
                 w.last = Instant::now();
+                if super::signal::may_show() {
+                    super::signal::chip_by_pointer(Did::Copied.word());
+                }
             }
             w.render();
         }
@@ -916,7 +925,12 @@ fn sign(e: &Entry, did: Did) -> bool {
         w.last = Instant::now();
         w.render();
         true
-    })
+    }) && {
+        // (the word beside the pointer: the row itself only pulses; the chip outlives the
+        // window that closes after it)
+        super::signal::chip_by_pointer(did.word());
+        true
+    }
 }
 
 /// (before the screen is taken) The sign of what was done goes at once: it is never in a
