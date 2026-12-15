@@ -25,6 +25,7 @@ pub mod secret;
 pub mod settings;
 pub mod setup;
 pub mod setupwin;
+pub mod signal;
 pub mod sound;
 pub mod text;
 pub mod thumb;

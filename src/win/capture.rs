@@ -41,6 +41,8 @@ pub unsafe fn draw_cursor(dc: HDC, ox: i32, oy: i32) {
 /// Every monitor in one picture. (In test mode `SKYSHOT_SELFTEST_SCREEN=file.png`, a made-up
 /// picture, stands in for the screen: for pictures of the overlay that are published.)
 pub fn capture(with_cursor: bool) -> Option<Shot> {
+    // (the sign of something just done is never in the picture: ui/signal.rs)
+    super::signal::hush();
     // (a made-up screen asked for but not readable, a wrong path or a broken file: nothing at
     // all, never the real screen in its place)
     if let Some(f) = crate::test_env("SKYSHOT_SELFTEST_SCREEN") {

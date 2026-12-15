@@ -175,7 +175,8 @@ pub fn cancel_join() {
 
 /// Puts a screenshot that arrived on this computer's clipboard (given by the system, as for
 /// text: it hands the PNG over to its main thread).
-static DELIVER_PICTURE: OnceLock<fn(Vec<u8>)> = OnceLock::new();
+/// (with the name of the computer it came from, as this one shows it; empty when unknown)
+static DELIVER_PICTURE: OnceLock<fn(Vec<u8>, String)> = OnceLock::new();
 /// Whether screenshots that come are taken ("Share copied screenshots"; the system says).
 static TAKE_PICTURES: AtomicBool = AtomicBool::new(true);
 
@@ -287,7 +288,8 @@ static ANSWERED: Mutex<Option<HashMap<IpAddr, Instant>>> = Mutex::new(None);
 static TEST_LOOPBACK: AtomicBool = AtomicBool::new(false);
 /// Puts a clip that arrived on this computer's clipboard (given by the system; it hands the
 /// text over to its main thread).
-static DELIVER: OnceLock<fn(String)> = OnceLock::new();
+/// (with the name of the computer it came from, as this one shows it; empty when unknown)
+static DELIVER: OnceLock<fn(String, String)> = OnceLock::new();
 /// The checksum of the last copied text that came in, and when: putting it on the clipboard
 /// changes the clipboard, and that change is not sent back. (Only for a few seconds: copied
 /// again later by hand, the same text goes out like any other.)
@@ -1266,7 +1268,7 @@ fn read_frame_by(s: &mut TcpStream, max: usize, deadline: Instant) -> std::io::R
 // ---- copied text ----
 
 /// Gives the function that puts a clip that arrived on this computer's clipboard.
-pub fn on_clip(f: fn(String)) {
+pub fn on_clip(f: fn(String, String)) {
     let _ = DELIVER.set(f);
 }
 
@@ -1324,7 +1326,7 @@ pub fn send_picture(png: Vec<u8>) -> bool {
 }
 
 /// Gives the function that puts a screenshot that arrived on this computer's clipboard.
-pub fn on_picture(f: fn(Vec<u8>)) {
+pub fn on_picture(f: fn(Vec<u8>, String)) {
     let _ = DELIVER_PICTURE.set(f);
 }
 
@@ -1362,7 +1364,7 @@ fn received_picture(png: Vec<u8>, from: &Id) {
     let name = lock().peers.get(from).map(|p| p.shown()).unwrap_or_default();
     crate::history::add_image(&img, &png, Some(&name));
     if let Some(f) = DELIVER_PICTURE.get() {
-        f(png);
+        f(png, name);
     }
 }
 
@@ -1564,7 +1566,7 @@ fn received(text: String, from: &Id) {
     let name = lock().peers.get(from).map(|p| p.shown()).unwrap_or_default();
     crate::history::add(&t, Some(&name));
     if let Some(f) = DELIVER.get() {
-        f(t);
+        f(t, name);
     }
 }
 
@@ -1720,7 +1722,7 @@ pub fn test_main() {
     }
     // (a file stands in for the clipboard: what arrives is appended to it)
     if crate::test_env("SKYSHOT_SYNC_CLIP").is_some() {
-        on_clip(|t| {
+        on_clip(|t, _from| {
             if let Some(f) = crate::test_env("SKYSHOT_SYNC_CLIP") {
                 if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
                     let _ = writeln!(out, "{t}");
@@ -1737,7 +1739,7 @@ pub fn test_main() {
     let mut to_send = std::env::var("SKYSHOT_SYNC_TEXT").ok();
     let mut picture = crate::test_env("SKYSHOT_SYNC_PICTURE").and_then(|p| std::fs::read(p).ok());
     if crate::test_env("SKYSHOT_SYNC_CLIP").is_some() {
-        on_picture(|png| {
+        on_picture(|png, _from| {
             if let Some(f) = crate::test_env("SKYSHOT_SYNC_CLIP") {
                 let _ = std::fs::write(format!("{f}.png"), &png);
             }
