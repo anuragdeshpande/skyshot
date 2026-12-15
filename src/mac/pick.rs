@@ -43,8 +43,8 @@ pub fn close() {
     close_with(false);
 }
 
-/// Closed without a pick (Esc, a click elsewhere): its short way out (fade.rs, W09, as on
-/// Windows). A pick closes it at once: what was asked for comes next.
+/// Closed by the user, with a pick or without one (Esc, a click elsewhere): its short way out
+/// (fade.rs, W09, as on Windows). Nothing waits for it: what was picked is done at once.
 fn cancel() {
     close_with(true);
 }
@@ -116,7 +116,7 @@ pub fn open(title: &str, rows: &[String], marks: &[bool], then: impl FnOnce(usiz
 /// The row is picked: the list goes, then what was asked for is done.
 fn pick_row(i: usize) {
     let then = PICK.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.as_mut().and_then(|p| p.then.take())));
-    close();
+    cancel();
     if let Some(f) = then {
         f(i);
     }
