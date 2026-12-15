@@ -140,13 +140,25 @@ pub fn end_capture() {
     }
 }
 
+/// Closes the panel at once: a row was clicked, and what it asked for follows (a capture
+/// must not wait for it, nor find it on the screen).
 pub fn close() {
+    close_with(false);
+}
+
+/// The panel is dismissed (Esc, or a click beside it): it fades out over 110 ms, taking no
+/// clicks (win/fade.rs); never in a capture that follows.
+fn dismiss() {
+    close_with(true);
+}
+
+fn close_with(fade: bool) {
     end_capture();
     panel::closed();
     if let Some(f) = FLY.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
-        unsafe {
-            DestroyWindow(f.hwnd);
-        }
+        unsafe { KillTimer(f.hwnd, T_MOVE) };
+        let a = if fade { f.fade.alpha_now() } else { 0 };
+        super::fade::fade_out(f.hwnd, f.layer, f.x, f.y, a);
     }
 }
 
@@ -212,7 +224,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if msg == WM_ACTIVATE && is_open() {
                         LOST.with(|c| c.set(Some(std::time::Instant::now())));
                     }
-                    close()
+                    dismiss()
                 }
                 Act::Click(item) => click(item),
                 Act::SetKey(h) => set_key(h),

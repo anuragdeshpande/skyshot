@@ -1,5 +1,6 @@
 //! The window of Skyshot's own small notes (how one is drawn: ui/note.rs). One at a time, bottom centre of the screen the mouse is on; it fades
-//! in, stays a few seconds and fades out. A click opens the folder of the file it names.
+//! in, stays a few seconds and fades out. A click opens the folder of the file it names. A note
+//! with a button stays while the pointer is on it.
 
 use crate::glass::{self, Layer};
 use crate::ui::note::{self, H, M};
@@ -15,6 +16,8 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
 struct Toast {
     hwnd: HWND,
     layer: Layer,
@@ -28,6 +31,54 @@ struct Toast {
     /// What the note says (its title, its text, whether it has the button) and the scale it is
     /// drawn at: it is shown again so when the scaling changes under it.
     note: (String, String, bool, f32),
+    /// Windows keeps its window out of captures. When it will not, the note goes before the
+    /// screen is taken (`hush`), and none shows while a recording runs.
+    kept_out: bool,
+    /// Windows was asked to say when the pointer leaves it (`TrackMouseEvent`).
+    tracking: bool,
+}
+
+impl Toast {
+    /// How see-through it is now (0 to 255); None once it is over.
+    fn alpha(&self) -> Option<u8> {
+        note::alpha_at(self.start.elapsed().as_millis(), self.hold)
+    }
+
+    /// Whether the pointer is on the note itself (not on its shadow around it).
+    fn pointer_on(&self) -> bool {
+        let Some(a) = self.action.as_ref() else { return false };
+        let mut pt: POINT = unsafe { zeroed() };
+        if unsafe { GetCursorPos(&mut pt) } == 0 {
+            return false;
+        }
+        let m = (M * a.s).round() as i32;
+        let (x, y) = (self.pos.0 + m, self.pos.1 + m);
+        pt.x >= x && pt.x < x + a.size.0 && pt.y >= y && pt.y < y + a.size.1
+    }
+
+    /// Draws the note with its button lit or not, as see-through as it is at this moment.
+    fn light(&mut self, hot: bool) {
+        let Some(a) = self.action.as_mut() else { return };
+        if a.hot == hot {
+            return;
+        }
+        a.hot = hot;
+        let (lw, lh) = (self.layer.w, self.layer.h);
+        note::render_with(self.layer.bytes(), lw, lh, a.s, &a.title, &a.detail, a.bd.as_ref(), a.size.0, a.size.1, true, Some((TRIM, hot)));
+        if let Some(alpha) = self.alpha() {
+            self.layer.present(self.hwnd, self.pos.0, self.pos.1, alpha);
+        }
+    }
+}
+
+/// (before the screen is taken) A note Windows will not keep out of captures goes: it must not
+/// be in the picture. True when there was one.
+pub fn hush() -> bool {
+    let unkept = TOAST.with(|t| t.try_borrow().map(|g| g.as_ref().is_some_and(|t| !t.kept_out)).unwrap_or(false));
+    if unkept {
+        close();
+    }
+    unkept
 }
 
 struct Action {
@@ -114,8 +165,13 @@ fn show_note(title: &str, detail: &str, trim: bool) {
         }
         // A note never shows up in a screenshot or a recording (the test switch lets a
         // screen grab see it, to check its look).
-        if std::env::var_os("SKYSHOT_SELFTEST_TOAST").is_none() {
-            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        // (the test that grabs the screen to see it counts it as kept out: it is meant to be seen)
+        let kept_out = std::env::var_os("SKYSHOT_SELFTEST_TOAST").is_some() || SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0;
+        // (where Windows will not keep it out, it does not show while a recording runs: it
+        // would be in it)
+        if !kept_out && !super::signal::may_show() {
+            DestroyWindow(hwnd);
+            return;
         }
         let Some(mut layer) = Layer::new(ww, wh) else {
             DestroyWindow(hwnd);
@@ -129,7 +185,7 @@ fn show_note(title: &str, detail: &str, trim: bool) {
         layer.present(hwnd, x, y, 0);
         let action = trim.then(|| Action { title: title.to_string(), detail: detail.clone(), bd, s, size: (pw, ph), w, hot: false });
         let note = (title.to_string(), said, trim, s);
-        TOAST.with(|t| *t.borrow_mut() = Some(Toast { hwnd, layer, pos: (x, y), start: Instant::now(), hold, file, action, note }));
+        TOAST.with(|t| *t.borrow_mut() = Some(Toast { hwnd, layer, pos: (x, y), start: Instant::now(), hold, file, action, note, kept_out, tracking: false }));
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(hwnd, 1, 16, None);
     }
@@ -174,11 +230,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER => {
             // How see-through the note is at this moment; None once it is over.
+            // (a note with a button stays for as long as the pointer is on it, moving or not)
             let alpha = TOAST.with(|t| {
-                let g = t.try_borrow().ok()?;
-                let t = g.as_ref().filter(|t| t.hwnd == hwnd)?;
+                let mut g = t.try_borrow_mut().ok()?;
+                let t = g.as_mut().filter(|t| t.hwnd == hwnd)?;
                 let e = t.start.elapsed().as_millis();
-                let Some(a) = note::alpha_at(e, t.hold) else { return Some(None) };
+                let held = note::held_at(e, t.pointer_on());
+                if held != e {
+                    t.start = Instant::now() - std::time::Duration::from_millis(held as u64);
+                }
+                let Some(a) = t.alpha() else { return Some(None) };
                 t.layer.present(t.hwnd, t.pos.0, t.pos.1, a);
                 Some(Some(()))
             });
@@ -188,23 +249,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return 0;
         }
         WM_MOUSEMOVE => {
-            // A note with a button: the button lights under the pointer, and the note stays
-            // for as long as the pointer moves on it.
+            // A note with a button: the button lights under the pointer (drawn as see-through
+            // as the note is at that moment: no bright frame while it fades in), and Windows
+            // says when the pointer leaves, so that it is not left lit.
             let (mx, my) = ((lp & 0xffff) as i16 as f32, ((lp >> 16) & 0xffff) as i16 as f32);
             TOAST.with(|t| {
                 let Ok(mut g) = t.try_borrow_mut() else { return };
                 let Some(t) = g.as_mut().filter(|t| t.hwnd == hwnd) else { return };
-                let Some(a) = t.action.as_mut() else { return };
+                let Some(a) = t.action.as_ref() else { return };
                 let hot = note::on_action(a.w, TRIM, a.s, mx / a.s - M, my / a.s - M);
-                if t.start.elapsed().as_millis() > note::FADE_IN {
-                    t.start = Instant::now() - std::time::Duration::from_millis(note::FADE_IN as u64);
+                if !t.tracking {
+                    let mut tme: windows_sys::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT = zeroed();
+                    tme.cbSize = size_of::<windows_sys::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT>() as u32;
+                    tme.dwFlags = windows_sys::Win32::UI::Input::KeyboardAndMouse::TME_LEAVE;
+                    tme.hwndTrack = hwnd;
+                    t.tracking = windows_sys::Win32::UI::Input::KeyboardAndMouse::TrackMouseEvent(&mut tme) != 0;
                 }
-                if hot != a.hot {
-                    a.hot = hot;
-                    let (lw, lh) = (t.layer.w, t.layer.h);
-                    note::render_with(t.layer.bytes(), lw, lh, a.s, &a.title, &a.detail, a.bd.as_ref(), a.size.0, a.size.1, true, Some((TRIM, hot)));
-                    t.layer.present(t.hwnd, t.pos.0, t.pos.1, 255);
-                }
+                t.light(hot);
+            });
+            return 0;
+        }
+        WM_MOUSELEAVE => {
+            TOAST.with(|t| {
+                let Ok(mut g) = t.try_borrow_mut() else { return };
+                let Some(t) = g.as_mut().filter(|t| t.hwnd == hwnd) else { return };
+                t.tracking = false;
+                t.light(false);
             });
             return 0;
         }

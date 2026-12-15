@@ -22,6 +22,9 @@ struct Pick {
     s: f32,
     pos: (i32, i32),
     view: View,
+    /// Its arrival: it fades in and rises a little, as every window (win/fade.rs; the Mac's
+    /// list does the same).
+    fade: super::fade::Fade,
     /// What is done with the row picked.
     then: Option<Box<dyn FnOnce(usize)>>,
 }
@@ -34,7 +37,8 @@ impl Pick {
     fn render(&mut self) {
         let (lw, lh) = (self.layer.w, self.layer.h);
         pick::draw(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref());
-        self.layer.present(self.hwnd, self.pos.0, self.pos.1, 255);
+        let (a, dy) = self.fade.step(self.hwnd, self.s);
+        self.layer.present(self.hwnd, self.pos.0, self.pos.1 + dy, a);
     }
 }
 
@@ -90,7 +94,7 @@ pub fn open(title: &str, rows: &[String], marks: &[bool], then: impl FnOnce(usiz
             DestroyWindow(hwnd);
             return;
         };
-        let mut p = Pick { hwnd, layer, bd, s, pos: (x, y), view, then: Some(Box::new(then)) };
+        let mut p = Pick { hwnd, layer, bd, s, pos: (x, y), view, then: Some(Box::new(then)), fade: super::fade::Fade::new() };
         p.render();
         PICK.with(|c| *c.borrow_mut() = Some(p));
         ShowWindow(hwnd, SW_SHOW);
@@ -111,6 +115,16 @@ fn pick_row(i: usize) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let (mx, my) = ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
     match msg {
+        WM_TIMER if wp == super::fade::T_FADE => {
+            PICK.with(|c| {
+                if let Ok(mut g) = c.try_borrow_mut() {
+                    if let Some(p) = g.as_mut().filter(|p| p.hwnd == hwnd) {
+                        p.render();
+                    }
+                }
+            });
+            return 0;
+        }
         WM_MOUSEMOVE => {
             PICK.with(|c| {
                 if let Ok(mut g) = c.try_borrow_mut() {

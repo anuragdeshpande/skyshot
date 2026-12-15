@@ -18,7 +18,7 @@ use tiny_skia::Pixmap;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::SystemInformation::GetTickCount;
+use std::time::Instant;
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -45,6 +45,10 @@ struct Win {
     y: i32,
     view: View,
     tracking: bool,
+    /// Since when the administrator's part runs: its bar starts at the same place each time.
+    working: Instant,
+    /// Its arrival: it fades in and rises a little, as the update window does (win/fade.rs).
+    fade: super::fade::Fade,
 }
 
 thread_local! {
@@ -62,7 +66,8 @@ impl Win {
         let (lw, lh) = (self.layer.w, self.layer.h);
         draw(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref(), &setup::program_dir().to_string_lossy());
         if !self.hwnd.is_null() {
-            self.layer.present(self.hwnd, self.x, self.y, 255);
+            let (a, dy) = self.fade.step(self.hwnd, self.s);
+            self.layer.present(self.hwnd, self.x, self.y + dy, a);
         }
     }
 
@@ -88,10 +93,12 @@ impl Win {
 fn start_work(w: &mut Win) {
     w.view.page = Page::Working;
     w.view.hover = None;
+    w.working = Instant::now();
     w.render();
     let hwnd = w.hwnd as isize;
-    unsafe {
-        SetTimer(w.hwnd, 1, 30, None);
+    // (frames for the travelling bar; with less motion it stands still: none)
+    if !crate::ui::anim::reduced() {
+        unsafe { SetTimer(w.hwnd, 1, 30, None) };
     }
     std::thread::spawn(move || {
         let code = match setup::install_admin() {
@@ -178,7 +185,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some(false)
             }
             WM_TIMER => {
-                w.view.phase = (GetTickCount() % 1600) as f32 / 1600.0;
+                w.view.phase = (w.working.elapsed().as_millis() % 1600) as f32 / 1600.0;
                 w.render();
                 Some(false)
             }
@@ -263,7 +270,7 @@ pub fn run(mode: Mode, autostart: bool, now: bool) -> Outcome {
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return Outcome::Cancelled };
         let update = setup::program_dir().join("skyshot.exe").exists();
         let view = View { mode, page: Page::Ask, update, autostart, hover: None, phase: 0.0 };
-        let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false };
+        let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, working: Instant::now(), fade: super::fade::Fade::new() };
         w.render();
         OUTCOME.with(|o| *o.borrow_mut() = None);
         WIN.with(|c| *c.borrow_mut() = Some(w));

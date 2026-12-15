@@ -536,7 +536,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         for (t, y) in [("Printer", printer), ("Size", size), ("Orientation", turn), ("Copies", copies), ("Print in", color)] {
             labels.push((t.to_string(), lx, y + (ROW - th(Font::Small)) / 2.0, Font::Small, muted()));
         }
-        labels.push((v.hint().to_string(), lx + LW, size + ROW + 5.0, Font::Small, faint()));
+        labels.push((v.hint().to_string(), lx + LW, size + ROW + 5.0, Font::Small, muted()));
 
         // The choices of several: a lit part that glides under the one chosen.
         let chosen = [3usize, 3, 2];
@@ -588,7 +588,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     if hot {
                         hover_tile(&mut pm, u(x), u(y), (tw(t, Font::Small) + 8.0) * s, h * s, 6.0 * s, 1.0, false, false, s);
                     }
-                    labels.push((t.to_string(), x + 4.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if on { ACCENT } else { faint() }));
+                    labels.push((t.to_string(), x + 4.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if on { tool_ink() } else { faint() }));
                 }
                 Item::Size(_) | Item::Turn(_) | Item::Color(_) => {
                     let (t, lit) = match item {

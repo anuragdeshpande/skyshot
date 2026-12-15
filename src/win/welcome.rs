@@ -233,8 +233,10 @@ pub fn close() {
             KillTimer(w.hwnd, T_FRAME);
             KillTimer(w.hwnd, T_WATCH);
             KillTimer(w.hwnd, T_TRY);
-            DestroyWindow(w.hwnd);
         }
+        // (it fades out over 110 ms, taking no clicks: win/fade.rs)
+        let a = (anim::ease_out(w.shown) * 255.0) as u8;
+        super::fade::fade_out(w.hwnd, w.layer, w.x, w.y, a);
     }
 }
 

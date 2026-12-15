@@ -73,6 +73,13 @@ pub fn hold_ms(detail: &str) -> u128 {
     2400 + (detail.chars().count() as u128).min(120) * 35
 }
 
+/// How far into its time a note with a button is, `e` milliseconds after it appeared, while
+/// the pointer is on it (`on`): held whole (its time starts again where it became whole), so
+/// that a pointer that rests on it, moving or not, keeps it; where it is not, `e`.
+pub fn held_at(e: u128, on: bool) -> u128 {
+    if on && e > FADE_IN { FADE_IN } else { e }
+}
+
 /// How see-through the note is `e` milliseconds after it appeared (0 to 255); None once it
 /// is over.
 pub fn alpha_at(e: u128, hold: u128) -> Option<u8> {
@@ -167,6 +174,20 @@ mod tests {
                 assert_eq!(fit(&m, (380.0 * s) as i32, s), m);
             }
         }
+    }
+
+    /// A pointer resting on a note with a button keeps it whole, as long as it rests there,
+    /// even fading out; once it leaves, the note's time runs on from there.
+    #[test]
+    fn a_note_with_a_button_stays_while_the_pointer_rests_on_it() {
+        // (fading in: it keeps fading in)
+        assert_eq!(held_at(60, true), 60);
+        // (whole, or already fading out: whole again, its time from where it became whole)
+        assert_eq!(held_at(5000, true), FADE_IN);
+        assert_eq!(held_at(FADE_IN + ACTION_HOLD_MS + 100, true), FADE_IN);
+        assert_eq!(alpha_at(held_at(FADE_IN + ACTION_HOLD_MS + 100, true), ACTION_HOLD_MS), Some(255));
+        // (elsewhere: its time as it is)
+        assert_eq!(held_at(5000, false), 5000);
     }
 
     #[test]

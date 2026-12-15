@@ -47,6 +47,8 @@ struct Trim {
     tracking: bool,
     /// While the film plays: what stops it.
     stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Its arrival: it fades in and rises a little, as on the Mac (win/fade.rs).
+    fade: super::fade::Fade,
 }
 
 thread_local! {
@@ -57,7 +59,8 @@ impl Trim {
     fn render(&mut self) {
         let (lw, lh) = (self.layer.w, self.layer.h);
         ui::draw(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref(), self.pic.as_ref());
-        self.layer.present(self.hwnd, self.pos.0, self.pos.1, 255);
+        let (a, dy) = self.fade.step(self.hwnd, self.s);
+        self.layer.present(self.hwnd, self.pos.0, self.pos.1 + dy, a);
     }
 
     /// The window's size in pixels at a scale.
@@ -249,7 +252,7 @@ pub fn open(path: &Path) -> bool {
                 }
             }
         });
-        let mut t = Trim { hwnd, layer, bd, s, pos: (x, y), view, path: path.to_path_buf(), pic: None, shown: None, want, moving: None, tracking: false, stop: None };
+        let mut t = Trim { hwnd, layer, bd, s, pos: (x, y), view, path: path.to_path_buf(), pic: None, shown: None, want, moving: None, tracking: false, stop: None, fade: super::fade::Fade::new() };
         t.render();
         t.ask();
         TRIM.with(|c| *c.borrow_mut() = Some(t));
@@ -263,9 +266,9 @@ pub fn open(path: &Path) -> bool {
 pub fn close() {
     if let Some(mut t) = TRIM.with(|t| t.try_borrow_mut().ok().and_then(|mut g| g.take())) {
         t.stop_playing();
-        unsafe {
-            DestroyWindow(t.hwnd);
-        }
+        // (it fades out over 110 ms, taking no clicks: win/fade.rs)
+        let a = t.fade.alpha_now();
+        super::fade::fade_out(t.hwnd, t.layer, t.pos.0, t.pos.1, a);
     }
 }
 
@@ -326,6 +329,14 @@ fn point(lp: LPARAM) -> (i32, i32) {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_TIMER if wp == super::fade::T_FADE => {
+            TRIM.with(|c| {
+                if let Some(t) = c.try_borrow_mut().ok().as_mut().and_then(|g| g.as_mut()).filter(|t| t.hwnd == hwnd) {
+                    t.render();
+                }
+            });
+            return 0;
+        }
         // Onto a screen of another scale: drawn anew at it (`rescale`).
         super::layer::WM_DPICHANGED | super::layer::WM_DPI_LATER => {
             let (s, sug) = (super::layer::scale_of(hwnd, msg, wp), super::layer::suggested(msg, lp));

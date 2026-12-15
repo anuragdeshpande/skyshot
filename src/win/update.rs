@@ -368,8 +368,10 @@ fn close() {
     if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
         unsafe {
             KillTimer(w.hwnd, 1);
-            DestroyWindow(w.hwnd);
         }
+        // (it fades out over 110 ms, taking no clicks: win/fade.rs)
+        let a = w.fade.alpha_now();
+        super::fade::fade_out(w.hwnd, w.layer, w.x, w.y, a);
     }
 }
 
@@ -490,8 +492,9 @@ fn start_work() {
         w.view.hover = None;
         w.started = Instant::now();
         w.render();
-        unsafe {
-            SetTimer(w.hwnd, 1, 30, None);
+        // (frames for the travelling bar; with less motion it stands still: none)
+        if !crate::ui::anim::reduced() {
+            unsafe { SetTimer(w.hwnd, 1, 30, None) };
         }
         Some(w.release.clone())
     });

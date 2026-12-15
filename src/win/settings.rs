@@ -565,8 +565,21 @@ pub fn close() {
         }
         unsafe {
             KillTimer(w.hwnd, T_WATCH);
-            DestroyWindow(w.hwnd);
         }
+        // (it fades out over 110 ms, taking no clicks, and its preview with it when the
+        // preview stands out whole: win/fade.rs; a preview half out goes at once)
+        let mut w = w;
+        if let Some(mut side) = w.side.take() {
+            if let Some((px, py, _, a)) = side.put.filter(|p| p.2 == side.layer.w) {
+                if let Some(spare) = Layer::new(1, 1) {
+                    let layer = std::mem::replace(&mut side.layer, spare);
+                    let hwnd = std::mem::replace(&mut side.hwnd, null_mut());
+                    super::fade::fade_out(hwnd, layer, px, py, a);
+                }
+            }
+        }
+        let (x, y, a) = w.put.unwrap_or((w.x, w.y, 255));
+        super::fade::fade_out(w.hwnd, w.layer, x, y, a);
     }
     // (what was changed in it is in the settings file once it is gone: `config::update`
     // writes on a thread of its own, soon after each change)

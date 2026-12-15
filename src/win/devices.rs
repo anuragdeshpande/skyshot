@@ -46,6 +46,13 @@ thread_local! {
 }
 
 impl Win {
+    /// Frames while something moves (the tile, a switch's knob).
+    fn frames(&self) {
+        if crate::ui::devices::animating() {
+            unsafe { SetTimer(self.hwnd, T_FRAME, 15, None) };
+        }
+    }
+
     fn render(&mut self) {
         self.view.sync = sync::view();
         // (out of the group, or on another page, there is no row to rename or take out)
@@ -137,7 +144,8 @@ pub fn open() {
 
 fn close() {
     if let Some(w) = WIN.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
-        if w.view.page == Page::Code {
+        let shows_code = w.view.page == Page::Code;
+        if shows_code {
             sync::close_pairing();
         }
         // (a joining still on its way does not join behind a closed window)
@@ -149,8 +157,10 @@ fn close() {
             KillTimer(w.hwnd, T_TICK);
             KillTimer(w.hwnd, T_FRAME);
             crate::ui::devices::closed();
-            DestroyWindow(w.hwnd);
         }
+        // (it fades out over 110 ms; a pairing code it shows goes at once)
+        let a = if shows_code { 0 } else { w.fade.alpha_now() };
+        super::fade::fade_out(w.hwnd, w.layer, w.x, w.y, a);
     }
 }
 
@@ -255,12 +265,14 @@ fn click(w: &mut Win, item: Item) -> Act {
             // (off: text from the others is refused here too)
             crate::sync::take_text(w.view.share_clip);
             w.render();
+            w.frames();
         }
         (Item::SharePictures, _) => {
             crate::config::update(|c| c.share_pictures = !c.share_pictures);
             w.view.share_pictures = crate::config::get().share_pictures;
             sync::take_pictures(w.view.share_pictures);
             w.render();
+            w.frames();
         }
         (Item::Primary, Page::Main) => {
             if sync::open_pairing().is_some() {
@@ -277,6 +289,10 @@ fn click(w: &mut Win, item: Item) -> Act {
             w.view.error.clear();
             w.started = Instant::now();
             w.go(Page::Joining);
+            // (its bar travels on the frames, not on the half-second look: smooth)
+            if !crate::ui::anim::reduced() {
+                unsafe { SetTimer(w.hwnd, T_FRAME, 15, None) };
+            }
             return Act::Join(w.view.typed.clone());
         }
         (Item::Secondary, Page::Main) if w.view.sync.in_group => {
@@ -466,8 +482,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some(Act::None)
             }
             WM_TIMER if wp == T_FRAME => {
+                let joining = w.view.page == Page::Joining && !crate::ui::anim::reduced();
+                if joining {
+                    w.view.phase = (w.started.elapsed().as_millis() % 1600) as f32 / 1600.0;
+                }
                 w.render();
-                if !crate::ui::devices::animating() {
+                if !crate::ui::devices::animating() && !joining {
                     KillTimer(hwnd, T_FRAME);
                 }
                 Some(Act::None)

@@ -70,6 +70,9 @@ struct Motion {
     y: crate::ui::anim::Glide,
     h: crate::ui::anim::Glide,
     on: crate::ui::anim::Glide,
+    /// The knobs of the two sharing switches, 0 (off) to 1 (on), travelling as the Settings
+    /// window's do (140 ms); None until first drawn (they start where the settings are).
+    share: Option<[crate::ui::anim::Glide; 2]>,
 }
 
 thread_local! {
@@ -78,7 +81,7 @@ thread_local! {
 
 pub fn opened() {
     use crate::ui::anim::Glide;
-    MOTION.with(|m| *m.borrow_mut() = Some(Motion { y: Glide::at(0.0), h: Glide::at(0.0), on: Glide::at(0.0) }));
+    MOTION.with(|m| *m.borrow_mut() = Some(Motion { y: Glide::at(0.0), h: Glide::at(0.0), on: Glide::at(0.0), share: None }));
 }
 
 pub fn closed() {
@@ -87,7 +90,23 @@ pub fn closed() {
 
 /// True while the tile is still on its way.
 pub fn animating() -> bool {
-    !crate::ui::anim::reduced() && MOTION.with(|m| m.borrow().as_ref().map(|m| m.y.busy() || m.h.busy() || m.on.busy()).unwrap_or(false))
+    !crate::ui::anim::reduced() && MOTION.with(|m| m.borrow().as_ref().map(|m| m.y.busy() || m.h.busy() || m.on.busy() || m.share.is_some_and(|k| k.iter().any(|g| g.busy()))).unwrap_or(false))
+}
+
+/// Where the knob of sharing switch `k` (0 text, 1 pictures) is now, going to `on`: 0 (off)
+/// to 1 (on). Where it is at once without the window's motion, or with less motion.
+fn knob(k: usize, on: [bool; 2]) -> f32 {
+    let to = |b: bool| if b { 1.0 } else { 0.0 };
+    MOTION.with(|m| match m.borrow_mut().as_mut() {
+        Some(mo) if !crate::ui::anim::reduced() => {
+            let g = mo.share.get_or_insert_with(|| [crate::ui::anim::Glide::at(to(on[0])), crate::ui::anim::Glide::at(to(on[1]))]);
+            for (g, b) in g.iter_mut().zip(on) {
+                g.go(to(b), 0.14, true);
+            }
+            g[k].val().clamp(0.0, 1.0)
+        }
+        _ => to(on[k]),
+    })
 }
 
 /// Where the tile is drawn now (y, height, how much it shows), going to `row` ([y, height] of
@@ -305,7 +324,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
         // Header: the feather, the title, a line about what it is.
         draw_logo(&mut pm, u(P + 4.0), u(P + 2.0), 46.0 * s);
         big.push(("Devices".into(), P + 64.0, P + 2.0, 22.0, ink()));
-        labels.push(("Share between your computers on this network".into(), P + 64.0, P + 32.0, Font::Small, muted()));
+        labels.push(("Share between your computers on this network".into(), P + 64.0, P + 32.0, Font::Small, quiet()));
 
         // The card in the middle.
         let top = u(CARD_Y).round();
@@ -346,7 +365,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                         let before: String = shown_text.chars().take(at.saturating_sub(start)).collect();
                         let cx = fx + 8.0 + tw(&before, Font::Body) + if before.is_empty() { 0.0 } else { 1.0 };
                         fill_rect(&mut pm, u(cx), u(y + 10.0), (1.5 * s).max(1.0), (ROW_H - 20.0) * s, ACCENT, 255);
-                        labels.push((hint.into(), fx + fw - 8.0 - hw, y + (ROW_H - th(Font::Small)) / 2.0, Font::Small, faint()));
+                        labels.push((hint.into(), fx + fw - 8.0 - hw, y + (ROW_H - th(Font::Small)) / 2.0, Font::Small, soft()));
                         continue;
                     }
                     if v.removing.as_ref().is_some_and(|(r, _)| r == id) {
@@ -383,58 +402,59 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     labels.push((name.clone(), P + 44.0, y + (ROW_H - th(Font::Body)) / 2.0, Font::Body, soft()));
                     let state = if me { "This computer" } else if *on { "Connected" } else { "Not connected" };
                     let sw = tw(state, Font::Small);
-                    labels.push((state.into(), W - P - 14.0 - sw, y + (ROW_H - th(Font::Small)) / 2.0, Font::Small, muted()));
+                    labels.push((state.into(), W - P - 14.0 - sw, y + (ROW_H - th(Font::Small)) / 2.0, Font::Small, quiet()));
                     let dot = if me || *on { 0x34c759 } else { 0x8e8e93 };
                     fill_circle(&mut pm, u(W - P - 24.0 - sw), u(y + ROW_H / 2.0), 3.5 * s, dot, 255);
                 }
                 if rows.len() == 1 {
                     let t = "No other computer yet: Add device, then type its code there";
-                    labels.push((t.into(), mid - tw(t, Font::Small) / 2.0, CARD_Y + 4.0 + ROW_H + 22.0, Font::Small, muted()));
+                    labels.push((t.into(), mid - tw(t, Font::Small) / 2.0, CARD_Y + 4.0 + ROW_H + 22.0, Font::Small, quiet()));
                 } else if more > 0 {
                     let t = format!("and {more} more");
                     let y = CARD_Y + 4.0 + shown as f32 * ROW_H;
                     line(&mut pm, y);
-                    labels.push((t.clone(), P + 44.0, y + (ROW_H - th(Font::Small)) / 2.0, Font::Small, muted()));
+                    labels.push((t.clone(), P + 44.0, y + (ROW_H - th(Font::Small)) / 2.0, Font::Small, quiet()));
                 }
                 // What is shared: two switches under the list.
                 let text_line = match (&v.clip_note, v.share_clip) {
                     (Some(n), true) => (n.clone(), warn()),
-                    _ => ("What you copy here can be pasted on the others".to_string(), muted()),
+                    _ => ("What you copy here can be pasted on the others".to_string(), quiet()),
                 };
                 let rows = [
                     (Item::ShareClip, "Share copied text", text_line, v.share_clip),
-                    (Item::SharePictures, "Share copied screenshots", ("Screenshots you copy go to the others too".to_string(), muted()), v.share_pictures),
+                    (Item::SharePictures, "Share copied screenshots", ("Screenshots you copy go to the others too".to_string(), quiet()), v.share_pictures),
                 ];
-                for (k, (_item, title, (sub, sub_rgb), on)) in rows.into_iter().enumerate() {
+                for (k, (_item, title, (sub, sub_rgb), _on)) in rows.into_iter().enumerate() {
                     let y = SWITCH_Y + k as f32 * SWITCH_H;
                     line(&mut pm, y);
                     labels.push((title.into(), P + 12.0, y + 5.0, Font::Body, soft()));
                     labels.push((sub, P + 12.0, y + 24.0, Font::Small, sub_rgb));
                     let (sw, sh) = (36.0, 20.0);
                     let (sx, sy) = (W - P - 12.0 - sw, y + (SWITCH_H - sh) / 2.0);
-                    if on {
-                        fill_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, ACCENT, 255);
-                        fill_circle(&mut pm, u(sx + sw - 10.0), u(sy + 10.0), 6.5 * s, 0xffffff, 255);
-                    } else {
-                        fill_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, layer(), la(30));
-                        stroke_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, 1.0, layer(), la(36));
-                        fill_circle(&mut pm, u(sx + 10.0), u(sy + 10.0), 6.0 * s, muted(), 255);
-                    }
+                    // (its knob travels and its track fills as the Settings window's do)
+                    let k = knob(k, [v.share_clip, v.share_pictures]);
+                    let mix = crate::ui::anim::mix;
+                    fill_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, layer(), la(30));
+                    stroke_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, 1.0, layer(), (la(36) as f32 * (1.0 - k)) as u8);
+                    fill_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, ACCENT, (255.0 * k) as u8);
+                    let kx = mix(sx + 10.0, sx + sw - 10.0, k);
+                    fill_circle(&mut pm, u(kx), u(sy + 10.0), mix(6.0, 6.5, k) * s, muted(), 255);
+                    fill_circle(&mut pm, u(kx), u(sy + 10.0), mix(6.0, 6.5, k) * s, 0xffffff, (255.0 * k) as u8);
                 }
             }
             Page::Main => {
                 // Outside a group: what it is, and the two ways in.
                 draw_icon(&mut pm, Icon::Monitor, u(P + 26.0), u(CARD_Y + 30.0), 18.0 * s, muted());
                 labels.push(("Make a group on one computer".into(), P + 52.0, CARD_Y + 13.0, Font::Body, soft()));
-                labels.push(("Add device shows a six-digit code".into(), P + 52.0, CARD_Y + 32.0, Font::Small, muted()));
+                labels.push(("Add device shows a six-digit code".into(), P + 52.0, CARD_Y + 32.0, Font::Small, quiet()));
                 line(&mut pm, CARD_Y + 58.0);
                 draw_icon(&mut pm, Icon::Check, u(P + 26.0), u(CARD_Y + 84.0), 18.0 * s, muted());
                 labels.push(("Type it on the other one".into(), P + 52.0, CARD_Y + 67.0, Font::Body, soft()));
-                labels.push(("Join a group, then the code: they connect".into(), P + 52.0, CARD_Y + 86.0, Font::Small, muted()));
+                labels.push(("Join a group, then the code: they connect".into(), P + 52.0, CARD_Y + 86.0, Font::Small, quiet()));
                 line(&mut pm, CARD_Y + 112.0);
                 draw_icon(&mut pm, Icon::Info, u(P + 26.0), u(CARD_Y + 139.0), 18.0 * s, muted());
                 labels.push(("Encrypted, on your local network only".into(), P + 52.0, CARD_Y + 122.0, Font::Body, soft()));
-                labels.push(("No account, nothing goes to the internet".into(), P + 52.0, CARD_Y + 141.0, Font::Small, muted()));
+                labels.push(("No account, nothing goes to the internet".into(), P + 52.0, CARD_Y + 141.0, Font::Small, quiet()));
             }
             Page::Code => {
                 let (code, left) = v.sync.code.clone().unwrap_or_default();
@@ -442,9 +462,9 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 let (cw, _) = text::measure_px(&shown, 44.0 * s);
                 big.push((shown, mid - cw as f32 / s / 2.0, CARD_Y + 24.0, 44.0, ink()));
                 let t = "On the other computer: Devices, Join a group, this code";
-                labels.push((t.into(), mid - tw(t, Font::Small) / 2.0, CARD_Y + 92.0, Font::Small, muted()));
+                labels.push((t.into(), mid - tw(t, Font::Small) / 2.0, CARD_Y + 92.0, Font::Small, quiet()));
                 let t = format!("Good for {}:{:02}, and for one try", left / 60, left % 60);
-                labels.push((t.clone(), mid - tw(&t, Font::Small) / 2.0, CARD_Y + 114.0, Font::Small, faint()));
+                labels.push((t.clone(), mid - tw(&t, Font::Small) / 2.0, CARD_Y + 114.0, Font::Small, quiet()));
             }
             Page::Join | Page::Joining => {
                 // Six boxes, the digits typed so far in them.
@@ -465,18 +485,19 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     let (bx, bw, by) = (P + 60.0, W - 2.0 * P - 120.0, CARD_Y + 112.0);
                     fill_rrect(&mut pm, u(bx), u(by), bw * s, 4.0 * s, 2.0 * s, layer(), la(30));
                     let part = bw * 0.3;
-                    let at = bx + (bw - part) * (0.5 - 0.5 * (v.phase * std::f32::consts::TAU).cos());
+                    let at = bx + (bw - part) * crate::ui::anim::to_and_fro(v.phase);
                     fill_rrect(&mut pm, u(at), u(by), part * s, 4.0 * s, 2.0 * s, ACCENT, 255);
                     let t = "Looking for the other computer…";
-                    labels.push((t.into(), mid - tw(t, Font::Small) / 2.0, CARD_Y + 126.0, Font::Small, muted()));
+                    labels.push((t.into(), mid - tw(t, Font::Small) / 2.0, CARD_Y + 126.0, Font::Small, quiet()));
                 } else if !v.error.is_empty() {
-                    // (what went wrong: the one colour and icon of every failure)
+                    // (what went wrong: the icon of every failure in its colour; the words in
+                    // ink, as the red read at 3.2 to 1 on this card in the dark theme)
                     let x = mid - (tw(&v.error, Font::Small) + 20.0) / 2.0;
                     draw_icon(&mut pm, Icon::Warn, u(x + 7.0), u(CARD_Y + 100.0 + th(Font::Small) / 2.0), 14.0 * s, warn());
-                    labels.push((v.error.clone(), x + 20.0, CARD_Y + 100.0, Font::Small, warn()));
+                    labels.push((v.error.clone(), x + 20.0, CARD_Y + 100.0, Font::Small, ink()));
                 } else {
                     let t = "Type the code that Add device shows on the other computer";
-                    labels.push((t.into(), mid - tw(t, Font::Small) / 2.0, CARD_Y + 100.0, Font::Small, muted()));
+                    labels.push((t.into(), mid - tw(t, Font::Small) / 2.0, CARD_Y + 100.0, Font::Small, quiet()));
                 }
             }
         }
@@ -490,7 +511,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             let step = th(Font::Small) + 1.0;
             let top = y_foot + (FOOT_H - step * lines.len() as f32 + 1.0) / 2.0;
             for (i, l) in lines.into_iter().enumerate() {
-                labels.push((l, P + 4.0, top + i as f32 * step, Font::Small, faint()));
+                labels.push((l, P + 4.0, top + i as f32 * step, Font::Small, quiet()));
             }
         }
         for (item, [x, y, w, h]) in items(v) {

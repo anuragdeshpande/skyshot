@@ -205,6 +205,33 @@ pub fn fit_end(t: &str, max: f32, font: Font, s: f32) -> String {
     }
 }
 
+/// The text that fits in `max` design units with its start and its end, an ellipsis between:
+/// for names that differ only at the end ("Studio … Floor A", "Studio … Floor B"). About two
+/// fifths of what is kept is the end.
+pub fn fit_middle(t: &str, max: f32, font: Font, s: f32) -> String {
+    if text::measure(t, font, s).0 as f32 / s <= max {
+        return t.to_string();
+    }
+    let chars: Vec<char> = t.chars().take(400).collect();
+    let cut = |n: usize| {
+        let tail = n * 2 / 5;
+        let head: String = chars[..n - tail].iter().collect();
+        let end: String = chars[chars.len() - tail..].iter().collect();
+        format!("{}…{}", head.trim_end(), end.trim_start())
+    };
+    let fits = |n: usize| text::measure(&cut(n), font, s).0 as f32 / s <= max;
+    let (mut lo, mut hi) = (0, chars.len().saturating_sub(1));
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 { String::new() } else { cut(lo) }
+}
+
 /// The end of the path that fits in `max` design units, with an ellipsis in front.
 pub fn fit(path: &str, max: f32, s: f32) -> String {
     if text::measure(path, Font::Small, s).0 as f32 / s <= max {
@@ -391,7 +418,7 @@ fn draw_chrome(buf: &mut [u8], lw: i32, lh: i32, s: f32, ph: f32, devices: bool,
             }
             fill_rect(&mut pm, u(0.0) + 1.0, u(y_foot).round(), W * s - 2.0, 1.0, layer(), la(20));
         }
-        labels.push((concat!("Skyshot ", env!("CARGO_PKG_VERSION")), P + 10.0, y_foot + (FOOT_H - th(Font::Small)) / 2.0, Font::Small, faint()));
+        labels.push((concat!("Skyshot ", env!("CARGO_PKG_VERSION")), P + 10.0, y_foot + (FOOT_H - th(Font::Small)) / 2.0, Font::Small, quiet()));
 
         // Header: the logo lines up with the icon tiles, the text with the row text.
         draw_logo(&mut pm, u(P + 6.0), u(P + 6.0), 40.0 * s);
@@ -589,7 +616,7 @@ pub fn render(buf: &mut [u8], lw: i32, lh: i32, s: f32, hover: Option<Item>, bd:
                 Item::Toggle(i) if *i == UPDATES => {
                     // Two lines: the switch's name, and when Skyshot last looked.
                     labels.push((TOGGLES[*i], x + 12.0, y + 3.0, Font::Body, soft()));
-                    labels.push((update_fit.as_str(), x + 12.0, y + 21.0, Font::Small, if crate::update::checking() { ACCENT } else { muted() }));
+                    labels.push((update_fit.as_str(), x + 12.0, y + 21.0, Font::Small, if crate::update::checking() { tool_ink() } else { muted() }));
                     switch(&mut pm, x, y, w, h, on[*i]);
                 }
                 Item::Toggle(i) => {

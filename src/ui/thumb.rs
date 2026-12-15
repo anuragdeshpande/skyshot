@@ -92,9 +92,15 @@ pub fn swipe_alpha(dx: f32) -> f32 {
 }
 
 /// Where a card let go `from` design units to the right is `e` milliseconds later: off the
-/// screen when it goes, back in place when not, eased; None once it is there.
+/// screen when it goes, back in place when not, eased; None once it is there. With less motion
+/// it is there at once (the drag itself still follows the finger: only what moves by itself
+/// after it is let go stops).
 pub fn settle_at(from: f32, gone: bool, e: u128) -> Option<f32> {
-    if e >= SETTLE_MS {
+    settle_at_with(from, gone, e, crate::ui::anim::reduced())
+}
+
+pub fn settle_at_with(from: f32, gone: bool, e: u128, reduced: bool) -> Option<f32> {
+    if reduced || e >= SETTLE_MS {
         return None;
     }
     let to = if gone { W + EDGE + M } else { 0.0 };
@@ -865,7 +871,9 @@ pub fn from_words(name: &str) -> String {
 #[allow(dead_code)]
 pub fn draw_from(buf: &mut [u8], lw: i32, lh: i32, s: f32, words: &str) {
     let o = (M * s).round();
-    let words = crate::ui::panel::fit_end(words, W - 2.0 * INSET - 36.0, Font::Small, s);
+    // (both ends of the name: two computers whose names differ only at the end are told
+    // apart)
+    let words = crate::ui::panel::fit_middle(words, W - 2.0 * INSET - 36.0, Font::Small, s);
     let (tw, th) = text::measure(&words, Font::Small, s);
     let (tw, th) = (tw as f32 / s, th as f32 / s);
     let (x, y, w, h) = (INSET + 8.0, INSET + 6.0, tw + 16.0, 20.0);
@@ -1011,6 +1019,9 @@ mod tests {
         let back = settle_at(40.0, false, SETTLE_MS / 2).unwrap();
         assert!(back < 40.0 && back > 0.0);
         assert_eq!(settle_at(40.0, false, SETTLE_MS), None);
+        // (with less motion: there at once, gone or back)
+        assert_eq!(settle_at_with(40.0, true, 0, true), None);
+        assert_eq!(settle_at_with(40.0, false, 0, true), None);
         // (and it stays a short while: a few seconds, a recording's a little longer)
         assert!(HOLD_MS <= 3000 && FILM_HOLD_MS <= 5000);
     }
@@ -1673,6 +1684,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Two computers whose long names differ only at the end have badges that differ: the
+    /// name keeps its start and its end (the audit's "Floor A" and "Floor B" were the same).
+    #[test]
+    fn two_long_names_that_differ_at_the_end_are_told_apart() {
+        let room = W - 2.0 * INSET - 36.0;
+        for s in [1.0f32, 1.5, 2.0] {
+            let a = crate::ui::panel::fit_middle(&from_words("Studio Production Workstation Floor A"), room, Font::Small, s);
+            let b = crate::ui::panel::fit_middle(&from_words("Studio Production Workstation Floor B"), room, Font::Small, s);
+            assert_ne!(a, b, "{s}");
+            assert!(a.starts_with("From Stud") && a.ends_with("Floor A"), "{a}");
+            assert!(text::measure(&a, Font::Small, s).0 as f32 / s <= room, "{a}");
+            let (lw, lh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
+            let draw = |w: &str| {
+                let mut buf = vec![0u8; (lw * lh * 4) as usize];
+                draw_from(&mut buf, lw, lh, s, w);
+                buf
+            };
+            assert_ne!(draw(&from_words("Studio Production Workstation Floor A")), draw(&from_words("Studio Production Workstation Floor B")), "{s}");
+        }
+        // (a short name stays whole)
+        assert_eq!(crate::ui::panel::fit_middle("From Mac", room, Font::Small, 1.0), "From Mac");
     }
 
     #[test]
