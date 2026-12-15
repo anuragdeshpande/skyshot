@@ -169,7 +169,7 @@ fn show_of(img: Image, k: f64, label: &str, card: Card, file: Option<PathBuf>, c
 pub fn show_from(img: Image, from: &str) {
     // (it flies from nowhere: a capture made a moment ago is not where it comes from)
     let _ = fly::take_from();
-    show(img, 2.0, "On the clipboard");
+    show(img, 2.0, "Received");
     THUMB.with(|c| {
         let Ok(mut g) = c.try_borrow_mut() else { return };
         let Some(t) = g.as_mut() else { return };

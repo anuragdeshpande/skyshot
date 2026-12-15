@@ -347,7 +347,7 @@ pub fn show_film(label: &str, img: Image, file: &std::path::Path) {
 pub fn show_from(img: Image, from: &str) {
     // (it flies from nowhere: a capture made a moment ago is not where it comes from)
     FROM.with(|f| f.set(None));
-    show_of("On the clipboard", img, Kind::Shot, None, false);
+    show_of("Received", img, Kind::Shot, None, false);
     THUMB.with(|c| {
         let Ok(mut g) = c.try_borrow_mut() else { return };
         let Some(t) = g.as_mut() else { return };

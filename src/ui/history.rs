@@ -1,6 +1,7 @@
 //! The clipboard history window as a picture: the pinned entries, then the last things copied,
 //! newest first, with where each came from and how long ago. A click pastes an entry where the
-//! user was typing; a right click only copies it. The window can be pinned (it then stays open
+//! user was typing in a text field, and only copies it when they were not (each system's
+//! window tells which); a right click only copies it. The window can be pinned (it then stays open
 //! above everything), and so can entries. The same on every system, in the look of the Devices
 //! window; the window itself is each system's own (src/mac/history.rs, src/win/history.rs).
 //! What it shows comes from src/history.rs.
@@ -612,7 +613,7 @@ pub fn marks_up(e: &Entry) -> bool {
 fn hint(pictures: bool) -> &'static str {
     match (PINS, MARK_UP && pictures) {
         (true, true) => "Right-click text to copy it, or a picture to mark it up",
-        (true, false) => "A click pastes it; a right click only copies",
+        (true, false) => "A click pastes where you were typing, else copies",
         _ => "What you copied lately; a click copies it again",
     }
 }
@@ -1225,7 +1226,11 @@ mod tests {
 
     #[test]
     fn the_header_says_what_a_right_click_does() {
-        assert_eq!(hint(false), if PINS { "A click pastes it; a right click only copies" } else { "What you copied lately; a click copies it again" });
+        assert_eq!(hint(false), if PINS { "A click pastes where you were typing, else copies" } else { "What you copied lately; a click copies it again" });
+        for s in [1.0f32, 1.25, 1.5, 2.0] {
+            let wide = text::measure(hint(false), Font::Small, s).0 as f32 / s;
+            assert!(wide <= W - P - 62.0 - P, "the hint is {wide} wide at {s}");
+        }
         if MARK_UP {
             // (a mixed history: what a right click does on each kind of row)
             assert_eq!(hint(true), "Right-click text to copy it, or a picture to mark it up");

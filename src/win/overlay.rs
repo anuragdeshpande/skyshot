@@ -1672,7 +1672,9 @@ fn perform(hwnd: HWND, act: Action) {
             return;
         }
         Action::TextPicked => {
-            let Some(t) = OV.with(|o| o.borrow().as_ref().map(|h| h.ov.picked.clone())).filter(|t| !t.is_empty()) else { return };
+            // (and where the mouse is, on the screen: the chip that says it was copied stands
+            // there once the overlay is gone)
+            let Some((t, at)) = OV.with(|o| o.borrow().as_ref().map(|h| (h.ov.picked.clone(), (h.ov.shot.x + h.ov.mouse.0, h.ov.shot.y + h.ov.mouse.1)))).filter(|(t, _)| !t.is_empty()) else { return };
             // (a test writes the text to a file and leaves the clipboard alone)
             if let Some(f) = crate::test_env("SKYSHOT_OCR_OUT") {
                 let _ = std::fs::write(f, &t);
@@ -1686,11 +1688,9 @@ fn perform(hwnd: HWND, act: Action) {
                 return;
             }
             close(hwnd);
+            // (the sign that it was done: the quiet click and a chip by the pointer, no note)
             crate::sound::play(crate::sound::Sound::TextCopied);
-            // (the note shows how the text begins)
-            let first: String = t.lines().next().unwrap_or("").chars().take(46).collect();
-            let more = t.chars().count() > first.chars().count();
-            crate::notify("Copied the text", &format!("{}{}", first, if more { "…" } else { "" }));
+            super::signal::chip_at("Copied", at.0, at.1);
             return;
         }
         Action::Pin => {

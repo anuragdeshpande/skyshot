@@ -1225,6 +1225,8 @@ End skyshot.exe in Task Manager, then start Skyshot again.").as_ptr(), wide("Sky
             clip::start(hwnd);
             // (the sounds made now, while nothing waits: the first is heard on time)
             crate::sound::warm();
+            // (and what the history asks a browser of its caret with, loaded aside)
+            history::warm();
             // (a settings file that could not be read was kept aside: the user is told)
             for name in config::take_set_aside() {
                 notify("Settings could not be read", &format!("{name} was kept as {name}.bad, and Skyshot started with the usual settings for it."));
