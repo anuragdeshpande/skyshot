@@ -246,20 +246,13 @@ impl Win {
         for (k, t) in self.view.knobs.iter_mut().zip(knob_targets()) {
             moving |= anim::approach(k, t, dt, 0.14);
         }
-        moving |= anim::approach(&mut self.view.hover_a, 1.0, dt, 0.09);
-        moving |= anim::approach(&mut self.shown, 1.0, dt, 0.16);
-        moving |= anim::approach(&mut self.cross, 1.0, dt, 0.18);
-        self.view.slide = 10.0 * (1.0 - anim::ease_out(self.cross));
-        // The panel glides to the tab's own height (fast at first, settling at the end).
-        let want = crate::ui::settings::tab_height(&self.view, self.s);
-        if self.view.height <= 0.0 || anim::reduced() {
-            self.view.height = want;
-        } else if (self.view.height - want).abs() > 0.5 {
-            self.view.height += (want - self.view.height) * (dt * 16.0).min(1.0);
-            moving = true;
-        } else {
-            self.view.height = want;
-        }
+        moving |= anim::approach(&mut self.view.hover_a, 1.0, dt, anim::HOVER_IN);
+        moving |= anim::approach(&mut self.shown, 1.0, dt, anim::ARRIVE_S);
+        moving |= anim::approach(&mut self.cross, 1.0, dt, anim::SWAP_S);
+        self.view.slide = anim::RISE * (1.0 - anim::ease_out(self.cross));
+        // The panel glides to the tab's own height on the clock (fast at first, settling at
+        // the end), in step with the rows that open with it.
+        moving |= crate::ui::settings::glide_height(&mut self.view, self.s);
         moving |= crate::update::checking();
         let (lw, lh) = (self.layer.w, self.layer.h);
         draw(self.layer.bytes(), lw, lh, self.s, &self.view, self.bd.as_ref());
@@ -279,7 +272,7 @@ impl Win {
         }
         // (it rises a little as it fades in)
         let a = anim::ease_out(self.shown);
-        let rise = ((1.0 - a) * 10.0 * self.s) as i32;
+        let rise = ((1.0 - a) * anim::RISE * self.s) as i32;
         // (shown again only when its picture, its place or how solid it is changed)
         let put = (self.x, self.y + rise, (a * 255.0) as u8);
         if self.put == Some(put) {

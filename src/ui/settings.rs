@@ -426,6 +426,37 @@ thread_local! {
     static REVEAL: std::cell::RefCell<Option<Reveal>> = const { std::cell::RefCell::new(None) };
     /// For a test or a test render: this far open, whatever the settings.
     static REVEAL_FORCED: std::cell::Cell<Option<(f32, f32)>> = const { std::cell::Cell::new(None) };
+    /// What the pointer last left, fading out as the new one fades in (D01), and the tab it
+    /// was on (what is left on another tab is not drawn on this one).
+    static LEFT: std::cell::RefCell<(crate::ui::anim::Leave<Item>, usize)> = const { std::cell::RefCell::new((crate::ui::anim::Leave::new(), 0)) };
+    /// The height the panel glides to and from (D03).
+    static HEIGHT: std::cell::Cell<Option<Glide>> = const { std::cell::Cell::new(None) };
+}
+
+/// How lit `item` is: the hover's own amount when the pointer is on it; while the pointer has
+/// just left it, as much as it still has of its way out (`anim::HOVER_OUT`).
+fn hot_of(v: &View, item: Item) -> f32 {
+    if v.hover == Some(item) {
+        v.hover_a
+    } else {
+        LEFT.with(|l| l.borrow().0.of(item))
+    }
+}
+
+/// The height the panel is drawn at for this frame (D03): it glides to the tab's own height on
+/// the clock, over `REVEAL_TIME` as the rows that open with it, from wherever it is (a tab
+/// changed again on the way turns it round there). At once the first time, and with less
+/// motion. While options of the Appearance tab open or shut it follows them as they go (they
+/// glide on the same clock already). Sets `v.height`; true while it is still on its way.
+pub fn glide_height(v: &mut View, s: f32) -> bool {
+    let want = tab_height(v, s);
+    let revealing = REVEAL.with(|r| r.borrow().as_ref().is_some_and(|r| r.far.busy() || r.ring.busy()));
+    let anim = v.height > 0.0 && !crate::ui::anim::reduced() && !revealing;
+    let mut g = HEIGHT.with(|h| h.get()).filter(|_| anim).unwrap_or_else(|| Glide::at(want));
+    g.go(want, REVEAL_TIME, anim);
+    v.height = g.val();
+    HEIGHT.with(|h| h.set(Some(g)));
+    g.busy()
 }
 
 /// How long such options take to open or shut (s).
@@ -458,12 +489,14 @@ pub fn reveal_force(at: Option<(f32, f32)>) {
 /// True while something of the window itself moves by its own clock (options opening or
 /// shutting, a preset's picture playing): the window draws again for every frame.
 pub fn animating() -> bool {
-    REVEAL.with(|r| r.borrow().as_ref().map(|r| r.far.busy() || r.ring.busy()).unwrap_or(false)) || crate::ui::preview::presets_moving()
+    LEFT.with(|l| l.borrow().0.busy()) || REVEAL.with(|r| r.borrow().as_ref().map(|r| r.far.busy() || r.ring.busy()).unwrap_or(false)) || crate::ui::preview::presets_moving()
 }
 
 /// The settings window was closed: nothing plays, and nothing is remembered for the next one.
 pub fn closed() {
     REVEAL.with(|r| *r.borrow_mut() = None);
+    LEFT.with(|l| l.borrow_mut().0.clear());
+    HEIGHT.with(|h| h.set(None));
     GLASS.with(|g| *g.borrow_mut() = Vec::new());
     WARMED.with(|w| w.borrow_mut().clear());
     SCRATCH.with(|t| *t.borrow_mut() = Vec::new());
@@ -1565,6 +1598,14 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
     if v.tab != PRESETS_TAB {
         crate::ui::preview::presets_rest();
     }
+    LEFT.with(|l| {
+        let (left, tab) = &mut *l.borrow_mut();
+        if *tab != v.tab {
+            left.clear();
+            *tab = v.tab;
+        }
+        left.track(v.hover, v.hover_a);
+    });
     let (cards, its) = build(v, s);
     let mut lays: Vec<Lay> = Vec::new();
     let ops = if v.tab != LOOK_TAB {
@@ -1798,8 +1839,8 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
             let chosen = v.tab == i;
             if chosen {
                 fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, ACCENT_FILL, 255);
-            } else if v.hover == Some(Item::Tab(i)) {
-                hover_tile(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, v.hover_a, false, true, s);
+            } else {
+                hover_tile(&mut pm, u(x), u(y), w * s, h * s, 8.0 * s, hot_of(v, Item::Tab(i)), false, true, s);
             }
             draw_icon(&mut pm, *icon, u(x + 20.0), u(y + h / 2.0), 17.0 * s, if chosen { 0xffffff } else { muted() });
             labels.push(((*name).into(), x + 40.0, y + (h - th(Font::Body)) / 2.0, Font::Body, if chosen { 0xffffff } else { soft() }));
@@ -1807,9 +1848,7 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
 
         // The tab's title and the ×.
         big.push((TABS[v.tab.min(TABS.len() - 1)].0.into(), cx + dx, 20.0, 20.0, ink()));
-        if v.hover == Some(Item::Close) {
-            hover_tile(&mut pm, u(W - P - 24.0), u(P - 6.0), 28.0 * s, 28.0 * s, 7.0 * s, v.hover_a, true, true, s);
-        }
+        hover_tile(&mut pm, u(W - P - 24.0), u(P - 6.0), 28.0 * s, 28.0 * s, 7.0 * s, hot_of(v, Item::Close), true, true, s);
         draw_icon(&mut pm, Icon::Close, u(W - P - 10.0), u(P + 8.0), 14.0 * s, if v.hover == Some(Item::Close) { lit_ink(true) } else { muted() });
 
         // Cards, and a hairline over every row but a card's first.
@@ -1963,7 +2002,7 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
         }
         for (item, [x, y, w, h]) in &its {
             let (x, y, w, h) = (*x + dx, *y, *w, *h);
-            let hot = if v.hover == Some(*item) { v.hover_a } else { 0.0 };
+            let hot = hot_of(v, *item);
             let row_light = |pm: &mut Rec| {
                 hover_tile(pm, u(x + 4.0), u(y + 4.0), (w - 8.0) * s, (h - 8.0) * s, 7.0 * s, hot, false, false, s);
             };
@@ -2257,6 +2296,76 @@ mod tests {
 
     fn view(tab: usize) -> View {
         View { tab, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None }
+    }
+
+    /// The highlight the pointer leaves fades out over 120 ms as the next one fades in (D01);
+    /// what was left on another tab is not drawn on this one; with less motion it goes at once.
+    #[test]
+    fn the_highlight_the_pointer_leaves_fades_out() {
+        crate::ui::anim::test_clock(Some(20_000_000));
+        let s = 1.0;
+        let (lw, lh) = (((W + 2.0 * M) * s) as i32, ((H + 2.0 * M) * s) as i32);
+        let mut buf = vec![0u8; (lw * lh * 4) as usize];
+        let on = View { hover: Some(Item::Close), hover_a: 1.0, ..view(0) };
+        draw(&mut buf, lw, lh, s, &on, None);
+        assert!(!animating());
+        let off = View { hover: Some(Item::Tab(1)), hover_a: 0.0, ..view(0) };
+        draw(&mut buf, lw, lh, s, &off, None);
+        assert!((hot_of(&off, Item::Close) - 1.0).abs() < 1e-3, "the × is still lit as it is left");
+        assert!(animating(), "frames while it fades");
+        crate::ui::anim::test_clock(Some(20_060_000));
+        assert!((hot_of(&off, Item::Close) - 0.5).abs() < 0.01);
+        crate::ui::anim::test_clock(Some(20_130_000));
+        assert_eq!(hot_of(&off, Item::Close), 0.0);
+        assert!(!animating());
+        // (another tab: nothing of the one before is left lit)
+        draw(&mut buf, lw, lh, s, &on, None);
+        draw(&mut buf, lw, lh, s, &view(1), None);
+        assert_eq!(hot_of(&view(1), Item::Close), 0.0);
+        // (less motion: gone at once)
+        crate::ui::anim::test_reduced(Some(true));
+        draw(&mut buf, lw, lh, s, &on, None);
+        draw(&mut buf, lw, lh, s, &view(0), None);
+        assert_eq!(hot_of(&view(0), Item::Close), 0.0);
+        crate::ui::anim::test_reduced(None);
+        crate::ui::anim::test_clock(None);
+        closed();
+    }
+
+    /// The panel's height glides to the tab's own on the clock over 200 ms, whatever the
+    /// frames (D03): at once the first time and with less motion; a tab changed back on the
+    /// way turns it round where it is, without a jump.
+    #[test]
+    fn the_height_glides_on_the_clock_and_turns_round_where_it_is() {
+        let s = 1.0;
+        let (a, b) = (0..TABS.len()).flat_map(|i| (0..TABS.len()).map(move |j| (i, j))).find(|(i, j)| (tab_height(&view(*i), s) - tab_height(&view(*j), s)).abs() > 40.0).expect("two tabs of other heights");
+        let (ha, hb) = (tab_height(&view(a), s), tab_height(&view(b), s));
+        crate::ui::anim::test_clock(Some(30_000_000));
+        let mut v = view(a);
+        assert!(!glide_height(&mut v, s));
+        assert_eq!(v.height, ha, "at once the first time");
+        v.tab = b;
+        assert!(glide_height(&mut v, s));
+        assert_eq!(v.height, ha, "it starts where it was");
+        crate::ui::anim::test_clock(Some(30_100_000));
+        glide_height(&mut v, s);
+        let mid = v.height;
+        assert!((mid - ha) * (hb - ha) > 0.0 && (mid - hb).abs() > 0.5, "on its way at 100 ms: {mid} between {ha} and {hb}");
+        // (back to the first tab: from where it is, the same moment)
+        v.tab = a;
+        assert!(glide_height(&mut v, s));
+        assert!((v.height - mid).abs() < 0.01, "no jump when it turns round");
+        crate::ui::anim::test_clock(Some(30_310_000));
+        assert!(!glide_height(&mut v, s));
+        assert_eq!(v.height, ha);
+        // (less motion: at the tab's height at once)
+        crate::ui::anim::test_reduced(Some(true));
+        v.tab = b;
+        assert!(!glide_height(&mut v, s));
+        assert_eq!(v.height, hb);
+        crate::ui::anim::test_reduced(None);
+        crate::ui::anim::test_clock(None);
+        closed();
     }
 
     /// Runs `f` with the settings as `set` makes them (one such test at a time), and puts
@@ -3135,6 +3244,9 @@ mod tests {
     /// setting changed), and only the rows that changed are drawn again.
     #[test]
     fn a_frame_drawn_over_the_one_before_is_the_frame_drawn_whole() {
+        // (the clock of this thread stands still: a highlight the pointer left fades by it, and
+        // the two drawings compared must be of the same moment)
+        crate::ui::anim::test_clock(Some(50_000_000));
         for s in [1.0f32, 2.0] {
             // (one test at a time changes the settings; `with` takes the same lock itself)
             let one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -3258,6 +3370,7 @@ mod tests {
             assert!(small > 40, "only {small} of the highlights were drawn as a strip of the window");
         }
         closed();
+        crate::ui::anim::test_clock(None);
     }
 
     /// What frames at rest make ahead (the presets' pictures, the other tabs' text, the other

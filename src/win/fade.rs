@@ -49,7 +49,7 @@ impl Fade {
         if self.done || hwnd.is_null() {
             return (255, 0);
         }
-        let t = anim::progress(self.start.elapsed().as_secs_f32(), 0.16);
+        let t = anim::progress(self.start.elapsed().as_secs_f32(), anim::ARRIVE_S);
         unsafe {
             if t >= 1.0 {
                 self.done = true;
@@ -59,7 +59,7 @@ impl Fade {
             SetTimer(hwnd, T_FADE, 15, None);
         }
         let a = anim::ease_out(t);
-        ((a * 255.0) as u8, ((1.0 - a) * 8.0 * s) as i32)
+        ((a * 255.0) as u8, ((1.0 - a) * anim::RISE * s) as i32)
     }
 }
 
@@ -70,7 +70,7 @@ impl Fade {
         if self.done {
             return 255;
         }
-        (anim::ease_out(anim::progress(self.start.elapsed().as_secs_f32(), 0.16)) * 255.0) as u8
+        (anim::ease_out(anim::progress(self.start.elapsed().as_secs_f32(), anim::ARRIVE_S)) * 255.0) as u8
     }
 }
 
@@ -78,7 +78,7 @@ impl Fade {
 
 /// How long a window takes to go when the user closes it (docs/DESIGN.md, "Motion": 110 ms
 /// out, the arrival's 160 in reverse, quicker).
-pub const OUT_S: f32 = 0.11;
+pub const OUT_S: f32 = anim::LEAVE_S;
 
 /// A window on its way out: its last picture, fading.
 struct Ghost {
