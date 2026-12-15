@@ -46,6 +46,13 @@ thread_local! {
 }
 
 impl Win {
+    /// Frames while something moves (the tile, a switch's knob).
+    fn frames(&self) {
+        if crate::ui::devices::animating() {
+            unsafe { SetTimer(self.hwnd, T_FRAME, 15, None) };
+        }
+    }
+
     fn render(&mut self) {
         self.view.sync = sync::view();
         // (out of the group, or on another page, there is no row to rename or take out)
@@ -258,12 +265,14 @@ fn click(w: &mut Win, item: Item) -> Act {
             // (off: text from the others is refused here too)
             crate::sync::take_text(w.view.share_clip);
             w.render();
+            w.frames();
         }
         (Item::SharePictures, _) => {
             crate::config::update(|c| c.share_pictures = !c.share_pictures);
             w.view.share_pictures = crate::config::get().share_pictures;
             sync::take_pictures(w.view.share_pictures);
             w.render();
+            w.frames();
         }
         (Item::Primary, Page::Main) => {
             if sync::open_pairing().is_some() {

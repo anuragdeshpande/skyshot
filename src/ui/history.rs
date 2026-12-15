@@ -75,7 +75,37 @@ pub fn closed() {
 
 /// True while something in the list is moving: its window draws it again for every frame.
 pub fn animating() -> bool {
-    !crate::ui::anim::reduced() && MOTION.with(|m| m.borrow().as_ref().map(|m| m.y.busy() || m.on.busy() || crate::ui::anim::since(m.opened).as_secs_f32() < ARRIVE).unwrap_or(false))
+    !crate::ui::anim::reduced() && (pin_pulse().is_some() || MOTION.with(|m| m.borrow().as_ref().map(|m| m.y.busy() || m.on.busy() || crate::ui::anim::since(m.opened).as_secs_f32() < ARRIVE).unwrap_or(false)))
+}
+
+thread_local! {
+    /// Since when the window's own pin pulses (it was just pinned or unpinned).
+    static PIN_PULSE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// The window's own pin was just clicked: its tile pulses once (ui/signal.rs), as an entry's
+/// row does; the host asks for frames while `animating`. Nothing with less motion (its tile
+/// shows the new state either way), nor while a capture is under way (the host asks).
+pub fn window_pinned() {
+    if !crate::ui::anim::reduced() {
+        PIN_PULSE.set(Some(crate::ui::anim::now()));
+    }
+}
+
+/// (before the screen is taken) The window's pin stops pulsing; true when it did.
+pub fn hush_pin() -> bool {
+    PIN_PULSE.take().is_some()
+}
+
+/// How far into its pulse the window's pin is, in seconds; None when it does not pulse.
+fn pin_pulse() -> Option<f32> {
+    let t = crate::ui::anim::since(PIN_PULSE.get()?).as_secs_f32();
+    if t < crate::ui::signal::PULSE_S {
+        Some(t)
+    } else {
+        PIN_PULSE.set(None);
+        None
+    }
 }
 
 /// A picture entry's thumbnail, ready to draw (read once, then kept: see `Thumbs`).
@@ -746,6 +776,9 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
             } else if v.pinned {
                 in_use_tile(&mut pm, u(x), u(y), 28.0 * s, 28.0 * s, 7.0 * s, 1.0);
             }
+            if let Some(t) = pin_pulse() {
+                crate::ui::signal::draw_pulse(&mut pm, u(x), u(y), 28.0 * s, 28.0 * s, 7.0 * s, s, t);
+            }
             draw_icon(&mut pm, Icon::Pin, u(x + 14.0), u(y + 14.0), 15.0 * s, if hot { lit_ink(false) } else if v.pinned { tool_ink() } else { muted() });
         }
 
@@ -1076,6 +1109,24 @@ fn came(from: &str, ago: &str, room: f32, s: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The window's own pin pulses once when clicked, as long as a pulse lasts, and stops at
+    /// once before the screen is taken; a row's sign is over with its pulse; a sign waits only
+    /// for a row in sight; "Cleared" only when something went.
+    #[test]
+    fn the_window_pin_pulses_once_and_signs_end_with_their_pulse() {
+        window_pinned();
+        assert!(pin_pulse().is_some_and(|t| t < crate::ui::signal::PULSE_S));
+        assert!(animating());
+        assert!(hush_pin());
+        assert!(!hush_pin() && pin_pulse().is_none());
+        // (the row's sign: over when its pulse is, well before the chip would have been)
+        assert!(!flash_over(0.0) && !flash_over(0.4));
+        assert!(flash_over(crate::ui::signal::PULSE_S / crate::ui::signal::CHIP_S + 1e-4));
+        let v = View { entries: (0..12).map(|i| Entry { text: format!("e{i}"), ..Default::default() }).collect(), scroll: 2, selected: 2, hover: None, this: "This PC", pinned: false, flash: None };
+        assert!(!row_in_view(&v, 1) && row_in_view(&v, 2) && row_in_view(&v, 2 + ROWS - 1) && !row_in_view(&v, 2 + ROWS) && !row_in_view(&v, 40));
+        assert!(cleared_any(5, 2) && !cleared_any(2, 2));
+    }
 
     fn view(n: usize) -> View {
         let entries = (0..n).map(|i| Entry { text: format!("entry {i}"), at: 1000 - i as u64, ..Default::default() }).collect();

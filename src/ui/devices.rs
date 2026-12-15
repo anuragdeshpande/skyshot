@@ -70,6 +70,9 @@ struct Motion {
     y: crate::ui::anim::Glide,
     h: crate::ui::anim::Glide,
     on: crate::ui::anim::Glide,
+    /// The knobs of the two sharing switches, 0 (off) to 1 (on), travelling as the Settings
+    /// window's do (140 ms); None until first drawn (they start where the settings are).
+    share: Option<[crate::ui::anim::Glide; 2]>,
 }
 
 thread_local! {
@@ -78,7 +81,7 @@ thread_local! {
 
 pub fn opened() {
     use crate::ui::anim::Glide;
-    MOTION.with(|m| *m.borrow_mut() = Some(Motion { y: Glide::at(0.0), h: Glide::at(0.0), on: Glide::at(0.0) }));
+    MOTION.with(|m| *m.borrow_mut() = Some(Motion { y: Glide::at(0.0), h: Glide::at(0.0), on: Glide::at(0.0), share: None }));
 }
 
 pub fn closed() {
@@ -87,7 +90,23 @@ pub fn closed() {
 
 /// True while the tile is still on its way.
 pub fn animating() -> bool {
-    !crate::ui::anim::reduced() && MOTION.with(|m| m.borrow().as_ref().map(|m| m.y.busy() || m.h.busy() || m.on.busy()).unwrap_or(false))
+    !crate::ui::anim::reduced() && MOTION.with(|m| m.borrow().as_ref().map(|m| m.y.busy() || m.h.busy() || m.on.busy() || m.share.is_some_and(|k| k.iter().any(|g| g.busy()))).unwrap_or(false))
+}
+
+/// Where the knob of sharing switch `k` (0 text, 1 pictures) is now, going to `on`: 0 (off)
+/// to 1 (on). Where it is at once without the window's motion, or with less motion.
+fn knob(k: usize, on: [bool; 2]) -> f32 {
+    let to = |b: bool| if b { 1.0 } else { 0.0 };
+    MOTION.with(|m| match m.borrow_mut().as_mut() {
+        Some(mo) if !crate::ui::anim::reduced() => {
+            let g = mo.share.get_or_insert_with(|| [crate::ui::anim::Glide::at(to(on[0])), crate::ui::anim::Glide::at(to(on[1]))]);
+            for (g, b) in g.iter_mut().zip(on) {
+                g.go(to(b), 0.14, true);
+            }
+            g[k].val().clamp(0.0, 1.0)
+        }
+        _ => to(on[k]),
+    })
 }
 
 /// Where the tile is drawn now (y, height, how much it shows), going to `row` ([y, height] of
@@ -405,21 +424,22 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     (Item::ShareClip, "Share copied text", text_line, v.share_clip),
                     (Item::SharePictures, "Share copied screenshots", ("Screenshots you copy go to the others too".to_string(), quiet()), v.share_pictures),
                 ];
-                for (k, (_item, title, (sub, sub_rgb), on)) in rows.into_iter().enumerate() {
+                for (k, (_item, title, (sub, sub_rgb), _on)) in rows.into_iter().enumerate() {
                     let y = SWITCH_Y + k as f32 * SWITCH_H;
                     line(&mut pm, y);
                     labels.push((title.into(), P + 12.0, y + 5.0, Font::Body, soft()));
                     labels.push((sub, P + 12.0, y + 24.0, Font::Small, sub_rgb));
                     let (sw, sh) = (36.0, 20.0);
                     let (sx, sy) = (W - P - 12.0 - sw, y + (SWITCH_H - sh) / 2.0);
-                    if on {
-                        fill_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, ACCENT, 255);
-                        fill_circle(&mut pm, u(sx + sw - 10.0), u(sy + 10.0), 6.5 * s, 0xffffff, 255);
-                    } else {
-                        fill_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, layer(), la(30));
-                        stroke_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, 1.0, layer(), la(36));
-                        fill_circle(&mut pm, u(sx + 10.0), u(sy + 10.0), 6.0 * s, muted(), 255);
-                    }
+                    // (its knob travels and its track fills as the Settings window's do)
+                    let k = knob(k, [v.share_clip, v.share_pictures]);
+                    let mix = crate::ui::anim::mix;
+                    fill_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, layer(), la(30));
+                    stroke_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, 1.0, layer(), (la(36) as f32 * (1.0 - k)) as u8);
+                    fill_rrect(&mut pm, u(sx), u(sy), sw * s, sh * s, 10.0 * s, ACCENT, (255.0 * k) as u8);
+                    let kx = mix(sx + 10.0, sx + sw - 10.0, k);
+                    fill_circle(&mut pm, u(kx), u(sy + 10.0), mix(6.0, 6.5, k) * s, muted(), 255);
+                    fill_circle(&mut pm, u(kx), u(sy + 10.0), mix(6.0, 6.5, k) * s, 0xffffff, (255.0 * k) as u8);
                 }
             }
             Page::Main => {

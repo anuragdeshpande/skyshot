@@ -639,6 +639,10 @@ fn perform(act: Act) {
                 w.view.pinned = now;
                 w.inside = true;
                 w.last = Instant::now();
+                // (its pin's tile pulses once: what was clicked answers, as a row does)
+                if super::signal::may_show() {
+                    crate::ui::history::window_pinned();
+                }
                 Some((w.hwnd, (w.x, w.y), w.before))
             }) else {
                 return;
@@ -960,7 +964,8 @@ fn sign(e: &Entry, did: Did) -> bool {
 pub fn hush() -> bool {
     WIN.with(|c| {
         let Ok(mut g) = c.try_borrow_mut() else { return false };
-        let Some(w) = g.as_mut().filter(|w| w.flash.is_some()) else { return false };
+        let pin = crate::ui::history::hush_pin();
+        let Some(w) = g.as_mut().filter(|w| w.flash.is_some() || pin) else { return false };
         w.flash = None;
         w.render();
         true
