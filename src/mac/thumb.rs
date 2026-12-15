@@ -65,6 +65,11 @@ struct Thumb {
     /// ...and it slides in from the screen's right edge: since when, and from how far to the
     /// right of its place (points).
     slide_in: Option<(Instant, f32)>,
+    /// How lit its buttons are, eased (a hover in and out, a button held down: ui/pin.rs
+    /// `Lit`), and whether that was still on its way at the last drawing. As on Windows
+    /// (win/thumb.rs).
+    lit: crate::ui::pin::Lit<Item>,
+    easing: bool,
 }
 
 /// Where the pointer is (points); a test puts it somewhere of its own instead.
@@ -140,7 +145,7 @@ fn show_of(img: Image, k: f64, label: &str, card: Card, file: Option<PathBuf>, c
     let path = fly::flight_of(from, (img.w, img.h), (wx, wy), (small.width(), small.height()), screen.scale, fly::reduced(), Some((mx, my)));
     let flying = path.and_then(|p| Fly::new(p, thumb::Sprite::new(full, small.width(), clear), screen.scale));
     let grown = if flying.is_some() { 0.0 } else { 1.0 };
-    let mut t = Thumb { surface, img, clear, k, small, bd, view: View { label: label.into(), hover: None }, s, x, y, start: Instant::now(), card, file, press: None, gesture: None, dx: 0.0, track: (Instant::now(), 0.0, 0.0), settle: None, hidden: false, enter: None, fly: flying, grown, pulse: None, from: None, slide_in: None };
+    let mut t = Thumb { surface, img, clear, k, small, bd, view: View { label: label.into(), hover: None }, s, x, y, start: Instant::now(), card, file, press: None, gesture: None, dx: 0.0, track: (Instant::now(), 0.0, 0.0), settle: None, hidden: false, enter: None, fly: flying, grown, pulse: None, from: None, slide_in: None, lit: crate::ui::pin::Lit::still(true, None), easing: false };
     t.render();
     t.surface.set_alpha(0);
     t.surface.show(false);
@@ -199,10 +204,24 @@ pub fn close() {
     }
 }
 
+/// The user closed the card with its X: it takes no clicks from now on and fades from as it
+/// shows now to nothing in 110 ms (fade.rs `fade_out`, as Windows' win/fade.rs: taken away
+/// before any screenshot, at once with less motion), as an idle card fades and a swiped one
+/// slides away (audit C03). A card that is replaced, or goes for anything else, still goes at
+/// once (`close`).
+fn close_by_user() {
+    let Some(mut t) = THUMB.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) else { return };
+    super::stop_timer(super::Timer::Thumb);
+    // (a picture still flying in goes with its card)
+    t.fly = None;
+    super::fade::fade_out(t.surface);
+}
+
 impl Thumb {
     fn render(&mut self) {
         let (lw, lh) = (self.surface.w, self.surface.h);
-        thumb::draw_of(&mut self.surface.buf, lw, lh, self.s, &self.view, self.card, self.bd.as_ref(), &self.small);
+        self.easing = self.lit.step(true, self.view.hover);
+        thumb::draw_lit(&mut self.surface.buf, lw, lh, self.s, &self.view, self.card, self.bd.as_ref(), &self.small, &self.lit);
         // (on its way in, only what has grown in around the picture so far)
         if self.grown < 1.0 {
             let (x, y) = thumb::slot(self.small.width(), self.small.height(), self.s);
@@ -267,6 +286,15 @@ impl Thumb {
         self.surface.resize(self.x - m + dx as f64, self.y - m, W as f64 + 2.0 * m, H as f64 + 2.0 * m);
     }
 
+    /// A button held down is let go of without a click (a swipe, a drag, the pointer gone): it
+    /// eases back.
+    fn let_go(&mut self) {
+        if self.lit.press.held().is_some() {
+            self.lit.press.release();
+            self.render();
+        }
+    }
+
     /// Shown fully again, for the whole time (after a click, or while the pointer is over it).
     fn hold(&mut self) {
         if self.start.elapsed().as_millis() > note::FADE_IN {
@@ -329,6 +357,9 @@ pub fn tick() {
                 t.pulse = None;
             }
             t.render();
+        } else if t.easing {
+            // (a button's hover or press still easing)
+            t.render();
         }
         match note::alpha_at(t.start.elapsed().as_millis(), thumb::hold_ms(t.card)) {
             Some(a) => {
@@ -361,9 +392,15 @@ pub fn event(ev: Ev) {
                     return None;
                 }
                 let (mx, my) = pointer();
-                t.press = Some((mx, my, t.item_at(x, y) == Some(Item::Picture)));
+                let on = t.item_at(x, y);
+                t.press = Some((mx, my, on == Some(Item::Picture)));
                 t.gesture = None;
                 t.track = (Instant::now(), 0.0, 0.0);
+                // (a button held down shows it at once, firmer than its hover)
+                if let Some(b) = on.filter(|i| *i != Item::Picture) {
+                    t.lit.press.down(Some(b));
+                    t.render();
+                }
                 None
             }
             Ev::MouseMove(x, y) => {
@@ -375,6 +412,14 @@ pub fn event(ev: Ev) {
                     let (dx, dy) = ((mx - px) as f32, (my - py) as f32);
                     if t.gesture.is_none() {
                         t.gesture = thumb::gesture(dx, dy, on_picture);
+                        // (no click any more: a button held down eases back; a swipe takes
+                        // the hover off the card, as on Windows)
+                        if t.gesture.is_some() {
+                            t.let_go();
+                        }
+                        if t.gesture == Some(thumb::Gesture::Swipe) && t.view.hover.take().is_some() {
+                            t.render();
+                        }
                     }
                     match t.gesture {
                         Some(thumb::Gesture::Swipe) => {
@@ -401,13 +446,21 @@ pub fn event(ev: Ev) {
                 None
             }
             Ev::Exited => {
-                if t.view.hover.take().is_some() {
+                if t.lit.press.held().is_some() {
+                    t.lit.press.release();
+                    t.view.hover = None;
+                    t.render();
+                } else if t.view.hover.take().is_some() {
                     t.render();
                 }
                 None
             }
             Ev::MouseUp(x, y) => {
                 t.press = None;
+                if t.lit.press.held().is_some() {
+                    t.lit.press.release();
+                    t.render();
+                }
                 // (let go after a swipe: it goes when far or fast enough, else back; never a click)
                 if t.gesture.take() == Some(thumb::Gesture::Swipe) {
                     let (at, before, now) = t.track;
@@ -515,7 +568,7 @@ pub fn test_drag_file() -> Option<PathBuf> {
 fn perform(item: Item) {
     let (card, file) = THUMB.with(|c| c.borrow().as_ref().map(|t| (t.card, t.file.clone()))).unwrap_or((Card::Shot, None));
     match item {
-        Item::Close => close(),
+        Item::Close => close_by_user(),
         // (a recording's picture trims it, as its Trim button does)
         Item::Picture | Item::Trim if card == Card::Film => {
             close();
