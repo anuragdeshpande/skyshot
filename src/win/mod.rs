@@ -568,6 +568,20 @@ fn add_icon() {
     }
 }
 
+/// What the tray icon says when the pointer rests on it ("Skyshot"; while a recording runs
+/// whose control cannot show, how to stop it: win/rec.rs).
+pub fn tray_tip(text: &str) {
+    if cfg!(test) {
+        return;
+    }
+    let mut d = nid();
+    d.uFlags = NIF_TIP;
+    copy_w(&mut d.szTip, text);
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &d);
+    }
+}
+
 thread_local! {
     /// The size the tray icon was drawn at, in pixels.
     static ICON_SIZE: Cell<u32> = const { Cell::new(0) };
