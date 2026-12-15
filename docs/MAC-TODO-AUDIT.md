@@ -114,3 +114,5 @@ always keeps the card and the recording control out of captures.
 | R03 | mac/rec.rs (about line 834) | Draw with `recpill::render_with` and a `Look`: `swap` going 0 to 1 over `recpill::SWAP_S` after Pause/Resume (state and clock still at once), `lit` from a hover easing 90 ms in and 120 ms out and an `anim::Press` (held: firmer until let go; act on mouse up only over the button that went down). Frames while any of these moves. |
 | R05 | mac/byhand.rs (about line 509) | Once the page is put together, fade the control's window with `hand::leave(t, anim::reduced())` (160 ms, only its strength), ending it before any capture; at once after Esc and with less motion. |
 | R06 | mac/byhand.rs | Ease Done's hover 90 ms in, 120 ms out and pass it to `hand::render_with(…, says, hot)`. The warning sign and the words kept 8 units clear of Done are shared. |
+
+Done on the Mac (16 Dec 2026): every id of the second pass above, and from the independent review: `capture_points_behind` ends fading windows, fade.rs on `anim::LEAVE_S`, Settings and the welcome on the shared constants, a history closed in its hold says "Copied", Pick's Cancel fades (W09). See FEATURES.
