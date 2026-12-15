@@ -6,7 +6,7 @@ use crate::draw::*;
 use crate::glass;
 use crate::output::Shot;
 use crate::text::{self, Font};
-use crate::ui::anim::Glide;
+use crate::ui::anim::{Glide, HOVER_IN, HOVER_OUT};
 use tiny_skia::PixmapMut;
 
 
@@ -302,6 +302,11 @@ pub struct Row {
 const POP: f32 = 0.24;
 const FADE: f32 = 0.16;
 const MENU_IN: f32 = 0.2;
+/// A menu put away with nothing taken (a click beside it, Esc, the capture cancelled) fades as
+/// it stood over this, as the palette does (`colors::GONE`).
+const MENU_OUT: f32 = 0.12;
+/// How many removed marks fade at once (more removed within `FADE` drop the oldest's fading).
+const DYING_MAX: usize = 4;
 /// How long a cancelled capture takes to leave the screen (`Overlay::leave`), in seconds:
 /// shorter than its coming.
 pub const LEAVE: f32 = 0.28;
@@ -1007,13 +1012,17 @@ pub struct Overlay {
     /// The marks as they were before each change (a mark drawn, moved, reshaped, restyled,
     /// edited, deleted): undo goes back through these, one change at a time.
     history: Vec<Vec<Mark>>,
-    /// The mark that was just drawn (it settles into its form), and the one that was just
-    /// removed (it fades).
+    /// The mark that was just drawn (it settles into its form), and those that were just
+    /// removed (each fades its whole way, also when another goes right after it: at most
+    /// `DYING_MAX`, the oldest dropped first).
     born: Option<(usize, std::time::Instant)>,
-    dying: Option<(Mark, std::time::Instant)>,
+    dying: Vec<(Mark, std::time::Instant)>,
     /// Since when the right-click menu is open, and the highlight that follows the mouse
     /// down its rows.
     menu_since: Option<std::time::Instant>,
+    /// The menu put away with nothing taken, fading as it stood (`MENU_OUT`): since when,
+    /// where it stood, whether it was the list under "More", and its columns.
+    menu_gone: Option<(std::time::Instant, (i32, i32), bool, i32)>,
     menu_hl: Glide,
     menu_hl_on: Glide,
     /// The open menu is the list under the toolbar's "More" (only the commands that have no
@@ -1376,8 +1385,9 @@ impl Overlay {
             pill_on: Glide::at(0.0),
             history: Vec::new(),
             born: None,
-            dying: None,
+            dying: Vec::new(),
             menu_since: None,
+            menu_gone: None,
             menu_hl: Glide::at(0.0),
             menu_hl_on: Glide::at(0.0),
             menu_more: false,
@@ -1561,7 +1571,7 @@ impl Overlay {
             (false, Some(_)) => {
                 // (a new area: what was done in the one before is not undone into this one)
                 self.history.clear();
-                self.dying = None;
+                self.dying.clear();
                 Action::Copy
             }
             (true, _) if before.is_none() => {
@@ -2171,8 +2181,8 @@ impl Overlay {
             }
         }
         if k == Key::Esc {
-            if self.menu.take().is_some() {
-                self.menu_focus = None;
+            if self.menu.is_some() {
+                self.menu_shut();
                 self.refresh();
                 Action::None
             } else {
@@ -2285,7 +2295,7 @@ impl Overlay {
         use std::hash::{Hash, Hasher};
         let mut hs = std::collections::hash_map::DefaultHasher::new();
         let q = |b: (f32, f32, f32, f32)| ((b.0 * 4.0) as i64, (b.1 * 4.0) as i64, (b.2 * 4.0) as i64, (b.3 * 4.0) as i64);
-        for m in self.marks.iter().chain(self.dying.as_ref().map(|d| &d.0)) {
+        for m in self.marks.iter().chain(self.dying.iter().map(|d| &d.0)) {
             std::mem::discriminant(m).hash(&mut hs);
             q(m.bbox()).hash(&mut hs);
         }
@@ -2481,8 +2491,13 @@ impl Overlay {
 
     /// The menu's rows: every item, the edge of a freeform area only for one. The list under
     /// "More" has only the commands that lost their button, in the toolbar's order.
+    #[cfg(test)]
     pub fn menu_rows(&self) -> Vec<(Mi, &'static str, &'static str)> {
-        if self.menu_more {
+        self.menu_rows_of(self.menu_more)
+    }
+
+    fn menu_rows_of(&self, more: bool) -> Vec<(Mi, &'static str, &'static str)> {
+        if more {
             return self.overflow().into_iter().filter_map(mi_of).filter_map(|m| MENU.iter().chain(&MENU_MORE).copied().find(|(x, _, _)| *x == m)).collect();
         }
         MENU.iter().copied().filter(|(m, _, _)| *m != Mi::Edge || self.shaped()).collect()
@@ -2490,22 +2505,30 @@ impl Overlay {
 
     /// Whether a hairline sits above this row of the open menu (the short list under "More"
     /// has none: its rows are all of a kind).
-    fn row_sep(&self, m: Mi) -> bool {
-        !self.menu_more && Self::menu_sep(m)
+    fn row_sep_of(more: bool, m: Mi) -> bool {
+        !more && Self::menu_sep(m)
     }
 
     pub fn menu_size(&self) -> (i32, i32) {
-        let rows = self.menu_rows();
-        let seps = rows.iter().filter(|(m, _, _)| self.row_sep(*m)).count() as i32;
-        let cols = self.menu_cols.max(1);
+        self.menu_size_of(self.menu_more, self.menu_cols)
+    }
+
+    fn menu_size_of(&self, more: bool, cols: i32) -> (i32, i32) {
+        let rows = self.menu_rows_of(more);
+        let seps = rows.iter().filter(|(m, _, _)| Self::row_sep_of(more, *m)).count() as i32;
+        let cols = cols.max(1);
         // (side by side, the columns share the edge's room and keep 4 units between them)
         let (col, pad) = (self.px(236.0), self.px(6.0));
-        (cols * col + (cols - 1) * self.px(4.0) + 2 * pad, self.px(32.0) * self.menu_deep(rows.len()) + seps * self.px(9.0) + 2 * pad)
+        (cols * col + (cols - 1) * self.px(4.0) + 2 * pad, self.px(32.0) * Self::menu_deep_of(cols, rows.len()) + seps * self.px(9.0) + 2 * pad)
     }
 
     /// How many rows the open menu has in a column, with `n` rows in all.
     fn menu_deep(&self, n: usize) -> i32 {
-        let cols = self.menu_cols.max(1);
+        Self::menu_deep_of(self.menu_cols, n)
+    }
+
+    fn menu_deep_of(cols: i32, n: usize) -> i32 {
+        let cols = cols.max(1);
         (n as i32 + cols - 1) / cols
     }
 
@@ -2549,7 +2572,11 @@ impl Overlay {
     /// Auto, By hand): the row wears a "›", and Right, or a click on that end of it, opens
     /// the choices as the toolbar's row; a plain click on the row is still the command itself.
     pub fn more_choices(&self, m: Mi) -> Option<Btn> {
-        if !self.more_open() {
+        self.more_choices_of(self.more_open(), m)
+    }
+
+    fn more_choices_of(&self, more: bool, m: Mi) -> Option<Btn> {
+        if !more {
             return None;
         }
         self.overflow().into_iter().find(|b| mi_of(*b) == Some(m) && chipped(*b))
@@ -2634,6 +2661,7 @@ impl Overlay {
         let (x, y) = place.unwrap_or(if bar.vertical { (bar.rect.r + gap, (br.t + br.b) / 2 - h / 2) } else { ((br.l + br.r) / 2 - w / 2, bar.rect.b + gap) });
         self.menu = Some((x.min(m.r - w - e).max(m.l + e), y.min(m.b - h - e).max(m.t + e)));
         self.menu_since = (self.animate && !crate::ui::anim::reduced()).then(crate::ui::anim::now);
+        self.menu_gone = None;
         self.menu_hl_on = Glide::at(0.0);
         self.menu_focus = None;
         self.palette = false;
@@ -2745,15 +2773,21 @@ impl Overlay {
         let e = self.px(6.0);
         self.menu = Some((x.min(m.r - w - e).max(m.l + e), y.min(m.b - h - e).max(m.t + e)));
         self.menu_since = (self.animate && !crate::ui::anim::reduced()).then(crate::ui::anim::now);
+        self.menu_gone = None;
         self.menu_hl_on = Glide::at(0.0);
     }
 
     pub fn menu_layout(&self) -> Option<(R, Vec<(Mi, R)>)> {
-        let (mx, my) = self.menu?;
-        let (w, h) = self.menu_size();
+        Some(self.menu_layout_of(self.menu?, self.menu_more, self.menu_cols))
+    }
+
+    /// Where a menu standing at `at` and its rows are (the list under "More" with `more`, in
+    /// `cols` columns).
+    fn menu_layout_of(&self, (mx, my): (i32, i32), more: bool, cols: i32) -> (R, Vec<(Mi, R)>) {
+        let (w, h) = self.menu_size_of(more, cols);
         let (rh, pad, gap) = (self.px(32.0), self.px(6.0), self.px(9.0));
-        let rows = self.menu_rows();
-        let (deep, col) = (self.menu_deep(rows.len()).max(1), self.px(236.0) + self.px(4.0));
+        let rows = self.menu_rows_of(more);
+        let (deep, col) = (Self::menu_deep_of(cols, rows.len()).max(1), self.px(236.0) + self.px(4.0));
         let mut y = my + pad;
         let mut items = Vec::new();
         for (i, (m, _, _)) in rows.iter().enumerate() {
@@ -2762,13 +2796,31 @@ impl Overlay {
             if i as i32 % deep == 0 {
                 y = my + pad;
             }
-            if self.row_sep(*m) {
+            if Self::row_sep_of(more, *m) {
                 y += gap;
             }
             items.push((*m, R { l: mx + pad + k * col, t: y, r: mx + pad + k * col + self.px(236.0), b: y + rh }));
             y += rh;
         }
-        Some((R { l: mx, t: my, r: mx + w, b: my + h }, items))
+        (R { l: mx, t: my, r: mx + w, b: my + h }, items)
+    }
+
+    /// The menu is put away with nothing taken (a click beside it, Esc, the capture
+    /// cancelled): it takes no more clicks or keys at once and fades as it stood over
+    /// `MENU_OUT`. At once with less motion or when the overlay does not animate.
+    fn menu_shut(&mut self) {
+        if let Some(at) = self.menu.take() {
+            self.menu_gone = (self.animate && !crate::ui::anim::reduced()).then(|| (crate::ui::anim::now(), at, self.menu_more, self.menu_cols));
+        }
+        self.menu_focus = None;
+    }
+
+    /// The menu put away and still fading: where it stands, how much of it shows, and what it
+    /// was (the list under "More", its columns).
+    fn menu_fading(&self) -> Option<((i32, i32), f32, bool, i32)> {
+        let (since, at, more, cols) = self.menu_gone?;
+        let k = crate::ui::anim::since(since).as_secs_f32() / MENU_OUT;
+        (k < 1.0 && self.menu.is_none()).then(|| (at, 1.0 - crate::ui::anim::ease_out(k), more, cols))
     }
 
     /// How high typed text is at the current size setting.
@@ -3135,10 +3187,10 @@ impl Overlay {
                     self.hov_at = Glide::at(at);
                 }
                 self.hov_at.go(at, 0.14, anim);
-                self.hov_on.go(1.0, 0.1, anim);
+                self.hov_on.go(1.0, HOVER_IN, anim);
                 self.hov_red = matches!(b, Btn::Record | Btn::Gif | Btn::Delay | Btn::Close);
             }
-            None => self.hov_on.go(0.0, 0.12, anim),
+            None => self.hov_on.go(0.0, HOVER_OUT, anim),
         }
         match self.row_want() {
             Some((tool, style)) => {
@@ -3170,9 +3222,9 @@ impl Overlay {
                     self.menu_hl = Glide::at(top);
                 }
                 self.menu_hl.go(top, 0.1, anim);
-                self.menu_hl_on.go(1.0, 0.08, anim);
+                self.menu_hl_on.go(1.0, HOVER_IN, anim);
             }
-            None => self.menu_hl_on.go(0.0, 0.1, anim),
+            None => self.menu_hl_on.go(0.0, HOVER_OUT, anim),
         }
         // (and in the row beside it; the palette's opening)
         let row_hovered = if matches!(self.drag, Drag::None) && self.menu.is_none() {
@@ -3195,9 +3247,9 @@ impl Overlay {
                     self.row_hov_at = Glide::at(at);
                 }
                 self.row_hov_at.go(at, 0.14, anim);
-                self.row_hov_on.go(1.0, 0.1, anim);
+                self.row_hov_on.go(1.0, HOVER_IN, anim);
             }
-            None => self.row_hov_on.go(0.0, 0.12, anim),
+            None => self.row_hov_on.go(0.0, HOVER_OUT, anim),
         }
         self.pal_sync(anim);
     }
@@ -3210,7 +3262,12 @@ impl Overlay {
     /// A mark was removed: it fades away.
     fn fade_out(&mut self, m: Mark) {
         self.born = None;
-        self.dying = (self.animate && !crate::ui::anim::reduced()).then(|| (m, crate::ui::anim::now()));
+        if self.animate && !crate::ui::anim::reduced() {
+            if self.dying.len() >= DYING_MAX {
+                self.dying.remove(0);
+            }
+            self.dying.push((m, crate::ui::anim::now()));
+        }
     }
 
     /// A mark was selected: the colour and the size in use become its own, so that the
@@ -3268,10 +3325,23 @@ impl Overlay {
             // (a mark that was added last fades away; anything else is simply as before)
             let added = self.marks.len() == prev.len() + 1 && self.marks[..prev.len()] == prev[..];
             let last = if added { self.marks.last().cloned() } else { None };
+            // (one mark that was deleted comes back: it settles in as a new one does, unless
+            // it hides something or is words, which are back at once as they were)
+            let back = (prev.len() == self.marks.len() + 1)
+                .then(|| self.marks.iter().zip(&prev).position(|(a, b)| a != b).unwrap_or(self.marks.len()))
+                .filter(|&i| prev[i + 1..] == self.marks[i..]);
+            if let Some(i) = back {
+                // (no longer fading away as it comes back)
+                self.dying.retain(|d| d.0 != prev[i]);
+            }
+            let back = back.filter(|&i| !matches!(prev[i], Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Text { .. } | Mark::Callout { .. } | Mark::Label { .. }));
             self.marks = prev;
             self.born = None;
             if let Some(m) = last {
                 self.fade_out(m);
+            }
+            if let Some(i) = back {
+                self.settle(i);
             }
         }
         self.selected = None;
@@ -3595,8 +3665,7 @@ impl Overlay {
             return match hit {
                 Some(m) if self.menu_enabled(m) => self.menu_take(m),
                 _ => {
-                    self.menu = None;
-                    self.menu_focus = None;
+                    self.menu_shut();
                     Action::None
                 }
             };
@@ -3728,7 +3797,7 @@ impl Overlay {
         }
         // (a new selection: what was done in the one before is not undone into this one)
         self.history.clear();
-        self.dying = None;
+        self.dying.clear();
         self.shape = None;
         self.sel = Some(R { l: x, t: y, r: x, b: y });
         if self.lasso_on() {
@@ -4328,9 +4397,9 @@ impl Overlay {
         if !self.animate || crate::ui::anim::reduced() || self.count.is_some() {
             return false;
         }
-        // (what stood open over the menu goes at once, as a menu does when one of its rows is
-        // taken; the toolbar stands where it was going)
-        self.menu = None;
+        // (an open menu fades as it stood, as the palette does (O03); the toolbar stands where
+        // it was going)
+        self.menu_shut();
         self.menu_more = false;
         self.palette = false;
         self.ring_hint = None;
@@ -4384,8 +4453,9 @@ impl Overlay {
         self.bar_from.as_ref().map(|(_, since, time)| crate::ui::anim::since(since).as_secs_f32() < *time).unwrap_or(false)
             || [&self.row_open, &self.row_len, &self.pill, &self.pill_on, &self.menu_hl, &self.menu_hl_on].iter().any(|g| g.busy())
             || within(self.born.map(|b| b.1), POP)
-            || within(self.dying.as_ref().map(|d| d.1), FADE)
+            || self.dying.iter().any(|d| within(Some(d.1), FADE))
             || within(self.menu_since, MENU_IN + 0.2)
+            || self.menu_fading().is_some()
             || self.ring.as_ref().map(|r| r.busy()).unwrap_or(false)
             || self.hov_at.busy()
             || self.hov_on.busy()
@@ -4409,8 +4479,9 @@ impl Overlay {
         if self.born.map(|b| crate::ui::anim::since(b.1).as_secs_f32() >= POP).unwrap_or(false) {
             self.born = None;
         }
-        if self.dying.as_ref().map(|d| crate::ui::anim::since(d.1).as_secs_f32() >= FADE).unwrap_or(false) {
-            self.dying = None;
+        self.dying.retain(|d| crate::ui::anim::since(d.1).as_secs_f32() < FADE);
+        if self.menu_gone.is_some() && self.menu_fading().is_none() {
+            self.menu_gone = None;
         }
         self.ring_tick();
         self.refresh();
@@ -4840,6 +4911,9 @@ impl Overlay {
         }
         if let Some((r, _)) = self.menu_layout() {
             add(r, self.px(50.0));
+        }
+        if let Some((at, _, more, cols)) = self.menu_fading() {
+            add(self.menu_layout_of(at, more, cols).0, self.px(50.0));
         }
         if let Some(r) = self.pal_extent() {
             add(r, 0);
@@ -5312,8 +5386,8 @@ impl Overlay {
                 };
                 draw_mark_in(&mut pm, m, 0.0, 0.0, pop, within);
             }
-            // The mark that was just removed fades away.
-            if let Some((m, since)) = self.dying.as_ref().filter(|_| !whole) {
+            // The marks that were just removed fade away, each its own way.
+            for (m, since) in self.dying.iter().filter(|_| !whole) {
                 let t = crate::ui::anim::since(since).as_secs_f32() / FADE;
                 if t < 1.0 {
                     ghost(&mut pm, around(m, 40.0 * sc), 1.0 - ease(t), |pm| draw_mark_in(pm, m, 0.0, 0.0, 1.0, within));
@@ -5323,9 +5397,9 @@ impl Overlay {
             // one reaches out of it (a long text, a mark left behind by a frame made
             // smaller), the dimmed screen comes back over it.
             if let Some(s) = self.sel.filter(|_| !whole) {
-                if !self.marks.is_empty() || self.dying.is_some() {
+                if !self.marks.is_empty() || !self.dying.is_empty() {
                     let mut area = clip;
-                    for m in self.marks.iter().chain(self.dying.as_ref().map(|d| &d.0)) {
+                    for m in self.marks.iter().chain(self.dying.iter().map(|d| &d.0)) {
                         let r = around(m, 60.0 * sc);
                         area = R { l: area.l.min(r.l), t: area.t.min(r.t), r: area.r.max(r.r), b: area.b.max(r.b) };
                     }
@@ -5766,18 +5840,25 @@ impl Overlay {
             // (the palette and the eyedropper's loupe lie over that text, and write their own)
             self.draw_palette(&mut pm);
             self.draw_dropper(&mut pm);
-            if let Some((r, items)) = self.menu_layout() {
+            // (the open menu, or the one put away fading as it stood)
+            let look = match (self.menu, self.menu_fading()) {
+                (Some(at), _) => Some((at, self.menu_more, self.menu_cols, 1.0, true)),
+                (None, Some((at, out, more, cols))) => Some((at, more, cols, out, false)),
+                _ => None,
+            };
+            if let Some((at, more, cols, out, live)) = look {
+                let (r, items) = self.menu_layout_of(at, more, cols);
                 // It fades in, its rows arriving one after the other, and a highlight follows
                 // the mouse down them.
-                let since = self.menu_since.map(|s| crate::ui::anim::since(s).as_secs_f32());
+                let since = self.menu_since.filter(|_| live).map(|s| crate::ui::anim::since(s).as_secs_f32());
                 let ease = crate::ui::anim::ease_out;
-                let shown = since.map(|t| ease(t / MENU_IN)).unwrap_or(1.0);
+                let shown = since.map(|t| ease(t / MENU_IN)).unwrap_or(1.0) * out;
                 let m = self.px(26.0);
                 ghost(&mut pm, R { l: r.l - m, t: r.t - m, r: r.r + m, b: r.b + m }, shown, |pm| {
                     let bd = glass::backdrop(pm.as_ref().data(), w, h, r.l, r.t, r.w(), r.h());
                     glass::panel(pm, bd.as_ref(), r.l as f32, r.t as f32, r.w() as f32, r.h() as f32, 13.0 * sc, sc, 170);
                     let on = self.menu_hl_on.val();
-                    let lit_row = self.menu_hot();
+                    let lit_row = if live { self.menu_hot() } else { None };
                     if on > 0.01 {
                         // (in the column of the row that is lit)
                         if let Some((_, first)) = lit_row.and_then(|i| items.get(i)).or(items.first()) {
@@ -5792,7 +5873,7 @@ impl Overlay {
                     }
                     let body_h = text::measure("Ag", Font::Body, sc).1;
                     let small_h = text::measure("Ag", Font::Small, sc).1;
-                    let rows = self.menu_rows();
+                    let rows = self.menu_rows_of(more);
                     for (i, (mi, ir)) in items.iter().enumerate() {
                         let (_, label, key) = rows[i];
                         let edge;
@@ -5807,13 +5888,13 @@ impl Overlay {
                             label
                         };
                         // (a row with choices of its own says so with a "›" at its end)
-                        let key = if self.more_choices(*mi).is_some() { format!("{}   ›", crate::ui::keys(key)) } else { crate::ui::keys(key) };
+                        let key = if self.more_choices_of(more, *mi).is_some() { format!("{}   ›", crate::ui::keys(key)) } else { crate::ui::keys(key) };
                         let able = self.menu_enabled(*mi);
                         let hot = able && lit_row == Some(i);
                         // (each row a moment after the one above it)
                         let k = since.map(|t| ease((t - i as f32 * 0.014) / 0.13)).unwrap_or(1.0);
                         let dy = ((k - 1.0) * 6.0 * sc).round() as i32;
-                        if self.row_sep(*mi) {
+                        if Self::row_sep_of(more, *mi) {
                             fill_rect(pm, (ir.l + self.px(6.0)) as f32, (ir.t - self.px(5.0)) as f32, (ir.w() - self.px(12.0)) as f32, 1.0, layer(), la(22));
                         }
                         let fg = if !able {

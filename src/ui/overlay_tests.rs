@@ -2214,11 +2214,151 @@ fn a_removed_mark_fades_and_is_then_forgotten() {
     o.animate = true;
     make(&mut o, Tool::Arrow, 0);
     ctrl(&mut o, b'Z');
-    assert!(o.dying.is_some());
+    assert!(!o.dying.is_empty());
     frame(&o);
     std::thread::sleep(std::time::Duration::from_millis(350));
     o.tick();
-    assert!(o.dying.is_none());
+    assert!(o.dying.is_empty());
+}
+
+/// The audit's O05: a deleted drawing that Ctrl+Z brings back settles in as a new one does;
+/// a blur (or words) comes back at once, as it was, and no mark fades away meanwhile.
+#[test]
+fn a_deleted_drawing_brought_back_settles_in_a_blur_is_back_at_once() {
+    use crate::ui::anim::test_clock;
+    test_clock(Some(30_000_000));
+    let mut o = ov();
+    make(&mut o, Tool::Arrow, 0);
+    take(&mut o, Tool::Hide, 0);
+    draw_at(&mut o, (850, 500), (1050, 600));
+    o.animate = true;
+    test_clock(Some(31_000_000));
+    o.tick();
+    o.selected = Some(0);
+    o.key_down(Key::Delete, false, false);
+    assert_eq!(o.dying.len(), 1, "the deleted arrow fades");
+    ctrl(&mut o, b'Z');
+    assert!(matches!(o.marks[0], Mark::Arrow(_)) && o.born.map(|b| b.0) == Some(0), "the arrow back settles in");
+    assert!(o.dying.is_empty(), "and no longer fades away as it comes back");
+    // (a blur: back at once)
+    test_clock(Some(32_000_000));
+    o.tick();
+    o.selected = Some(1);
+    o.key_down(Key::Delete, false, false);
+    ctrl(&mut o, b'Z');
+    assert!(matches!(o.marks[1], Mark::Blur { .. }) && o.born.is_none() && o.dying.is_empty());
+    test_clock(None);
+}
+
+/// The audit's O06: marks deleted one right after the other each fade their whole way.
+#[test]
+fn marks_deleted_quickly_each_fade_their_whole_way() {
+    use crate::ui::anim::test_clock;
+    test_clock(Some(40_000_000));
+    let mut o = ov();
+    make(&mut o, Tool::Arrow, 0);
+    take(&mut o, Tool::Shape, 0);
+    draw_at(&mut o, (850, 500), (1050, 600));
+    o.animate = true;
+    test_clock(Some(41_000_000));
+    o.tick();
+    o.selected = Some(1);
+    o.key_down(Key::Delete, false, false);
+    test_clock(Some(41_060_000));
+    o.selected = Some(0);
+    o.key_down(Key::Delete, false, false);
+    assert_eq!(o.dying.len(), 2, "the first goes on fading");
+    test_clock(Some(41_170_000));
+    o.tick();
+    assert_eq!(o.dying.len(), 1, "the first is gone after its own 160 ms");
+    assert!(o.animating());
+    test_clock(Some(41_250_000));
+    o.tick();
+    assert!(o.dying.is_empty() && !o.animating());
+    // (no more than a few fade at once)
+    o.animate = false;
+    for k in 0..6 {
+        draw_at(&mut o, (250 + k * 150, 200), (330 + k * 150, 280));
+    }
+    assert_eq!(o.marks.len(), 6);
+    o.animate = true;
+    while !o.marks.is_empty() {
+        o.selected = Some(o.marks.len() - 1);
+        o.key_down(Key::Delete, false, false);
+    }
+    assert_eq!(o.dying.len(), 4);
+    test_clock(None);
+}
+
+/// The audit's O04: a menu put away with nothing taken (Esc, a click beside it) fades as it
+/// stood over 120 ms, taking no click or key meanwhile; with no frames it is gone at once.
+#[test]
+fn a_menu_put_away_fades_as_it_stood_and_takes_nothing_meanwhile() {
+    use crate::ui::anim::test_clock;
+    test_clock(Some(60_000_000));
+    let mut o = ov();
+    o.animate = true;
+    o.rbutton_up(600, 400);
+    let (r, _) = o.menu_layout().expect("the menu is open");
+    test_clock(Some(61_000_000));
+    o.tick();
+    assert_eq!(o.key_down(Key::Esc, false, false), Action::None);
+    assert!(o.menu.is_none() && o.menu_layout().is_none(), "it takes nothing more");
+    assert!(o.animating() && o.menu_fading().is_some());
+    let e = o.extent().unwrap();
+    assert!(e.l <= r.l && e.t <= r.t && e.r >= r.r && e.b >= r.b, "its place is painted while it fades");
+    test_clock(Some(61_060_000));
+    let mid = frame(&o);
+    test_clock(Some(61_130_000));
+    o.tick();
+    assert!(o.menu_gone.is_none() && o.menu_fading().is_none());
+    let after = frame(&o);
+    let px = |f: &[u8]| f[(((r.t + 10) * SW + r.l + 40) * 4) as usize..][..3].to_vec();
+    assert_ne!(px(&mid), px(&after), "half way it still shows");
+    // (the next Esc is the overlay's: the menu that fades took none)
+    assert_eq!(o.key_down(Key::Esc, false, false), Action::Close);
+    // a click beside it: the same
+    let mut o = ov();
+    o.animate = true;
+    o.rbutton_up(600, 400);
+    let (r, _) = o.menu_layout().unwrap();
+    o.lbutton_down(r.r + 40, r.b + 40);
+    assert!(o.menu.is_none() && o.menu_fading().is_some());
+    // opened again, the old one is gone at once
+    o.rbutton_up(600, 400);
+    assert!(o.menu_gone.is_none());
+    // without frames: at once
+    let mut o = ov();
+    o.rbutton_up(600, 400);
+    o.key_down(Key::Esc, false, false);
+    assert!(o.menu_gone.is_none() && !o.animating());
+    test_clock(None);
+}
+
+/// The audit's O03: a capture cancelled with the menu or the palette open lets them fade as
+/// they stood (120 ms) while the toolbar draws back, instead of dropping them in one frame.
+#[test]
+fn a_cancelled_capture_lets_its_open_menu_and_palette_fade() {
+    use crate::ui::anim::test_clock;
+    test_clock(Some(70_000_000));
+    let mut o = ov();
+    o.animate = true;
+    o.rbutton_up(600, 400);
+    test_clock(Some(71_000_000));
+    o.tick();
+    assert!(o.leave());
+    assert!(o.menu.is_none() && o.menu_fading().is_some());
+    let mut o = ov();
+    press(&mut o, Btn::Tool(Tool::Arrow));
+    press(&mut o, Btn::Palette);
+    o.animate = true;
+    assert!(o.palette);
+    test_clock(Some(72_000_000));
+    o.tick();
+    assert!(o.leave());
+    o.tick();
+    assert!(!o.palette && o.pal_gone.is_some(), "the palette fades as it does when closed");
+    test_clock(None);
 }
 
 #[test]
@@ -2241,7 +2381,7 @@ fn without_frames_everything_is_at_its_place_at_once() {
     assert_eq!(o.pill_on.val(), 1.0);
     make(&mut o, Tool::Shape, 0);
     ctrl(&mut o, b'Z');
-    assert!(o.born.is_none() && o.dying.is_none() && !o.animating());
+    assert!(o.born.is_none() && o.dying.is_empty() && !o.animating());
     o.rbutton_up(600, 400);
     assert!(o.menu_since.is_none() && !o.animating());
 }

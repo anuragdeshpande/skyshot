@@ -2158,20 +2158,20 @@ impl Overlay {
                 } else {
                     r.wedge.go(cur + turn(cur, target), 0.14, anim);
                 }
-                r.wedge_on.go(1.0, 0.1, anim);
+                r.wedge_on.go(1.0, HOVER_IN, anim);
             }
             // (a red command stays lit while its seconds are picked from)
             Some(Slot::Opt(_)) if r.opts.as_ref().map(|o| o.cmd.is_some()).unwrap_or(false) => {
                 let target = r.opts.as_ref().map(|o| r.act_angle(o.owner)).unwrap_or(r.wedge.val());
                 let cur = r.wedge.val();
                 r.wedge.go(cur + turn(cur, target), 0.14, anim);
-                r.wedge_on.go(1.0, 0.1, anim);
+                r.wedge_on.go(1.0, HOVER_IN, anim);
             }
             Some(Slot::Tool(_)) | Some(Slot::Opt(_)) if r.kind == Kind::Two => {
                 // ("Mark up" stays half lit while its tools are picked from)
-                r.wedge_on.go(0.5, 0.1, anim);
+                r.wedge_on.go(0.5, HOVER_IN, anim);
             }
-            _ => r.wedge_on.go(0.0, 0.12, anim),
+            _ => r.wedge_on.go(0.0, HOVER_OUT, anim),
         }
         // (the tool whose options are open stays lit while they are picked from)
         let parent = r.opts.as_ref().and_then(|o| o.parent).map(Slot::Tool);
@@ -2188,9 +2188,9 @@ impl Overlay {
                 } else {
                     r.twedge.go(cur + turn(cur, target), 0.14, anim);
                 }
-                r.twedge_on.go(1.0, 0.1, anim);
+                r.twedge_on.go(1.0, HOVER_IN, anim);
             }
-            _ => r.twedge_on.go(0.0, 0.12, anim),
+            _ => r.twedge_on.go(0.0, HOVER_OUT, anim),
         }
         let on = r.look.focus != 0 && r.hover.is_some() && (r.kb || r.dist > DEAD_OUT);
         r.focus.go(if on { 1.0 } else { 0.0 }, 0.2, anim);

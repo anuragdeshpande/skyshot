@@ -453,11 +453,11 @@ impl Overlay {
                 }
                 self.pal_hov_x.go(x, 0.12, anim);
                 self.pal_hov_y.go(y, 0.12, anim);
-                self.pal_hov_on.go(1.0, 0.1, anim);
+                self.pal_hov_on.go(1.0, HOVER_IN, anim);
                 self.pal_hov = Some(hit);
                 self.pal_hov_box = (r.w() as f32, r.h() as f32, round);
             }
-            None => self.pal_hov_on.go(0.0, 0.12, anim),
+            None => self.pal_hov_on.go(0.0, HOVER_OUT, anim),
         }
         if parts.is_some() {
             self.pal_last = parts;
