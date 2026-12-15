@@ -50,6 +50,11 @@ pub fn style_of(setting: u8, reduced: bool) -> Style {
     }
 }
 
+/// Where a test's clock stands still once it says how old a countdown is (`count_age`): far
+/// past anything the test began on the real clock, which has settled by then.
+#[cfg(test)]
+const FROZEN_US: u64 = 1_000_000_000_000;
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Phase {
     /// It counts: the screen is live.
@@ -890,9 +895,23 @@ impl Overlay {
         self.count_begin()
     }
 
-    /// For the tests: the countdown's phase began `ms` ago.
+    /// For the tests: the countdown's phase began `ms` ago, on the running clock (a test that
+    /// then waits for it to end).
     #[cfg(test)]
     pub fn count_age(&mut self, ms: f32) {
+        if let Some(c) = self.count.as_mut() {
+            c.since = crate::ui::anim::now().checked_sub(std::time::Duration::from_secs_f32(ms / 1000.0)).unwrap_or(c.since);
+        }
+    }
+
+    /// For the tests: the countdown's phase began `ms` ago, and the clock of the test's thread
+    /// stands still from here (`anim::test_clock`, at `FROZEN_US`), so that working out where
+    /// things are and drawing them see the same moment however long drawing takes on a busy
+    /// computer (the audit's O09: a check of the core's red failed at 150 and 200 ms under
+    /// load). Tests beside it keep their own clocks.
+    #[cfg(test)]
+    pub fn count_at(&mut self, ms: f32) {
+        crate::ui::anim::test_clock(Some(FROZEN_US));
         if let Some(c) = self.count.as_mut() {
             c.since = crate::ui::anim::now().checked_sub(std::time::Duration::from_secs_f32(ms / 1000.0)).unwrap_or(c.since);
         }
@@ -1643,6 +1662,48 @@ mod tests {
         (r, buf)
     }
 
+    /// Less motion (docs/DESIGN.md, "Motion"): nothing travels, yet a few things keep a short
+    /// fade, at their own times (the audit's O08): the round menu dissolves in over 130 ms;
+    /// Big bang is Follows the menu, whose count fades the menu out over 110 ms and the shape in
+    /// over the next 110; a cancelled capture closes at once. On this thread's own clock and
+    /// wish for less motion, so tests beside it are not touched.
+    #[test]
+    fn less_motion_keeps_only_its_few_short_fades() {
+        use crate::ui::anim::{test_clock, test_reduced};
+        test_reduced(Some(true));
+        test_clock(Some(50_000_000));
+        // the ring: no travel, a dissolve of 130 ms
+        let o = fresh(1.0, Some(radial::Kind::One));
+        assert_eq!(o.ring.as_ref().expect("the ring opens where the area was let go").entrance(), (0.13, 0.0));
+        let at = |ms: u64| {
+            test_clock(Some(50_000_000 + ms * 1000));
+            let mut f = vec![0u8; (o.shot.w * o.shot.h * 4) as usize];
+            o.compose(&mut f, o.bounds());
+            f
+        };
+        let (none, half, all, later) = (at(0), at(65), at(130), at(400));
+        let d = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(x, y)| (*x as i64 - *y as i64).abs()).sum::<i64>() as f64;
+        assert!(d(&all, &none) > 0.0 && d(&all, &later) == 0.0, "whole at 130 ms, and still from there");
+        let k = d(&half, &none) / d(&all, &none);
+        assert!((0.3..0.75).contains(&k), "half way through its dissolve at 65 ms: {k}");
+        // the countdown: Follows the menu, two fades of 110 ms
+        if crate::ui::overlay::DELAYS {
+            assert_eq!(style_of(0, true), Style::Follow);
+            let mut o = fresh(1.0, None);
+            assert!(o.count_start(Btn::Delay, 3));
+            let c = o.count.as_ref().unwrap();
+            assert!(c.reduced);
+            let vis = |ms: f32| c.vals_at(ms).vis;
+            assert!((vis(55.0) - 0.5).abs() < 0.02 && vis(110.0) < 0.01 && (vis(165.0) - 0.5).abs() < 0.02 && vis(220.0) == 1.0);
+            assert!(c.vals_at(100.0).p == 0.0 && c.vals_at(120.0).p == 1.0, "the menu does not shrink: it is gone");
+        }
+        // a cancelled capture: at once
+        let mut o = fresh(1.0, None);
+        assert!(!o.leave() && !o.leaving());
+        test_reduced(None);
+        test_clock(None);
+    }
+
     /// Big bang as it first was: nothing of the countdown is on the screen when the shot is
     /// taken; then the menu comes back softly inside its own picture (no flash, nothing thrown
     /// past the menu) and is back in 700 ms. The core never leaves its place, the last second
@@ -1659,14 +1720,14 @@ mod tests {
                 let mut o = fresh(scale, kind);
                 assert!(o.count_start(Btn::Delay, 3));
                 o.count.as_mut().unwrap().style = Style::Bang;
-                o.count_age(150.0);
+                o.count_at(150.0);
                 let big = o.count_pane().unwrap();
                 // (a click on the core cancels at every moment of the count)
                 for ms in [150.0, 345.0, 420.0, 1010.0, 2030.0, 2500.0, 2690.0] {
                     let mut c = fresh(scale, kind);
                     assert!(c.count_start(Btn::Delay, 3));
                     c.count.as_mut().unwrap().style = Style::Bang;
-                    c.count_age(ms);
+                    c.count_at(ms);
                     let hot = c.count_hot().expect("the core takes the click");
                     assert!(c.count_click((hot.l + hot.r) / 2, (hot.t + hot.b) / 2), "{what} at {ms}");
                     assert_eq!(c.count.as_ref().unwrap().phase, Phase::Cancel);
@@ -1675,7 +1736,7 @@ mod tests {
                 // (the core stands where it stood, in the last second too: its plate reaches as
                 // far to the left of its middle as to the right)
                 for ms in [600.0, 2100.0, 2400.0, 2555.0, 2610.0, 2666.0, 2690.0] {
-                    o.count_age(ms);
+                    o.count_at(ms);
                     let (r, buf) = pane(&o);
                     let row = (r.h() / 2 * r.w() * 4) as usize;
                     let solid: Vec<i32> = (0..r.w()).filter(|x| buf[row + (*x * 4 + 3) as usize] > 150).collect();
@@ -1684,22 +1745,22 @@ mod tests {
                 }
                 // (gone before the shot)
                 for ms in [2841.0, 2900.0, 2999.0] {
-                    o.count_age(ms);
+                    o.count_at(ms);
                     assert!(pane(&o).1.iter().all(|v| *v == 0), "{what}: something of it at {ms}");
                 }
-                o.count_age(3001.0);
+                o.count_at(3001.0);
                 assert_eq!(o.count_tick(), Step::Shoot);
                 assert!(o.count_shot(Some(again(&o))));
                 // (it comes in softly: a third there after 30 ms, not all at once in a flash)
-                o.count_age(30.0);
+                o.count_at(30.0);
                 let most = pane(&o).1.chunks_exact(4).map(|p| p[3]).max().unwrap_or(0);
                 assert!(most > 20 && most < 170, "{what}: {most} of 255 after 30 ms");
                 // (and never needs more room than the menu's own picture)
                 for ms in [0.0, 120.0, 260.0, 400.0, 640.0] {
-                    o.count_age(ms);
+                    o.count_at(ms);
                     assert_eq!(o.count_pane(), Some(big), "{what} at {ms}");
                 }
-                o.count_age(701.0);
+                o.count_at(701.0);
                 assert_eq!(o.count_tick(), Step::Done);
                 // With less motion: the same room, and the core stands still while it counts.
                 let mut o = fresh(scale, kind);
@@ -1713,15 +1774,15 @@ mod tests {
                     let row = (r.h() / 2 * r.w() * 4) as usize;
                     (0..r.w()).filter(|x| buf[row + (*x * 4 + 3) as usize] > 150).count()
                 };
-                o.count_age(1990.0);
+                o.count_at(1990.0);
                 let still = wide(&o);
                 for ms in [2010.0, 2030.0, 2060.0, 2700.0] {
-                    o.count_age(ms);
+                    o.count_at(ms);
                     assert_eq!(wide(&o), still, "{what} at {ms}: it kicks with less motion asked for");
                 }
-                o.count_age(3001.0);
+                o.count_at(3001.0);
                 assert!(o.count_shot(Some(again(&o))));
-                o.count_age(100.0);
+                o.count_at(100.0);
                 assert_eq!((o.count_pane().unwrap().w(), o.count_pane().unwrap().h()), (big.w(), big.h()), "{what}");
             }
         }
@@ -1786,13 +1847,13 @@ mod tests {
                     let near = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs() <= 2 && (a.1 - b.1).abs() <= 2;
                     // (still, while the real toolbar is under it)
                     for ms in [80.0, 100.0] {
-                        o.count_age(ms);
+                        o.count_at(ms);
                         assert!(o.menu_shows() && near(span(&o), ends), "{what} at {ms}: {:?} against {ends:?}", span(&o));
                     }
                     // (then its ends come in, evenly from both sides, about its own middle)
                     let mut last = ends;
                     for ms in [150.0, 200.0, 250.0, 300.0, 330.0] {
-                        o.count_age(ms);
+                        o.count_at(ms);
                         let now = span(&o);
                         assert!(!o.menu_shows() && now.0 > last.0 && now.1 < last.1, "{what} at {ms}: {now:?} after {last:?}");
                         let (lead, trail) = (now.0 - ends.0, ends.1 - now.1);
@@ -1820,26 +1881,26 @@ mod tests {
                         assert_eq!(out, 0, "{what} at {ms}: an icon outside the bar");
                         last = now;
                     }
-                    o.count_age(400.0);
+                    o.count_at(400.0);
                     let core = span(&o);
                     assert!(((core.0 + core.1) as f32 / 2.0 - if upright { mid.1 } else { mid.0 }).abs() <= 1.5 && (core.1 - core.0) as f32 <= 76.0 * scale, "{what}: {core:?}");
                     // Zero: it bursts back to where it stood, past its length once, and the
                     // real toolbar is under it again for the last moment, at the same place.
-                    o.count_age(3001.0);
+                    o.count_at(3001.0);
                     assert_eq!(o.count_tick(), Step::Shoot);
                     assert!(o.count_shot(Some(again(&o))));
                     let mut most = 0;
                     for ms in (70..=590).step_by(20) {
-                        o.count_age(ms as f32);
+                        o.count_at(ms as f32);
                         let now = span(&o);
                         most = most.max(now.1 - now.0);
                         let (lead, trail) = (now.0 - ends.0, ends.1 - now.1);
                         assert!((lead - trail).abs() <= 3, "{what}, back at {ms}: {now:?} is not about the toolbar's middle");
                     }
                     assert!(most > ends.1 - ends.0 + 8 && (most as f32) < (ends.1 - ends.0) as f32 * 1.12, "{what}: {most} against {}", ends.1 - ends.0);
-                    o.count_age(600.0);
+                    o.count_at(600.0);
                     assert!(o.menu_shows() && near(span(&o), ends), "{what}: back at {:?}, not {ends:?}", span(&o));
-                    o.count_age(701.0);
+                    o.count_at(701.0);
                     assert_eq!(o.count_tick(), Step::Done);
                     assert_eq!((o.layout().unwrap().rect, o.bar_shift), (was, shift), "{what}: the toolbar is not where it was");
                 }
@@ -1883,13 +1944,13 @@ mod tests {
                 o.animate = animate;
                 assert!(o.count_start(Btn::Delay, 3));
                 o.count.as_mut().unwrap().style = style;
-                o.count_age(3001.0);
+                o.count_at(3001.0);
                 assert_eq!(o.count_tick(), Step::Shoot, "{what}");
                 assert!(o.count_shot(Some(again(&o))));
                 assert_eq!(o.count.as_ref().map(|c| c.phase), Some(Phase::Back), "{what}");
-                o.count_age(len as f32 / 2.0);
+                o.count_at(len as f32 / 2.0);
                 assert_eq!(o.count_tick(), Step::Run, "{what}");
-                o.count_age(len as f32 + 1.0);
+                o.count_at(len as f32 + 1.0);
                 assert_eq!((o.count_tick(), o.menu_shows()), (Step::Done, true), "{what}");
             }
         }
@@ -1941,7 +2002,7 @@ mod tests {
             // (the end of a countdown)
             let mut o = picked();
             assert!(o.count_start(Btn::Delay, 3), "{what}");
-            o.count_age(3001.0);
+            o.count_at(3001.0);
             assert!(o.count_shot_with(Some(again(&o)), wins), "{what}");
             assert_eq!(o.count.as_ref().map(|c| c.phase), Some(Phase::Back), "{what}");
             assert_eq!(o.win_shadow(), if keeps { Some(8.0) } else { None }, "{what}");
@@ -1953,7 +2014,7 @@ mod tests {
         assert!(!o.retake_with(other, Some((Vec::new(), Vec::new()))));
         assert_eq!((o.sel, o.win_shadow(), o.wins.clone(), o.marks.len()), (Some(win), Some(8.0), vec![win], 1));
         assert!(o.count_start(Btn::Delay, 3));
-        o.count_age(3001.0);
+        o.count_at(3001.0);
         assert!(!o.count_shot(None));
         assert_eq!((o.sel, o.win_shadow(), o.count.as_ref().map(|c| c.phase)), (Some(win), Some(8.0), Some(Phase::Cancel)));
         crate::config::update(|c| c.window_shadow = before);
@@ -1983,13 +2044,13 @@ mod tests {
                     // (a frame every 16 ms, and the frames of one number ask for nothing more)
                     let mut ms = 0.0;
                     while ms < secs as f32 * 1000.0 {
-                        o.count_age(ms);
+                        o.count_at(ms);
                         assert_eq!(o.count_tick(), Step::Run, "{what} at {ms}");
                         heard.extend(asked());
                         ms += 16.0;
                     }
                     assert_eq!(heard, vec![Tick; secs.saturating_sub(1) as usize], "{what}");
-                    o.count_age(secs as f32 * 1000.0 + 1.0);
+                    o.count_at(secs as f32 * 1000.0 + 1.0);
                     assert_ne!(o.count_tick(), Step::Run, "{what}: zero");
                     let zero = if src == Btn::Delay { vec![] } else { vec![LastTick] };
                     assert_eq!(asked(), zero, "{what}: at zero");
@@ -1999,7 +2060,7 @@ mod tests {
                     if src == Btn::Delay {
                         assert!(o.count_shot(Some(again(&o))));
                         for ms in [10.0, 200.0, 900.0] {
-                            o.count_age(ms);
+                            o.count_at(ms);
                             o.count_tick();
                         }
                     }
