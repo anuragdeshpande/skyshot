@@ -1,5 +1,6 @@
-//! The overlay's window on a Mac: one window over the screen the mouse is on, showing the
-//! picture the shared overlay draws (ui/overlay.rs) and passing it the mouse and the keyboard.
+//! The overlay's windows on a Mac: one window per connected display backed by one unified
+//! virtual canvas, showing the picture the shared overlay draws (ui/overlay.rs) and passing
+//! it the mouse and the keyboard across all monitors.
 
 use super::capture::{self, Screen};
 use super::ffi::*;
@@ -13,10 +14,33 @@ use objc2::{class, msg_send};
 use objc2_foundation::{NSPoint, NSRect};
 use std::cell::RefCell;
 
-struct Host {
-    surface: Surface,
-    ov: Overlay,
+struct OverlayPane {
     screen: Screen,
+    /// This display's rectangle in the unified virtual canvas (pixels).
+    rect: R,
+    surface: Surface,
+}
+
+struct VirtualLayout {
+    /// Top-left corner of the virtual bounding box in macOS screen points `(min_x, min_y)`.
+    origin: (f64, f64),
+    /// Canvas pixel scale (`max` scale across all displays).
+    scale: f64,
+    vw: i32,
+    vh: i32,
+    rects: Vec<R>,
+}
+
+struct Host {
+    panes: Vec<OverlayPane>,
+    /// Unified composited canvas (BGRX, `vw * vh * 4`) matching `ov.shot` dimensions.
+    frame: Vec<u8>,
+    origin: (f64, f64),
+    scale: f64,
+    vw: i32,
+    active_idx: usize,
+    frame_dirty: bool,
+    ov: Overlay,
     /// What the wheel has moved since the last step of the size.
     wheel: f64,
     /// The app that was in front, to hand the keyboard back to.
@@ -71,6 +95,113 @@ static RETAKES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new
 /// a new capture closes it at once.
 pub fn is_open() -> bool {
     OV.with(|o| o.try_borrow().map(|g| g.as_ref().is_some_and(|h| !h.leaving)).unwrap_or(true))
+}
+
+/// Computes the unified virtual canvas geometry for `screens` in pixels at the maximum
+/// display scale across all monitors so coordinates stay uniform across mixed-DPI layouts.
+fn virtual_layout(screens: &[Screen]) -> Option<VirtualLayout> {
+    if screens.is_empty() {
+        return None;
+    }
+    let min_x = screens.iter().map(|s| s.x).fold(f64::INFINITY, f64::min);
+    let min_y = screens.iter().map(|s| s.y).fold(f64::INFINITY, f64::min);
+    let scale = screens.iter().map(|s| s.scale).fold(1.0_f64, f64::max).max(1.0);
+    let mut rects = Vec::with_capacity(screens.len());
+    let (mut vw, mut vh) = (0i32, 0i32);
+    for s in screens {
+        let l = ((s.x - min_x) * scale).round() as i32;
+        let t = ((s.y - min_y) * scale).round() as i32;
+        // Match `Surface::new`'s exact pixel buffer dimensions `(s.w * scale).round() as i32`.
+        let sw = (s.w * scale).round() as i32;
+        let sh = (s.h * scale).round() as i32;
+        let r = R { l, t, r: l + sw.max(1), b: t + sh.max(1) };
+        vw = vw.max(r.r);
+        vh = vh.max(r.b);
+        rects.push(r);
+    }
+    Some(VirtualLayout { origin: (min_x, min_y), scale, vw, vh, rects })
+}
+
+/// Writes one captured screen buffer (`src_w` x `src_h` BGRA) into `dst` inside the unified
+/// canvas (`vw` pixels wide), scaling cleanly if `src` is a lower-DPI monitor.
+fn blit_screen_into_canvas(canvas: &mut [u8], vw: i32, dst: R, src_w: i32, src_h: i32, src: &[u8]) {
+    let (dw, dh) = (dst.w(), dst.h());
+    if dw <= 0 || dh <= 0 || src_w <= 0 || src_h <= 0 || vw <= 0 {
+        return;
+    }
+    if src_w == dw && src_h == dh {
+        let row_bytes = dw as usize * 4;
+        let c_stride = vw as usize * 4;
+        let s_stride = src_w as usize * 4;
+        for y in 0..dh as usize {
+            let src_off = y * s_stride;
+            let dst_off = (dst.t as usize + y) * c_stride + dst.l as usize * 4;
+            if src_off + row_bytes <= src.len() && dst_off + row_bytes <= canvas.len() {
+                canvas[dst_off..dst_off + row_bytes].copy_from_slice(&src[src_off..src_off + row_bytes]);
+            }
+        }
+        return;
+    }
+    for y in 0..dh {
+        let sy = ((y as i64 * src_h as i64) / dh as i64).clamp(0, src_h as i64 - 1) as usize;
+        let dst_row = ((dst.t + y) as usize * vw as usize + dst.l as usize) * 4;
+        let src_row = sy * src_w as usize * 4;
+        for x in 0..dw {
+            let sx = ((x as i64 * src_w as i64) / dw as i64).clamp(0, src_w as i64 - 1) as usize;
+            let s_off = src_row + sx * 4;
+            let d_off = dst_row + x as usize * 4;
+            if s_off + 4 <= src.len() && d_off + 4 <= canvas.len() {
+                canvas[d_off..d_off + 4].copy_from_slice(&src[s_off..s_off + 4]);
+            }
+        }
+    }
+}
+
+/// Copies the intersection of `dirty_canvas` (in virtual canvas pixels) and `pane_rect`
+/// from `canvas` into `pane_buf` (`pw` x `ph`).
+fn copy_canvas_rect_to_pane(canvas: &[u8], vw: i32, pane_rect: R, dirty_canvas: R, pane_buf: &mut [u8], pw: i32, ph: i32) {
+    if vw <= 0 || pw <= 0 || ph <= 0 {
+        return;
+    }
+    let cl = dirty_canvas.l.max(pane_rect.l);
+    let ct = dirty_canvas.t.max(pane_rect.t);
+    let cr = dirty_canvas.r.min(pane_rect.r).min(pane_rect.l + pw);
+    let cb = dirty_canvas.b.min(pane_rect.b).min(pane_rect.t + ph);
+    if cr <= cl || cb <= ct {
+        return;
+    }
+    let row_bytes = (cr - cl) as usize * 4;
+    let c_stride = vw as usize * 4;
+    let p_stride = pw as usize * 4;
+    for y in ct..cb {
+        let src_off = y as usize * c_stride + cl as usize * 4;
+        let dst_off = (y - pane_rect.t) as usize * p_stride + (cl - pane_rect.l) as usize * 4;
+        if src_off + row_bytes <= canvas.len() && dst_off + row_bytes <= pane_buf.len() {
+            pane_buf[dst_off..dst_off + row_bytes].copy_from_slice(&canvas[src_off..src_off + row_bytes]);
+        }
+    }
+}
+
+/// Captures every connected screen into one unified virtual canvas `Shot`.
+fn grab_all_screens() -> Option<(Shot, VirtualLayout, Vec<Screen>)> {
+    let raw = capture::screens();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut grabbed = Vec::with_capacity(raw.len());
+    let mut screens = Vec::with_capacity(raw.len());
+    for sc in raw {
+        let (w, h, px) = shoot_screen(&sc)?;
+        let scaled = Screen { scale: w as f64 / sc.w, ..sc };
+        screens.push(scaled);
+        grabbed.push((w, h, px));
+    }
+    let layout = virtual_layout(&screens)?;
+    let mut px = vec![0u8; layout.vw as usize * layout.vh as usize * 4];
+    for ((w, h, spx), rect) in grabbed.iter().zip(layout.rects.iter().copied()) {
+        blit_screen_into_canvas(&mut px, layout.vw, rect, *w, *h, spx);
+    }
+    Some((Shot { x: 0, y: 0, w: layout.vw, h: layout.vh, px }, layout, screens))
 }
 
 /// The whole screen the mouse is on, as a shot in pixels, with that screen.
@@ -135,11 +266,7 @@ fn open_with(video: bool, again: Option<Again>) {
     let cfg = config::get();
     crate::ui::anim::set_reduced(super::settings::reduce_motion());
     let t0 = std::time::Instant::now();
-    let grabbed = match again {
-        Some(a) => capture::screens().into_iter().find(|s| s.id == a.screen).and_then(grab_screen_of),
-        None => grab_screen(),
-    };
-    let Some((shot, screen)) = grabbed else {
+    let Some((shot, layout, screens)) = grab_all_screens() else {
         if again.is_none() {
             crate::sound::play(crate::sound::Sound::Error);
             crate::notify("Skyshot", "The screen could not be captured.");
@@ -147,8 +274,8 @@ fn open_with(video: bool, again: Option<Again>) {
         return;
     };
     let t_capture = t0.elapsed();
-    let scale = screen.scale as f32;
-    output::PNG_SCALE.store((screen.scale * 100.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
+    let scale = layout.scale as f32;
+    output::PNG_SCALE.store((layout.scale * 100.0).round() as u32, std::sync::atomic::Ordering::Relaxed);
 
     let bounds = R { l: 0, t: 0, r: shot.w, b: shot.h };
     let mut sel = None;
@@ -160,11 +287,20 @@ fn open_with(video: bool, again: Option<Again>) {
             }
         }
     }
-    let Some(mut surface) = Surface::new(Kind::Overlay, screen.x, screen.y, screen.w, screen.h, screen.scale, LEVEL_OVERLAY, true, true) else { return };
-    let found = windows_on_screen(&screen, surface.number(), bounds);
+    let mut panes = Vec::with_capacity(screens.len());
+    for (i, (sc, rect)) in screens.iter().zip(layout.rects.iter().copied()).enumerate() {
+        let Some(surface) = Surface::new(Kind::Overlay(i), sc.x, sc.y, sc.w, sc.h, layout.scale, LEVEL_OVERLAY, true, true) else {
+            panes.iter().for_each(|p: &OverlayPane| p.surface.close());
+            return;
+        };
+        panes.push(OverlayPane { screen: *sc, rect, surface });
+    }
+    let pane_rects: Vec<R> = panes.iter().map(|p| p.rect).collect();
+    let own_numbers: Vec<isize> = panes.iter().map(|p| p.surface.number()).collect();
+    let found = windows_on_screens(layout.origin, layout.scale, &pane_rects, &own_numbers, bounds);
     let wins = found.iter().map(|w| w.0).collect();
     WIN_NUMBERS.with(|n| *n.borrow_mut() = found.into_iter().filter_map(|(r, n)| Some((r, n?))).collect());
-    let mut ov = Overlay::new(shot, scale, video, sel, wins, vec![bounds], cfg.arrow_color, cfg.arrow_width.clamp(1.0, crate::ui::overlay::SIZE_MAX));
+    let mut ov = Overlay::new(shot, scale, video, sel, wins, pane_rects, cfg.arrow_color, cfg.arrow_width.clamp(1.0, crate::ui::overlay::SIZE_MAX));
     // (this window gives frames while the toolbar glides: see `frame`)
     ov.animate = true;
     // (back after a recording: the same area, and the same menu opening on it)
@@ -175,19 +311,47 @@ fn open_with(video: bool, again: Option<Again>) {
             ov.open_ring((rc.l + rc.r) / 2, (rc.t + rc.b) / 2);
         }
     }
-    ov.compose(&mut surface.buf, bounds);
+    let mut frame = vec![0u8; layout.vw as usize * layout.vh as usize * 4];
+    ov.compose(&mut frame, bounds);
     ov.prev_ext = ov.extent();
+    for p in &mut panes {
+        copy_canvas_rect_to_pane(&frame, layout.vw, p.rect, p.rect, &mut p.surface.buf, p.surface.w, p.surface.h);
+    }
     let t_compose = t0.elapsed();
+
+    let (mx, my) = capture::mouse();
+    let cursor_id = capture::screen_at(mx, my).map(|s| s.id);
+    let target_id = again.map(|a| a.screen).or(cursor_id);
+    let active_idx = target_id.and_then(|id| panes.iter().position(|p| p.screen.id == id)).unwrap_or(0);
 
     let before: Option<Retained<AnyObject>> = unsafe {
         let ws: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
         msg_send![&*ws, frontmostApplication]
     };
     let cross = cross_cursor(scale);
-    OV.with(|o| *o.borrow_mut() = Some(Host { surface, ov, screen, wheel: 0.0, before, cross, dropper: None, ticking: false, held: false, count: None, leaving: false }));
+    OV.with(|o| {
+        *o.borrow_mut() = Some(Host {
+            panes,
+            frame,
+            origin: layout.origin,
+            scale: layout.scale,
+            vw: layout.vw,
+            active_idx,
+            frame_dirty: false,
+            ov,
+            wheel: 0.0,
+            before,
+            cross,
+            dropper: None,
+            ticking: false,
+            held: false,
+            count: None,
+            leaving: false,
+        });
+    });
     OV.with(|o| {
         if let Some(h) = o.borrow_mut().as_mut() {
-            h.surface.show(true);
+            h.show_all(true);
             h.set_cursor();
             // (opened with an area already chosen, the round menu opens at once: its frames
             // start now, not at the first movement of the mouse)
@@ -260,24 +424,47 @@ pub fn try_open_picture(img: output::Image) -> Result<(), (super::markup::Refuse
     let (vx, vy, vw, vh) = screen.visible;
     let px_of = |v: f64| (v * k).round() as i32;
     let area = R { l: px_of(vx - screen.x), t: px_of(vy - screen.y), r: px_of(vx + vw - screen.x), b: px_of(vy + vh - screen.y) };
-    let Some(mut surface) = Surface::new(Kind::Overlay, screen.x, screen.y, screen.w, screen.h, k, LEVEL_OVERLAY, true, true) else { return Err((Refused::Window, img)) };
-    let found = windows_on_screen(&screen, surface.number(), bounds);
+    let Some(mut surface) = Surface::new(Kind::Overlay(0), screen.x, screen.y, screen.w, screen.h, k, LEVEL_OVERLAY, true, true) else { return Err((Refused::Window, img)) };
+    let pane_rect = R { l: 0, t: 0, r: surface.w, b: surface.h };
+    let found = windows_on_screens((screen.x, screen.y), k, &[pane_rect], &[surface.number()], bounds);
     let wins = found.iter().map(|w| w.0).collect();
     WIN_NUMBERS.with(|n| *n.borrow_mut() = found.into_iter().filter_map(|(r, n)| Some((r, n?))).collect());
     let scale = k as f32;
     let mut ov = Overlay::with_picture(shot, img, area, scale, wins, vec![bounds], cfg.arrow_color, cfg.arrow_width.clamp(1.0, crate::ui::overlay::SIZE_MAX));
     ov.animate = true;
-    ov.compose(&mut surface.buf, bounds);
+    let mut frame = vec![0u8; bounds.w() as usize * bounds.h() as usize * 4];
+    ov.compose(&mut frame, bounds);
     ov.prev_ext = ov.extent();
+    copy_canvas_rect_to_pane(&frame, bounds.w(), pane_rect, pane_rect, &mut surface.buf, surface.w, surface.h);
     let before: Option<Retained<AnyObject>> = unsafe {
         let ws: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
         msg_send![&*ws, frontmostApplication]
     };
     let cross = cross_cursor(scale);
-    OV.with(|o| *o.borrow_mut() = Some(Host { surface, ov, screen, wheel: 0.0, before, cross, dropper: None, ticking: false, held: false, count: None, leaving: false }));
+    let panes = vec![OverlayPane { screen, rect: pane_rect, surface }];
+    OV.with(|o| {
+        *o.borrow_mut() = Some(Host {
+            panes,
+            frame,
+            origin: (screen.x, screen.y),
+            scale: k,
+            vw: bounds.w(),
+            active_idx: 0,
+            frame_dirty: false,
+            ov,
+            wheel: 0.0,
+            before,
+            cross,
+            dropper: None,
+            ticking: false,
+            held: false,
+            count: None,
+            leaving: false,
+        });
+    });
     OV.with(|o| {
         if let Some(h) = o.borrow_mut().as_mut() {
-            h.surface.show(true);
+            h.show_all(true);
             h.set_cursor();
             // (the menu opens on the picture at once: its frames start now)
             if h.ov.animating() && !h.ticking {
@@ -335,9 +522,9 @@ thread_local! {
     static WIN_NUMBERS: RefCell<Vec<(R, u32)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The ordinary windows on a screen, front to back, as rectangles in the overlay's pixels,
-/// each with its number when all of it lies on this screen.
-fn windows_on_screen(screen: &Screen, own: isize, bounds: R) -> Vec<(R, Option<u32>)> {
+/// The ordinary windows across the captured screens, front to back, as rectangles in the
+/// virtual overlay's pixels, each with its window number when whole on the desktop.
+fn windows_on_screens(origin: (f64, f64), scale: f64, pane_rects: &[R], own_numbers: &[isize], bounds: R) -> Vec<(R, Option<u32>)> {
     let mut out = Vec::new();
     unsafe {
         // On screen only, without the desktop's own elements.
@@ -352,8 +539,12 @@ fn windows_on_screen(screen: &Screen, own: isize, bounds: R) -> Vec<(R, Option<u
         };
         for i in 0..CFArrayGetCount(list) {
             let d = CFArrayGetValueAtIndex(list, i);
+            let win_num = num(d, kCGWindowNumber);
             // Layer 0 holds the apps' windows; the menu bar, the Dock and the like are above.
-            if num(d, kCGWindowLayer) != Some(0.0) || num(d, kCGWindowAlpha).unwrap_or(1.0) < 0.05 || num(d, kCGWindowNumber) == Some(own as f64) {
+            if num(d, kCGWindowLayer) != Some(0.0)
+                || num(d, kCGWindowAlpha).unwrap_or(1.0) < 0.05
+                || win_num.is_some_and(|n| own_numbers.iter().any(|&own| n == own as f64))
+            {
                 continue;
             }
             let mut rc = NSRect::ZERO;
@@ -361,17 +552,20 @@ fn windows_on_screen(screen: &Screen, own: isize, bounds: R) -> Vec<(R, Option<u
             if b.is_null() || !CGRectMakeWithDictionaryRepresentation(b, &mut rc) {
                 continue;
             }
-            let s = screen.scale;
             let whole = R {
-                l: ((rc.origin.x - screen.x) * s).round() as i32,
-                t: ((rc.origin.y - screen.y) * s).round() as i32,
-                r: ((rc.origin.x + rc.size.width - screen.x) * s).round() as i32,
-                b: ((rc.origin.y + rc.size.height - screen.y) * s).round() as i32,
+                l: ((rc.origin.x - origin.0) * scale).round() as i32,
+                t: ((rc.origin.y - origin.1) * scale).round() as i32,
+                r: ((rc.origin.x + rc.size.width - origin.0) * scale).round() as i32,
+                b: ((rc.origin.y + rc.size.height - origin.1) * scale).round() as i32,
             };
-            let r = R { l: whole.l.clamp(0, bounds.r), t: whole.t.clamp(0, bounds.b), r: whole.r.clamp(0, bounds.r), b: whole.b.clamp(0, bounds.b) };
-            if r.w() as f64 >= 40.0 * s && r.h() as f64 >= 40.0 * s {
+            let hits: Vec<&R> = pane_rects.iter().filter(|pr| whole.l < pr.r && whole.r > pr.l && whole.t < pr.b && whole.b > pr.t).collect();
+            let Some(clip) = (if hits.len() == 1 { hits.first().copied().copied() } else if hits.len() > 1 { Some(bounds) } else { None }) else {
+                continue;
+            };
+            let r = R { l: whole.l.clamp(clip.l, clip.r), t: whole.t.clamp(clip.t, clip.b), r: whole.r.clamp(clip.l, clip.r), b: whole.b.clamp(clip.t, clip.b) };
+            if r.w() as f64 >= 40.0 * scale && r.h() as f64 >= 40.0 * scale {
                 // (a window that fills its screen, in a full screen space, has square corners)
-                let number = num(d, kCGWindowNumber).filter(|_| r == whole && r != bounds).map(|n| n as u32);
+                let number = win_num.filter(|_| r == whole && !pane_rects.contains(&r)).map(|n| n as u32);
                 out.push((r, number));
             }
         }
@@ -381,10 +575,73 @@ fn windows_on_screen(screen: &Screen, own: isize, bounds: R) -> Vec<(R, Option<u
 }
 
 impl Host {
+    fn active_pane(&self) -> Option<&OverlayPane> {
+        self.panes.get(self.active_idx).or_else(|| self.panes.first())
+    }
+
+    fn pane_idx_at(&self, cx: i32, cy: i32) -> Option<usize> {
+        self.panes.iter().position(|p| p.rect.has(cx, cy))
+    }
+
+    fn pane_at_canvas(&self, cx: i32, cy: i32) -> Option<&OverlayPane> {
+        self.pane_idx_at(cx, cy).and_then(|i| self.panes.get(i)).or_else(|| self.active_pane())
+    }
+
+    fn canvas_to_points(&self, x: i32, y: i32) -> (f64, f64) {
+        (self.origin.0 + x as f64 / self.scale, self.origin.1 + y as f64 / self.scale)
+    }
+
+    fn points_to_canvas(&self, x: f64, y: f64) -> (i32, i32) {
+        (((x - self.origin.0) * self.scale).round() as i32, ((y - self.origin.1) * self.scale).round() as i32)
+    }
+
+    fn sync_panes_rect(&mut self, dirty_canvas: R) {
+        for p in &mut self.panes {
+            copy_canvas_rect_to_pane(&self.frame, self.vw, p.rect, dirty_canvas, &mut p.surface.buf, p.surface.w, p.surface.h);
+        }
+    }
+
+    fn invalidate_all(&self) {
+        for p in &self.panes {
+            p.surface.invalidate(None);
+        }
+    }
+
+    fn allow_keys(&self, on: bool) {
+        for p in &self.panes {
+            p.surface.allow_keys(on);
+        }
+    }
+
+    fn show_all(&self, key: bool) {
+        let active = if self.active_idx < self.panes.len() { self.active_idx } else { 0 };
+        for (i, p) in self.panes.iter().enumerate() {
+            if i != active {
+                p.surface.show(false);
+            }
+        }
+        if let Some(p) = self.panes.get(active) {
+            p.surface.show(key);
+        }
+    }
+
+    fn any_key_window(&self) -> bool {
+        self.panes.iter().any(|p| unsafe { msg_send![&*p.surface.win, isKeyWindow] })
+    }
+
     /// Tells the system which part needs painting after the overlay changed.
     fn invalidate(&mut self) {
         if let Some(d) = self.ov.take_inval() {
-            self.surface.invalidate(Some((d.l, d.t, d.r, d.b)));
+            self.frame_dirty = true;
+            for p in &self.panes {
+                let cl = d.l.max(p.rect.l);
+                let ct = d.t.max(p.rect.t);
+                let cr = d.r.min(p.rect.r);
+                let cb = d.b.min(p.rect.b);
+                if cr > cl && cb > ct {
+                    p.surface.invalidate(Some((cl - p.rect.l, ct - p.rect.t, cr - p.rect.l, cb - p.rect.t)));
+                }
+            }
         }
     }
 
@@ -446,7 +703,7 @@ impl Host {
         a
     }
 
-    fn handle(&mut self, ev: Ev) -> Action {
+    fn handle(&mut self, pane_idx: usize, ev: Ev) -> Action {
         // (Shift held while dragging keeps a mark straight or even: the overlay is told before
         // each movement of the mouse, and again when Shift alone is pressed or let go)
         if matches!(ev, Ev::MouseDown(..) | Ev::MouseMove(..) | Ev::MouseUp(..)) {
@@ -463,24 +720,54 @@ impl Host {
             Ev::MouseUp(..) | Ev::MiddleUp(..) => self.held = false,
             _ => {}
         }
+        let (ox, oy) = self.panes.get(pane_idx).map(|p| (p.rect.l, p.rect.t)).unwrap_or((0, 0));
+        let map_pt = |x: i32, y: i32| (x + ox, y + oy);
         let a = match ev {
             Ev::Draw(dirty) => {
                 let t0 = std::time::Instant::now();
-                self.ov.update_frame(&mut self.surface.buf);
-                self.surface.blit(dirty);
+                if self.frame_dirty {
+                    let dirty_canvas = self.ov.dirty();
+                    self.ov.update_frame(&mut self.frame);
+                    self.frame_dirty = false;
+                    if let Some(dc) = dirty_canvas {
+                        self.sync_panes_rect(dc);
+                    }
+                }
+                if let Some(p) = self.panes.get_mut(pane_idx) {
+                    let s = p.surface.scale;
+                    let dc = R {
+                        l: p.rect.l + (dirty.origin.x * s).floor() as i32,
+                        t: p.rect.t + (dirty.origin.y * s).floor() as i32,
+                        r: p.rect.l + ((dirty.origin.x + dirty.size.width) * s).ceil() as i32,
+                        b: p.rect.t + ((dirty.origin.y + dirty.size.height) * s).ceil() as i32,
+                    };
+                    copy_canvas_rect_to_pane(&self.frame, self.vw, p.rect, dc, &mut p.surface.buf, p.surface.w, p.surface.h);
+                    p.surface.blit(dirty);
+                }
                 DRAWS.with(|d| d.borrow_mut().push((t0, t0.elapsed().as_secs_f32() * 1000.0)));
                 return Action::None;
             }
             Ev::MouseDown(x, y) => {
-                self.ov.lbutton_down(x, y);
+                let (cx, cy) = map_pt(x, y);
+                self.active_idx = self.pane_idx_at(cx, cy).unwrap_or(pane_idx);
+                self.ov.lbutton_down(cx, cy);
                 Action::None
             }
             Ev::MouseMove(x, y) => {
-                self.ov.mouse_move(x, y);
+                let (cx, cy) = map_pt(x, y);
+                self.active_idx = self.pane_idx_at(cx, cy).unwrap_or(pane_idx);
+                self.ov.mouse_move(cx, cy);
                 Action::None
             }
-            Ev::MouseUp(x, y) => self.ov.lbutton_up(x, y),
-            Ev::RightUp(x, y) => self.ov.rbutton_up(x, y),
+            Ev::MouseUp(x, y) => {
+                let (cx, cy) = map_pt(x, y);
+                self.ov.lbutton_up(cx, cy)
+            }
+            Ev::RightUp(x, y) => {
+                let (cx, cy) = map_pt(x, y);
+                self.active_idx = self.pane_idx_at(cx, cy).unwrap_or(pane_idx);
+                self.ov.rbutton_up(cx, cy)
+            }
             Ev::Wheel(dy, precise) => {
                 // A wheel's notch is one step; a trackpad's fine movement adds up to steps.
                 self.wheel += if precise { dy / 12.0 } else { dy.signum() };
@@ -502,18 +789,23 @@ impl Host {
                 Action::None
             }
             Ev::MiddleDown(x, y) => {
-                self.ov.mbutton_down(x, y);
+                let (cx, cy) = map_pt(x, y);
+                self.active_idx = self.pane_idx_at(cx, cy).unwrap_or(pane_idx);
+                self.ov.mbutton_down(cx, cy);
                 Action::None
             }
-            Ev::MiddleUp(x, y) => self.ov.mbutton_up(x, y),
+            Ev::MiddleUp(x, y) => {
+                let (cx, cy) = map_pt(x, y);
+                self.ov.mbutton_up(cx, cy)
+            }
             // (another program took the keyboard and the mouse while a button was down: the
             // end of the drag will never come here, so it is given up)
-            Ev::ResignKey if self.held => {
+            Ev::ResignKey if self.held && !self.any_key_window() => {
                 self.held = false;
                 self.ov.drag_lost();
                 Action::None
             }
-            // (the overlay covers one screen, taken at its scale: it stays as it opened)
+            // (each overlay window covers one screen, taken once at canvas scale: it stays as opened)
             Ev::Exited | Ev::ResignKey | Ev::Rescale(_) => Action::None,
         };
         self.invalidate();
@@ -602,26 +894,31 @@ pub fn count_event(i: u8, ev: Ev) {
 }
 
 impl Host {
-    /// Sets how solid the overlay's window is, 0 to 1.
+    /// Sets how solid the overlay's windows are, 0 to 1.
     fn set_alpha(&self, a: f32) {
-        unsafe {
-            let _: () = msg_send![&*self.surface.win, setAlphaValue: a.clamp(0.0, 1.0) as f64];
+        let val = a.clamp(0.0, 1.0) as f64;
+        for p in &self.panes {
+            unsafe {
+                let _: () = msg_send![&*p.surface.win, setAlphaValue: val];
+            }
         }
     }
 
-    /// Whether the overlay's window lets the mouse through to what is under it.
+    /// Whether the overlay's windows let the mouse through to what is under them.
     fn pass_mouse(&self, through: bool) {
-        unsafe {
-            let _: () = msg_send![&*self.surface.win, setIgnoresMouseEvents: through];
+        for p in &self.panes {
+            unsafe {
+                let _: () = msg_send![&*p.surface.win, setIgnoresMouseEvents: through];
+            }
         }
     }
 
-    /// The overlay's window gives up the keyboard and may not take it back by itself: the app
+    /// The overlay's windows give up the keyboard and may not take it back by themselves: the app
     /// that had it before the overlay opened has it again (or, when that was Skyshot itself or
     /// is not known, whatever macOS gives it to).
     fn give_keys_away(&mut self) {
         self.held = false;
-        self.surface.allow_keys(false);
+        self.allow_keys(false);
         unsafe {
             let me: Retained<AnyObject> = msg_send![class!(NSRunningApplication), currentApplication];
             let other = self.before.as_ref().filter(|b| {
@@ -650,31 +947,31 @@ impl Host {
         }
     }
 
-    /// A countdown has begun: its windows are made, and the overlay's own window starts to
-    /// fade away, lets the mouse through and gives the keyboard back: the screen is live.
+    /// A countdown has begun: its windows are made, and the overlay's own windows start to
+    /// fade away, let the mouse through and give the keyboard back: the screens are live.
     fn count_open(&mut self) {
         if self.ov.count.is_none() || self.count.is_some() {
             return;
         }
-        let k = self.screen.scale;
+        let k = self.scale;
         let panes = (0..5u8).map(|i| super::count::Pane::new(i, k, true)).collect();
         self.count = Some(CountWin { panes, hidden: false });
         self.pass_mouse(true);
         self.give_keys_away();
-        self.surface.invalidate(None);
+        self.invalidate_all();
         self.count_show();
         self.keep_ticking();
     }
 
-    /// The overlay's window is back, with the keyboard: over the new picture, or the old one
+    /// The overlay's windows are back, with the keyboard: over the new picture, or the old one
     /// after a cancel.
     fn count_restore(&mut self) {
         self.set_alpha(self.ov.count_veil());
         self.pass_mouse(false);
-        self.surface.allow_keys(true);
-        // (on the screen again if it was taken off, in front, and with the keyboard)
-        self.surface.show(true);
-        self.surface.invalidate(None);
+        self.allow_keys(true);
+        // (on the screens again if they were taken off, in front, and with the keyboard)
+        self.show_all(true);
+        self.invalidate_all();
         if let Some(c) = self.count.as_mut() {
             c.hidden = false;
             if let Some(p) = c.panes.first_mut() {
@@ -684,76 +981,85 @@ impl Host {
         self.set_cursor();
     }
 
-    /// The countdown is over: its windows go, and the overlay's is as it always is.
+    /// The countdown is over: its windows go, and the overlay's are as they always are.
     fn count_close(&mut self) {
         let Some(c) = self.count.take() else { return };
         drop(c);
         self.set_alpha(1.0);
         self.pass_mouse(false);
-        self.surface.allow_keys(true);
-        self.surface.invalidate(None);
+        self.allow_keys(true);
+        self.invalidate_all();
     }
 
-    /// Shows this frame of the countdown: how far the overlay's window has faded, the shape
+    /// Shows this frame of the countdown: how far the overlay's windows have faded, the shape
     /// (which takes a click only while the pointer is on it) and the area's edges.
     fn count_show(&mut self) {
-        let Host { ov, count, surface, screen, .. } = self;
+        let Host { ov, count, panes, origin, scale, .. } = self;
         let Some(c) = count.as_mut() else { return };
         let (veil, live) = (ov.count_veil(), ov.count_live());
+        let alpha = veil.clamp(0.0, 1.0) as f64;
         unsafe {
-            let _: () = msg_send![&*surface.win, setAlphaValue: veil.clamp(0.0, 1.0) as f64];
-            // (gone: off the screen altogether, rather than an invisible window over everything)
+            for p in panes.iter() {
+                let _: () = msg_send![&*p.surface.win, setAlphaValue: alpha];
+                if live && veil <= 0.004 && !c.hidden {
+                    let _: () = msg_send![&*p.surface.win, orderOut: std::ptr::null::<AnyObject>()];
+                }
+            }
             if live && veil <= 0.004 && !c.hidden {
                 c.hidden = true;
-                let _: () = msg_send![&*surface.win, orderOut: std::ptr::null::<AnyObject>()];
             }
         }
         // (the countdown's window hears no movement while the mouse goes through it: where
         // the pointer is is asked every frame)
         let (mx, my) = capture::mouse();
-        let k = screen.scale;
-        let (px, py) = (((mx - screen.x) * k).round() as i32, ((my - screen.y) * k).round() as i32);
+        let k = *scale;
+        let (px, py) = (((mx - origin.0) * k).round() as i32, ((my - origin.1) * k).round() as i32);
         ov.count_point(px, py);
         let hot = ov.count_hot().map(|r| r.has(px, py)).unwrap_or(false);
         let Some((main, strips)) = c.panes.split_first_mut() else { return };
         main.pass(!hot);
         match ov.count_pane() {
-            Some(r) => main.show(screen, r, |buf| ov.count_paint(buf)),
+            Some(r) => main.show_at(*origin, k, r, |buf| ov.count_paint(buf)),
             None => main.hide(),
         }
         match ov.count_strips() {
             Some(rs) => {
                 for (i, (r, p)) in rs.into_iter().zip(strips.iter_mut()).enumerate() {
-                    p.show(screen, r, |buf| ov.count_paint_strip(i, buf));
+                    p.show_at(*origin, k, r, |buf| ov.count_paint_strip(i, buf));
                 }
             }
             None => strips.iter_mut().for_each(|p| p.hide()),
         }
     }
 
-    /// The overlay's screen as it is now, without any of Skyshot's windows (the overlay's own
-    /// is named to the capture as one to leave out, for that moment), and the windows on it:
-    /// for an area taken again (at zero of a countdown, and by "now").
+    /// All screens as they are now, without any of Skyshot's overlay windows (each pane's own
+    /// is left out for that moment), and the windows across them: for an area taken again.
     fn take_again(&self) -> Option<(Shot, (Vec<R>, Vec<(R, f32)>))> {
-        let own = self.surface.number();
-        capture::keep_out(own as u32, true);
-        let got = shoot_screen(&self.screen);
-        capture::keep_out(own as u32, false);
-        let (w, h, px) = got?;
-        let found = windows_on_screen(&self.screen, own, R { l: 0, t: 0, r: w, b: h });
+        let own_numbers: Vec<isize> = self.panes.iter().map(|p| p.surface.number()).collect();
+        for &n in &own_numbers {
+            capture::keep_out(n as u32, true);
+        }
+        let grabbed = grab_all_screens();
+        for &n in &own_numbers {
+            capture::keep_out(n as u32, false);
+        }
+        let (shot, layout, _) = grabbed?;
+        let found = windows_on_screens(layout.origin, layout.scale, &layout.rects, &own_numbers, R { l: 0, t: 0, r: shot.w, b: shot.h });
         let wins = found.iter().map(|w| w.0).collect();
         WIN_NUMBERS.with(|n| *n.borrow_mut() = found.into_iter().filter_map(|(r, n)| Some((r, n?))).collect());
         // (how round a picked window's corners are is asked of it again when it goes out:
         // `round_picked`)
-        Some((Shot { x: 0, y: 0, w, h, px }, (wins, Vec::new())))
+        Some((shot, (wins, Vec::new())))
     }
 
-    /// The new picture is in the overlay: drawn whole into its window.
+    /// The new picture is in the overlay: drawn whole into all pane windows.
     fn show_retaken(&mut self) {
         let bounds = self.ov.bounds();
-        self.ov.compose(&mut self.surface.buf, bounds);
+        self.ov.compose(&mut self.frame, bounds);
         self.ov.prev_ext = self.ov.extent();
-        self.surface.invalidate(None);
+        self.frame_dirty = false;
+        self.sync_panes_rect(bounds);
+        self.invalidate_all();
         RETAKES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -799,10 +1105,16 @@ impl Host {
                 crate::sound::play(crate::sound::Sound::Shutter);
             }
             Step::Start(act) => {
-                let (sc, k) = (self.screen, self.screen.scale);
-                HANDOFF.with(|h| h.set(self.ov.count_handoff().map(|f| (f, (sc.x + (f.x - self.ov.shot.x) as f64 / k, sc.y + (f.y - self.ov.shot.y) as f64 / k)))));
+                let (origin, k) = (self.origin, self.scale);
+                HANDOFF.with(|h| h.set(self.ov.count_handoff().map(|f| (f, (origin.0 + (f.x - self.ov.shot.x) as f64 / k, origin.1 + (f.y - self.ov.shot.y) as f64 / k)))));
                 let ov = &self.ov;
-                AGAIN.with(|a| a.set(ov.sel.map(|area| Again { area, screen: self.screen.id, kind: ov.ring_kind, video: ov.video })));
+                let screen = ov
+                    .sel
+                    .and_then(|s| self.pane_at_canvas((s.l + s.r) / 2, (s.t + s.b) / 2))
+                    .or_else(|| self.active_pane())
+                    .map(|p| p.screen.id)
+                    .unwrap_or(0);
+                AGAIN.with(|a| a.set(ov.sel.map(|area| Again { area, screen, kind: ov.ring_kind, video: ov.video })));
                 self.count = None;
                 return act;
             }
@@ -830,8 +1142,7 @@ impl Host {
     /// left.
     fn leave_frame(&mut self) -> Action {
         self.pass_mouse(true);
-        let key: bool = unsafe { msg_send![&*self.surface.win, isKeyWindow] };
-        if key {
+        if self.any_key_window() {
             self.give_keys_away();
         }
         self.set_alpha(self.ov.leave_veil());
@@ -881,10 +1192,10 @@ fn keep(ov: &Overlay) {
     });
 }
 
-/// An event of the overlay's window.
-pub fn event(ev: Ev) {
+/// An event of one of the overlay's pane windows (`pane_idx`).
+pub fn event(pane_idx: usize, ev: Ev) {
     let act = OV.with(|o| match o.try_borrow_mut() {
-        Ok(mut g) => g.as_mut().map(|h| h.handle(ev)),
+        Ok(mut g) => g.as_mut().map(|h| h.handle(pane_idx, ev)),
         Err(_) => None,
     });
     if let Some(a) = act {
@@ -901,7 +1212,9 @@ fn close() -> Option<Host> {
     keep(&host.ov);
     // (a countdown's windows go with it)
     host.count = None;
-    host.surface.close();
+    for p in &host.panes {
+        p.surface.close();
+    }
     unsafe {
         let arrow: Retained<AnyObject> = msg_send![class!(NSCursor), arrowCursor];
         let _: () = msg_send![&*arrow, set];
@@ -993,9 +1306,13 @@ fn perform(act: Action) {
             let from = HANDOFF.with(|h| h.take());
             let Some(host) = close() else { return };
             let Some(s) = host.ov.sel else { return };
-            // The selection in points on the screen.
-            let (sc, k) = (host.screen, host.screen.scale);
-            let (x, y, w, h) = (sc.x + s.l as f64 / k, sc.y + s.t as f64 / k, s.w() as f64 / k, s.h() as f64 / k);
+            // The selection in points on the virtual desktop.
+            let (x, y) = host.canvas_to_points(s.l, s.t);
+            let (w, h) = (s.w() as f64 / host.scale, s.h() as f64 / host.scale);
+            let k = host
+                .pane_at_canvas((s.l + s.r) / 2, (s.t + s.b) / 2)
+                .map(|p| p.screen.scale)
+                .unwrap_or(host.scale);
             if act == Action::Scroll {
                 super::scroll::start(x, y, w, h, k);
             } else if act == Action::ScrollHand {
@@ -1117,7 +1434,7 @@ fn perform(act: Action) {
                 OV.with(|o| {
                     if let Ok(g) = o.try_borrow() {
                         if let Some(h) = g.as_ref() {
-                            h.surface.show(true);
+                            h.show_all(true);
                         }
                     }
                 });
@@ -1135,7 +1452,7 @@ fn perform(act: Action) {
                 OV.with(|o| {
                     if let Ok(g) = o.try_borrow() {
                         if let Some(h) = g.as_ref() {
-                            h.surface.show(true);
+                            h.show_all(true);
                         }
                     }
                 });
@@ -1327,10 +1644,16 @@ fn made() -> Option<Made> {
         // (a freeform edge makes the picture larger on every side: it stands that much further
         // out; a backdrop's margin and the room for a window's shadow do the same)
         let pad = if ov.backdrop.is_none() && ov.shaped() { ((img.w as i32 - (s.r.min(ov.shot.w) - s.l.max(0))) / 2).max(0) } else { ov.outset() };
-        let k = h.screen.scale;
+        let k = h.scale;
         let (l, t) = (s.l.max(0) - pad, s.t.max(0) - pad);
-        let (x, y) = (h.screen.x + l as f64 / k, h.screen.y + t as f64 / k);
-        let from = ov.shown_out().map(|r| [h.screen.x + r.l as f64 / k, h.screen.y + r.t as f64 / k, r.w() as f64 / k, r.h() as f64 / k]).unwrap_or([x, y, img.w as f64 / k, img.h as f64 / k]);
+        let (x, y) = h.canvas_to_points(l, t);
+        let from = ov
+            .shown_out()
+            .map(|r| {
+                let (fx, fy) = h.canvas_to_points(r.l, r.t);
+                [fx, fy, r.w() as f64 / k, r.h() as f64 / k]
+            })
+            .unwrap_or([x, y, img.w as f64 / k, img.h as f64 / k]);
         Some(Made { clear: ov.clear(), img, x, y, k, from })
     })
 }
@@ -1357,8 +1680,9 @@ fn round_picked() {
             return;
         }
         let number = WIN_NUMBERS.with(|n| n.borrow().iter().find(|(r, _)| *r == s).map(|w| w.1));
+        let k = h.pane_at_canvas((s.l + s.r) / 2, (s.t + s.b) / 2).map(|p| p.screen.scale).unwrap_or(h.scale);
         // (a window cut by the screen's edge, or filling it, goes out square)
-        let round = number.map(|n| super::backdrop::window_round(n, h.screen.scale)).unwrap_or(0.0);
+        let round = number.map(|n| super::backdrop::window_round(n, k)).unwrap_or(0.0);
         h.ov.win_round.push((s, round));
     });
 }
@@ -1410,7 +1734,17 @@ fn remember_shot() {
         let h = g.as_ref()?;
         // (nor is the place of a picture marked up again: "Repeat last area" never takes it)
         let s = h.ov.sel.filter(|_| h.ov.laid.is_none())?;
-        Some(([s.l, s.t, s.r, s.b], h.screen.id))
+        let p = h.pane_at_canvas((s.l + s.r) / 2, (s.t + s.b) / 2)?;
+        let ratio = p.screen.scale / h.scale;
+        let max_w = (p.screen.w * p.screen.scale).round() as i32;
+        let max_h = (p.screen.h * p.screen.scale).round() as i32;
+        let local = [
+            (((s.l - p.rect.l) as f64 * ratio).round() as i32).clamp(0, max_w),
+            (((s.t - p.rect.t) as f64 * ratio).round() as i32).clamp(0, max_h),
+            (((s.r - p.rect.l) as f64 * ratio).round() as i32).clamp(0, max_w),
+            (((s.b - p.rect.t) as f64 * ratio).round() as i32).clamp(0, max_h),
+        ];
+        (local[2] > local[0] && local[3] > local[1]).then_some((local, p.screen.id))
     }) else {
         return;
     };
@@ -1520,7 +1854,7 @@ pub fn test_select(crop_to: &std::path::Path) {
         h.ov.marks.push(crate::draw::Mark::Arrow(crate::draw::Arrow::new((s.l + 80) as f32, (s.t + 80) as f32, (s.l + 500) as f32, (s.t + 260) as f32, 0xff3b30, 5.0 * h.ov.scale)));
         h.ov.mouse_move(s.l + 100, s.b + 60);
         h.invalidate();
-        h.surface.invalidate(None);
+        h.invalidate_all();
         if let Some(img) = output::crop(&h.ov.shot, s.l, s.t, s.r, s.b, &h.ov.marks) {
             let _ = std::fs::write(crop_to, output::encode_png(&img).unwrap_or_default());
         }
@@ -1530,9 +1864,10 @@ pub fn test_select(crop_to: &std::path::Path) {
 /// For the ring test: whether the round menu is open, still moving, and given frames; then
 /// `key` (Esc) pressed when asked, and what it asked for done.
 pub fn test_ring(key: bool) -> (bool, bool, bool) {
-    // (Esc as the system sends it, through the window's own events)
+    // (Esc as the system sends it, through the active overlay window's own events)
     if key {
-        event(Ev::Key(super::surface::KeyEv { code: 53, chars: "\u{1b}".into(), plain: "\u{1b}".into(), cmd: false, shift: false, ctrl: false, opt: false }));
+        let idx = OV.with(|o| o.borrow().as_ref().map(|h| h.active_idx).unwrap_or(0));
+        event(idx, Ev::Key(super::surface::KeyEv { code: 53, chars: "\u{1b}".into(), plain: "\u{1b}".into(), cmd: false, shift: false, ctrl: false, opt: false }));
     }
     OV.with(|o| o.borrow().as_ref().map(|h| (h.ov.ring.is_some(), h.ov.ring.as_ref().map(|r| r.busy()).unwrap_or(false), h.ticking)).unwrap_or((false, false, false)))
 }
@@ -1540,9 +1875,17 @@ pub fn test_ring(key: bool) -> (bool, bool, bool) {
 /// For the live test: whether an area is chosen, then a right-click in the middle of the
 /// screen through the window's own events (as the system sends it).
 pub fn test_rclick() -> bool {
-    let at = OV.with(|o| o.borrow().as_ref().map(|h| (h.ov.sel.is_some(), (h.ov.bounds().r / 2, h.ov.bounds().b / 2))));
-    let Some((sel, (x, y))) = at else { return false };
-    event(Ev::RightUp(x, y));
+    let at = OV.with(|o| {
+        o.borrow().as_ref().map(|h| {
+            let cx = h.ov.bounds().r / 2;
+            let cy = h.ov.bounds().b / 2;
+            let idx = h.pane_idx_at(cx, cy).unwrap_or(0);
+            let (ox, oy) = h.panes.get(idx).map(|p| (p.rect.l, p.rect.t)).unwrap_or((0, 0));
+            (h.ov.sel.is_some(), idx, (cx - ox, cy - oy))
+        })
+    });
+    let Some((sel, idx, (x, y))) = at else { return false };
+    event(idx, Ev::RightUp(x, y));
     sel
 }
 
@@ -1569,10 +1912,12 @@ pub fn test_rclick_where(on_window: bool) -> Option<((i32, i32), bool)> {
             }
             found?
         };
-        Some((p, h.ov.sel.is_some()))
+        let idx = h.pane_idx_at(p.0, p.1).unwrap_or(0);
+        let (ox, oy) = h.panes.get(idx).map(|pn| (pn.rect.l, pn.rect.t)).unwrap_or((0, 0));
+        Some((p, h.ov.sel.is_some(), idx, (p.0 - ox, p.1 - oy)))
     })?;
-    event(Ev::RightUp(at.0 .0, at.0 .1));
-    Some(at)
+    event(at.2, Ev::RightUp(at.3 .0, at.3 .1));
+    Some((at.0, at.1))
 }
 
 /// For the live test: how many windows the overlay can light up.
@@ -1742,8 +2087,7 @@ pub fn open_from_icon(at: (f64, f64)) {
     OV.with(|o| {
         if let Ok(mut g) = o.try_borrow_mut() {
             if let Some(h) = g.as_mut() {
-                let k = h.screen.scale;
-                h.ov.opened_at = Some((((at.0 - h.screen.x) * k).round() as i32, ((at.1 - h.screen.y) * k).round() as i32));
+                h.ov.opened_at = Some(h.points_to_canvas(at.0, at.1));
             }
         }
     });
@@ -1843,12 +2187,14 @@ pub fn test_drag_copy() {
         // (`SKYSHOT_FLIGHT_BIG`: most of the screen, as a large shot is)
         let big = super::test_env("SKYSHOT_FLIGHT_BIG").is_some();
         let (a, b) = if big { ((w / 8, hh / 8), (w * 7 / 8, hh * 7 / 8)) } else { ((w / 4, hh / 4), (w / 2, hh / 2)) };
-        h.handle(Ev::MouseMove(a.0, a.1));
-        h.handle(Ev::MiddleDown(a.0, a.1));
+        let idx = h.pane_idx_at(a.0, a.1).unwrap_or(0);
+        let (ox, oy) = h.panes.get(idx).map(|p| (p.rect.l, p.rect.t)).unwrap_or((0, 0));
+        h.handle(idx, Ev::MouseMove(a.0 - ox, a.1 - oy));
+        h.handle(idx, Ev::MiddleDown(a.0 - ox, a.1 - oy));
         for i in 1..=5 {
-            h.handle(Ev::MouseMove(a.0 + (b.0 - a.0) * i / 5, a.1 + (b.1 - a.1) * i / 5));
+            h.handle(idx, Ev::MouseMove(a.0 + (b.0 - a.0) * i / 5 - ox, a.1 + (b.1 - a.1) * i / 5 - oy));
         }
-        let act = h.handle(Ev::MiddleUp(b.0, b.1));
+        let act = h.handle(idx, Ev::MiddleUp(b.0 - ox, b.1 - oy));
         super::log(&format!("drag copy test: dragged {} x {} px, the middle button let go asked for Copy: {}", b.0 - a.0, b.1 - a.1, act == Action::Copy));
         Some(act)
     });
@@ -1884,27 +2230,32 @@ pub fn test_backdrop_copy(window: bool, kind: Option<u8>) -> Option<BackdropCopy
             return None;
         };
         h.ov.animate = false;
+        let idx;
         if window {
             let r = *h.ov.wins.first()?;
             let (x, y) = ((r.l + r.r) / 2, (r.t + r.b) / 2);
-            h.handle(Ev::MouseMove(x, y));
-            h.handle(Ev::MouseDown(x, y));
-            h.handle(Ev::MouseUp(x, y));
+            idx = h.pane_idx_at(x, y).unwrap_or(0);
+            let (ox, oy) = h.panes.get(idx).map(|p| (p.rect.l, p.rect.t)).unwrap_or((0, 0));
+            h.handle(idx, Ev::MouseMove(x - ox, y - oy));
+            h.handle(idx, Ev::MouseDown(x - ox, y - oy));
+            h.handle(idx, Ev::MouseUp(x - ox, y - oy));
             super::log(&format!("backdrop test: window picked {}", h.ov.win_pick.is_some() && h.ov.win_pick == h.ov.sel));
         } else {
             let (w, hh) = (h.ov.shot.w, h.ov.shot.h);
             let s = R { l: w / 4, t: hh / 4, r: w * 3 / 4, b: hh * 5 / 8 };
-            h.handle(Ev::MouseMove(s.l, s.t));
-            h.handle(Ev::MouseDown(s.l, s.t));
-            h.handle(Ev::MouseMove(s.r, s.b));
-            h.handle(Ev::MouseUp(s.r, s.b));
+            idx = h.pane_idx_at(s.l, s.t).unwrap_or(0);
+            let (ox, oy) = h.panes.get(idx).map(|p| (p.rect.l, p.rect.t)).unwrap_or((0, 0));
+            h.handle(idx, Ev::MouseMove(s.l - ox, s.t - oy));
+            h.handle(idx, Ev::MouseDown(s.l - ox, s.t - oy));
+            h.handle(idx, Ev::MouseMove(s.r - ox, s.b - oy));
+            h.handle(idx, Ev::MouseUp(s.r - ox, s.b - oy));
         }
         let Some(s) = h.ov.sel else {
             super::log(&format!("backdrop test: no area after the drag (shot {} x {}, drag {:?})", h.ov.shot.w, h.ov.shot.h, std::mem::discriminant(&h.ov.drag)));
             return None;
         };
         // (Cmd+B as the keyboard sends it)
-        h.handle(Ev::Key(super::surface::KeyEv { code: 11, chars: "b".into(), plain: "b".into(), cmd: true, shift: false, ctrl: false, opt: false }));
+        h.handle(idx, Ev::Key(super::surface::KeyEv { code: 11, chars: "b".into(), plain: "b".into(), cmd: true, shift: false, ctrl: false, opt: false }));
         super::log(&format!("backdrop test: Cmd+B opened the choices {} (on the {})", h.ov.chips_of() == Some(crate::ui::overlay::Btn::Backdrop), if h.ov.ring_mode() { "ring" } else { "toolbar" }));
         match kind {
             Some(k) => h.ov.backdrop_pick(k),
@@ -1940,13 +2291,15 @@ pub fn test_lasso(how: &str) {
             ((cx + r * a.cos()) as i32, (cy + r * a.sin()) as i32)
         };
         let p0 = at(0);
-        h.handle(Ev::MouseMove(p0.0, p0.1));
-        h.handle(Ev::MouseDown(p0.0, p0.1));
+        let idx = h.pane_idx_at(p0.0, p0.1).unwrap_or(0);
+        let (ox, oy) = h.panes.get(idx).map(|pn| (pn.rect.l, pn.rect.t)).unwrap_or((0, 0));
+        h.handle(idx, Ev::MouseMove(p0.0 - ox, p0.1 - oy));
+        h.handle(idx, Ev::MouseDown(p0.0 - ox, p0.1 - oy));
         for i in 1..=40 {
             let p = at(i);
-            h.handle(Ev::MouseMove(p.0, p.1));
+            h.handle(idx, Ev::MouseMove(p.0 - ox, p.1 - oy));
         }
-        let act = h.handle(Ev::MouseUp(p0.0, p0.1));
+        let act = h.handle(idx, Ev::MouseUp(p0.0 - ox, p0.1 - oy));
         super::log(&format!("lasso test: free {}, shaped {}, sel {:?}, outline points {}, let go asked for nothing {}", h.ov.free, h.ov.shaped(), h.ov.sel.map(|s| (s.l, s.t, s.r, s.b)), h.ov.outline().map(|o| o.len()).unwrap_or(0), act == Action::None));
         Some(())
     });
@@ -1966,7 +2319,7 @@ pub fn test_lasso(how: &str) {
     match how {
         // Pinned (its outside see-through), then copied and saved from the pin.
         "pin" => {
-            let sel = OV.with(|o| o.borrow().as_ref().and_then(|h| h.ov.sel.map(|s| (s.l as f64 / h.screen.scale + h.screen.x, s.t as f64 / h.screen.scale + h.screen.y))));
+            let sel = OV.with(|o| o.borrow().as_ref().and_then(|h| h.ov.sel.map(|s| h.canvas_to_points(s.l, s.t))));
             perform(Action::Pin);
             super::log(&format!("lasso test: the selection's corner at {sel:?}; pinned {:?}", super::pin::test_last(out("pin.png").as_deref())));
             super::pin::test_copy_save(true);
@@ -2176,19 +2529,20 @@ pub struct WinState {
     pub leaving: bool,
 }
 
-/// For the live tests: the overlay's window, open or leaving (None when there is none).
+/// For the live tests: the overlay's active window, open or leaving (None when there is none).
 pub fn test_win() -> Option<WinState> {
     OV.with(|o| {
         let g = o.try_borrow().ok()?;
         let h = g.as_ref()?;
-        let w = &h.surface.win;
+        let p = h.active_pane()?;
+        let w = &p.surface.win;
         unsafe {
             Some(WinState {
                 alpha: msg_send![&**w, alphaValue],
                 ignores_mouse: msg_send![&**w, ignoresMouseEvents],
                 key: msg_send![&**w, isKeyWindow],
                 visible: msg_send![&**w, isVisible],
-                number: h.surface.number(),
+                number: p.surface.number(),
                 leaving: h.leaving,
             })
         }
@@ -2286,4 +2640,48 @@ pub fn test_count_click() -> bool {
 /// For the countdown test: how many times an area was taken again so far.
 pub fn test_retakes() -> u32 {
     RETAKES.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scr(x: f64, y: f64, w: f64, h: f64, scale: f64, id: u32) -> Screen {
+        Screen { x, y, w, h, scale, id, visible: (x, y, w, h) }
+    }
+
+    #[test]
+    fn virtual_layout_handles_negative_and_mixed_dpi_screens() {
+        // Secondary display on the left (1x, 1920x1080) and main Retina display on the right (2x, 1440x900).
+        let screens = vec![scr(0.0, 0.0, 1440.0, 900.0, 2.0, 1), scr(-1920.0, -90.0, 1920.0, 1080.0, 1.0, 2)];
+        let layout = virtual_layout(&screens).expect("non-empty layout");
+        assert_eq!(layout.origin, (-1920.0, -90.0));
+        assert_eq!(layout.scale, 2.0);
+        // Monitor 1 starts at (-(-1920)*2, -(-90)*2) = (3840, 180) and spans 2880x1800 px.
+        assert_eq!(layout.rects[0], R { l: 3840, t: 180, r: 6720, b: 1980 });
+        // Monitor 2 starts at (0, 0) and is scaled at canvas density 2.0 => 3840x2160 px.
+        assert_eq!(layout.rects[1], R { l: 0, t: 0, r: 3840, b: 2160 });
+        assert_eq!(layout.vw, 6720);
+        assert_eq!(layout.vh, 2160);
+    }
+
+    #[test]
+    fn blit_screen_and_copy_rect_handle_mixed_scale_and_clipping() {
+        let mut canvas = vec![0u8; 8 * 4 * 4];
+        // 2x2 red source written into a 4x4 rect at (4, 0) in an 8x4 canvas.
+        let src = [10u8, 20, 30, 255].repeat(4);
+        let dst = R { l: 4, t: 0, r: 8, b: 4 };
+        blit_screen_into_canvas(&mut canvas, 8, dst, 2, 2, &src);
+
+        // Dirty rect spanning across the left boundary of dst: only pixels in [4..6, 1..3] are copied into pane local coords [0..2, 1..3].
+        let mut pane = vec![0u8; 4 * 4 * 4];
+        let dirty = R { l: 2, t: 1, r: 6, b: 3 };
+        copy_canvas_rect_to_pane(&canvas, 8, dst, dirty, &mut pane, 4, 4);
+
+        // Pane pixel (0, 1) -> in dirty (and dst), so copied; (2, 1) -> outside dirty (x=6), stays 0.
+        assert_eq!(&pane[4 * 4..4 * 4 + 4], &[10, 20, 30, 255]);
+        assert_eq!(&pane[4 * 4 + 2 * 4..4 * 4 + 3 * 4], &[0, 0, 0, 0]);
+        // Pane pixel (0, 0) -> outside dirty (y=0), stays 0.
+        assert_eq!(&pane[0..4], &[0, 0, 0, 0]);
+    }
 }

@@ -13,7 +13,7 @@ use std::ffi::c_void;
 /// Which part of Skyshot a window belongs to: its events go there (see `super::dispatch`).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
-    Overlay,
+    Overlay(usize),
     Panel,
     Note,
     Pill,

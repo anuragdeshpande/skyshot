@@ -44,14 +44,20 @@ impl Pane {
     /// Shows the picture `paint` draws (premultiplied BGRA, the size of `r`) at `r`, in the
     /// pixels of the overlay that covers `screen`.
     pub fn show(&mut self, screen: &Screen, r: R, paint: impl FnOnce(&mut [u8])) {
+        self.show_at((screen.x, screen.y), screen.scale, r, paint);
+    }
+
+    /// Shows the picture `paint` draws at `r` in a virtual overlay canvas whose top-left is
+    /// `origin` (points) and pixel density is `scale`.
+    pub fn show_at(&mut self, origin: (f64, f64), scale: f64, r: R, paint: impl FnOnce(&mut [u8])) {
         if r.w() <= 0 || r.h() <= 0 {
             self.hide();
             return;
         }
         let Some(s) = self.surface.as_mut() else { return };
-        let k = screen.scale;
+        let k = scale;
         if self.at != Some(r) {
-            s.resize(screen.x + r.l as f64 / k, screen.y + r.t as f64 / k, r.w() as f64 / k, r.h() as f64 / k);
+            s.resize(origin.0 + r.l as f64 / k, origin.1 + r.t as f64 / k, r.w() as f64 / k, r.h() as f64 / k);
             self.at = Some(r);
         }
         if (s.w, s.h) == (r.w(), r.h()) {
