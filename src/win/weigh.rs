@@ -189,6 +189,8 @@ pub fn start_module(pid: u32, tid: u32) -> String {
         fn K32EnumProcessModules(p: *mut c_void, mods: *mut usize, size: u32, needed: *mut u32) -> i32;
         fn K32GetModuleInformation(p: *mut c_void, m: usize, info: *mut ModInfo, size: u32) -> i32;
         fn K32GetModuleBaseNameW(p: *mut c_void, m: usize, name: *mut u16, size: u32) -> u32;
+        fn GetThreadDescription(h: *mut c_void, desc: *mut *mut u16) -> i32;
+        fn LocalFree(p: *mut c_void) -> *mut c_void;
     }
     #[link(name = "ntdll")]
     extern "system" {
@@ -203,13 +205,23 @@ pub fn start_module(pid: u32, tid: u32) -> String {
         let mut addr: usize = 0;
         // ThreadQuerySetWin32StartAddress
         let st = NtQueryInformationThread(h, 9, &mut addr as *mut usize as *mut c_void, std::mem::size_of::<usize>() as u32, std::ptr::null_mut());
+        // (its name, when it was given one: "rows", "sound")
+        let mut desc: *mut u16 = std::ptr::null_mut();
+        let named = if GetThreadDescription(h, &mut desc) >= 0 && !desc.is_null() {
+            let n = (0..).take_while(|&i| *desc.add(i) != 0).count();
+            let name = String::from_utf16_lossy(std::slice::from_raw_parts(desc, n));
+            LocalFree(desc as *mut c_void);
+            (!name.is_empty()).then(|| format!(" \"{name}\""))
+        } else {
+            None
+        };
         CloseHandle(h);
         if st != 0 || addr == 0 {
-            return "?".into();
+            return "?".to_string() + &named.unwrap_or_default();
         }
         let p = OpenProcess(0x0400 | 0x0010, 0, pid);
         if p.is_null() {
-            return format!("{addr:#x}");
+            return format!("{addr:#x}") + &named.unwrap_or_default();
         }
         let mut mods = vec![0usize; 1024];
         let mut needed = 0u32;
@@ -226,7 +238,7 @@ pub fn start_module(pid: u32, tid: u32) -> String {
             }
         }
         CloseHandle(p);
-        found
+        found + &named.unwrap_or_default()
     }
 }
 

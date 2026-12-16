@@ -565,7 +565,10 @@ pub fn run(out: &str) {
     }
     // At rest: who wakes, and how often. (Past the 30 s after which the helpers that draw
     // rows end, glass.rs; the messages that come meanwhile are counted, by window.)
-    pump(35_000);
+    // (`SKYSHOT_REPEAT_REST`: seconds before the look, 90 if not given: what the last actions
+    // left, the OCR engine for one, goes after 30 s, and the helpers that drew for it 30 s later)
+    let rest: u64 = crate::test_env("SKYSHOT_REPEAT_REST").and_then(|v| v.parse().ok()).unwrap_or(90);
+    let heard_before = census(rest * 1000);
     let a = weigh::now();
     let secs = 20.0;
     let heard = census((secs * 1000.0) as u64);
@@ -577,6 +580,9 @@ pub fn run(out: &str) {
     }
     for (what, n) in heard {
         let _ = writeln!(line, "  message {what}: {n} times");
+    }
+    for (what, n) in heard_before {
+        let _ = writeln!(line, "  (before the look) message {what}: {n} times");
     }
     say(&mut rep, line);
 }
