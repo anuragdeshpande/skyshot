@@ -100,6 +100,11 @@ pub fn open() {
     super::start_timer(super::Timer::Devices, 0.5);
 }
 
+/// For the soak test: the window closed.
+pub fn test_close() {
+    close();
+}
+
 fn close() {
     super::stop_timer(super::Timer::Devices);
     super::stop_timer(super::Timer::DevicesFrame);

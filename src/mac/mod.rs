@@ -26,6 +26,7 @@ pub mod secret;
 pub mod settings;
 pub mod setside;
 pub mod fade;
+pub mod perf;
 pub mod signal;
 pub mod welcome;
 pub mod wholetest;
@@ -1540,6 +1541,13 @@ fn tests(args: &[String]) {
         // `SKYSHOT_TYPES_TEST=1`: where the history would paste (history.rs `types_test`).
         if test_env("SKYSHOT_TYPES_TEST").is_some() {
             later(0.5, history::types_test);
+        }
+        // `SKYSHOT_SOAK_TEST=rounds`, `SKYSHOT_IDLE_TEST=seconds`: perf.rs.
+        if test_env("SKYSHOT_SOAK_TEST").is_some() {
+            later(1.5, perf::soak);
+        }
+        if test_env("SKYSHOT_IDLE_TEST").is_some() {
+            later(0.5, perf::idle);
         }
         // `SKYSHOT_VISION_TEST=1`: pictures read as the history reads them (ocr.rs).
         if test_env("SKYSHOT_VISION_TEST").is_some() {
