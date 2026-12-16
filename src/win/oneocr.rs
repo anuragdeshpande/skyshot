@@ -34,6 +34,50 @@ pub const MIN_SIDE: usize = 50;
 /// model.
 const READ_WAIT: Duration = Duration::from_secs(10);
 const LOAD_WAIT: Duration = Duration::from_secs(15);
+/// How long the engine may sit unused before it lets go of its models and its threads (about
+/// 150 threads and 120 MB once it has read a few pictures; 0.1 s to load it again): Skyshot
+/// rests light between readings (owner's report of 179 threads, 16 Dec 2026).
+const IDLE: Duration = Duration::from_secs(30);
+/// When the engine was last used, by `ms`.
+static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Whether the thread that puts an idle engine to rest is running.
+static RESTER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether an engine last used at `last`, and held by a reading since `held` (0: not), is
+/// to be put to rest at `now` (all in `ms`).
+fn rests(now: u64, last: u64, held: u64) -> bool {
+    held == 0 && now.saturating_sub(last) >= IDLE.as_millis() as u64
+}
+
+/// Puts the engine to rest once it has been unused for `IDLE`: it is released and loaded
+/// again by the next reading. One such thread while the engine is loaded; it ends with it.
+fn rest_when_idle() {
+    if RESTER.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().spawn(|| loop {
+        std::thread::sleep(Duration::from_secs(5));
+        let Ok(mut s) = SLOT.try_lock() else { continue };
+        match &*s {
+            Slot::Ready(_) if rests(ms(), LAST.load(Ordering::Relaxed), HELD.load(Ordering::Relaxed)) => {
+                if let Slot::Ready(e) = std::mem::replace(&mut *s, Slot::Untried) {
+                    e.release();
+                }
+                WARMING.store(false, Ordering::SeqCst);
+                RESTER.store(false, Ordering::SeqCst);
+                return;
+            }
+            Slot::Ready(_) => {}
+            _ => {
+                RESTER.store(false, Ordering::SeqCst);
+                return;
+            }
+        }
+    });
+    if spawned.is_err() {
+        RESTER.store(false, Ordering::SeqCst);
+    }
+}
 
 /// A word read, with its four corners (x, y each, clockwise from the top left) in pixels of
 /// the picture given. They come line after line, each line's words in its order.
@@ -449,7 +493,9 @@ fn load(dir: &Path) -> Result<Engine, &'static str> {
         let a = &e.api;
         let started = (a.create_init)(&mut e.init) == 0
             && !e.init.is_null()
-            && (a.delay_load)(e.init, 0) == 0
+            // (its models are loaded when first needed: the same words, about 60 MB less, and
+            // a load of 0.1 s instead of 0.37 s, measured 16 Dec 2026)
+            && (a.delay_load)(e.init, 1) == 0
             && (a.create_pipeline)(model.as_ptr(), KEY.as_ptr(), e.init, &mut e.pipeline) == 0
             && !e.pipeline.is_null()
             && (a.create_process)(&mut e.process) == 0
@@ -539,7 +585,11 @@ fn start(img: Option<Image>, quiet: bool) -> Option<Answer> {
 fn ensure(s: &mut Slot) {
     if matches!(*s, Slot::Untried) {
         *s = match folder().and_then(|d| load(&d)) {
-            Ok(e) => Slot::Ready(e),
+            Ok(e) => {
+                LAST.store(ms(), Ordering::Relaxed);
+                rest_when_idle();
+                Slot::Ready(e)
+            }
             Err(why) => {
                 note(why);
                 Slot::Gone
@@ -556,6 +606,7 @@ fn read_now(img: Option<&Image>) -> Option<Vec<Found>> {
     HELD.store(ms().max(1), Ordering::Relaxed);
     let r = e.read(img);
     HELD.store(0, Ordering::Relaxed);
+    LAST.store(ms(), Ordering::Relaxed);
     if r.is_none() {
         note("it failed to read a picture");
     }
@@ -696,5 +747,95 @@ mod tests {
         assert!(words_of(&lines, 0.0, 12.0).is_empty());
         // (and they go into the same lines and text as Windows' own)
         assert_eq!(crate::ui::words::Words::arrange(w).all(), "Hello world\ntilt");
+    }
+}
+
+#[cfg(test)]
+mod rest_tests {
+    use super::*;
+
+    /// An engine rests only once unused for `IDLE`, and never while a reading holds it.
+    #[test]
+    fn the_engine_rests_only_when_unused_for_a_while() {
+        let idle = IDLE.as_millis() as u64;
+        assert!(!rests(10_000, 10_000, 0));
+        assert!(!rests(10_000 + idle - 1, 10_000, 0));
+        assert!(rests(10_000 + idle, 10_000, 0));
+        assert!(!rests(10_000 + 10 * idle, 10_000, 9_000), "held by a reading");
+        // (a clock that went back counts as just used)
+        assert!(!rests(5_000, 10_000, 0));
+    }
+}
+
+#[cfg(test)]
+mod probe {
+    use super::*;
+
+    /// (by hand only) What the engine costs the process: its threads and private memory before
+    /// it is loaded, once it is, after a reading, and once released. `ONEOCR_DIR` is its folder.
+    #[test]
+    #[ignore]
+    fn what_the_engine_costs() {
+        let dir = PathBuf::from(std::env::var("ONEOCR_DIR").expect("ONEOCR_DIR"));
+        let delay = std::env::var("ONEOCR_DELAY").is_ok();
+        let show = |at: &str| {
+            let pid = std::process::id();
+            let out = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-Command", &format!("$p=Get-Process -Id {pid}; '{{0}} threads, {{1:N1}} MB private' -f $p.Threads.Count, ($p.PrivateMemorySize64/1MB)")])
+                .output()
+                .unwrap();
+            eprintln!("{at}: {}", String::from_utf8_lossy(&out.stdout).trim());
+        };
+        show("before");
+        let t = Instant::now();
+        let e = load(&dir).expect("loaded");
+        eprintln!("load took {:?}", t.elapsed());
+        if delay {
+            eprintln!("(delay load asked)");
+        }
+        show("loaded");
+        let mut px = vec![255u8; 800 * 200 * 4];
+        for y in 80..120 {
+            for x in 100..700 {
+                if (x / 12) % 2 == 0 {
+                    let i = (y * 800 + x) * 4;
+                    px[i..i + 3].copy_from_slice(&[0, 0, 0]);
+                }
+            }
+        }
+        let img = Image { w: 800, h: 200, px };
+        let t = Instant::now();
+        let _ = e.read(&img);
+        eprintln!("first reading took {:?}", t.elapsed());
+        show("after a reading");
+        // (the same pictures read with and without delay load must give the same words: only
+        // how many, never what, is printed)
+        if let Ok(pics) = std::env::var("ONEOCR_PICS") {
+            let mut total = 0usize;
+            let mut hash = 0u64;
+            for f in std::fs::read_dir(pics).unwrap().flatten().map(|d| d.path()).filter(|p| p.extension().is_some_and(|x| x == "png") && !p.to_string_lossy().ends_with("-t.png")).take(12) {
+                if let Some(img) = std::fs::read(&f).ok().and_then(|d| crate::output::decode_png(&d)) {
+                    let words = e.read(&img).unwrap_or_default();
+                    total += words.len();
+                    for (w, _) in &words {
+                        for c in w.bytes() {
+                            hash = hash.wrapping_mul(31).wrapping_add(c as u64);
+                        }
+                    }
+                }
+            }
+            eprintln!("words read: {total}, fingerprint {hash:x}");
+            show("after the pictures");
+        }
+        e.release();
+        show("released");
+        for round in 2..=3 {
+            let e = load(&dir).expect("loaded again");
+            let _ = e.read(&img);
+            e.release();
+            show(&format!("loaded, read and released, round {round}"));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        show("released, half a second later");
     }
 }
