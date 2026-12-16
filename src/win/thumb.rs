@@ -37,8 +37,9 @@ struct Thumb {
     pos: (i32, i32),
     /// The work area of the screen it is on (a pinned picture is placed within it).
     area: RECT,
-    /// The picture as it was taken, for pinning, copying and saving.
-    img: Image,
+    /// The picture as it was taken, for pinning, copying and saving. (Shared with whatever
+    /// else still holds it, the clipboard history packing it: one picture in memory, not two.)
+    img: Arc<Image>,
     /// A freeform area: its outside is see-through, on the card and wherever it goes from it.
     clear: bool,
     /// The picture as the card shows it.
@@ -335,24 +336,24 @@ impl Thumb {
 
 /// Shows the thumbnail of a capture that was just made; `label` says what was done with it
 /// ("Copied", "Saved").
-pub fn show(label: &str, img: Image) {
-    show_of(label, img, Kind::Shot, None, false)
+pub fn show(label: &str, img: impl Into<Arc<Image>>) {
+    show_of(label, img.into(), Kind::Shot, None, false)
 }
 
 /// The same for a freeform area, whose outside stays see-through.
 pub fn show_clear(label: &str, img: Image) {
-    show_of(label, img, Kind::Shot, None, true)
+    show_of(label, img.into(), Kind::Shot, None, true)
 }
 
 /// The card of a screenshot saved as a PDF: its buttons show the file in its folder.
 pub fn show_pdf(img: Image, file: &std::path::Path) {
-    show_of("Saved as PDF", img, Kind::Pdf, Some(file.to_path_buf()), false)
+    show_of("Saved as PDF", img.into(), Kind::Pdf, Some(file.to_path_buf()), false)
 }
 
 /// The card of a recording that was saved (`img` is its first picture): Trim, and the file in
 /// its folder.
 pub fn show_film(label: &str, img: Image, file: &std::path::Path) {
-    show_of(label, img, Kind::Film, Some(file.to_path_buf()), false)
+    show_of(label, img.into(), Kind::Film, Some(file.to_path_buf()), false)
 }
 
 /// The card of a screenshot that came from another computer of the group and is on the
@@ -361,7 +362,7 @@ pub fn show_film(label: &str, img: Image, file: &std::path::Path) {
 pub fn show_from(img: Image, from: &str) {
     // (it flies from nowhere: a capture made a moment ago is not where it comes from)
     FROM.with(|f| f.set(None));
-    show_of("Received", img, Kind::Shot, None, false);
+    show_of("Received", img.into(), Kind::Shot, None, false);
     THUMB.with(|c| {
         let Ok(mut g) = c.try_borrow_mut() else { return };
         let Some(t) = g.as_mut() else { return };
@@ -373,7 +374,7 @@ pub fn show_from(img: Image, from: &str) {
     });
 }
 
-fn show_of(label: &str, img: Image, kind: Kind, file: Option<std::path::PathBuf>, clear: bool) {
+fn show_of(label: &str, img: Arc<Image>, kind: Kind, file: Option<std::path::PathBuf>, clear: bool) {
     close();
     unsafe {
         let mut at: POINT = zeroed();
@@ -553,6 +554,13 @@ impl Thumb {
     }
 }
 
+/// For the measuring test (repeat.rs): the frames of the last way in, how many, and how long
+/// they took to draw and show in all and at most (ms).
+#[cfg(feature = "measure")]
+pub fn test_frames() -> (u32, f32, f32) {
+    FRAMES.with(|f| f.get())
+}
+
 pub fn is_open() -> bool {
     THUMB.with(|t| t.try_borrow().map(|g| g.is_some()).unwrap_or(true))
 }
@@ -612,7 +620,7 @@ fn perform(act: Act) {
                 KillTimer(t.hwnd, 1);
                 DestroyWindow(t.hwnd);
             }
-            let img = if t.clear { output::on_white(&t.img) } else { t.img };
+            let img = if t.clear { output::on_white(&t.img) } else { Arc::unwrap_or_clone(t.img) };
             if !super::print::open(img) {
                 crate::notify("Skyshot", "The print window could not be opened.");
             }
@@ -644,7 +652,7 @@ fn perform(act: Act) {
             let edge = (EDGE * t.s).round() as i32;
             let x = (t.area.right - edge - t.img.w as i32).max(t.area.left + edge);
             let y = (t.area.bottom - edge - t.img.h as i32).max(t.area.top + edge);
-            if super::pin::open_with(t.img, x, y, t.clear) {
+            if super::pin::open_with(Arc::unwrap_or_clone(t.img), x, y, t.clear) {
                 // (the card is gone: the picture it became says so)
                 super::pin::sign_newest("Pinned", true, true);
             } else {
@@ -683,7 +691,7 @@ fn mark_up(can: bool, open: impl FnOnce(Image) -> Result<(), (super::overlay::Re
         let mut g = c.try_borrow_mut().ok()?;
         let t = g.as_mut()?;
         t.hide();
-        Some(std::mem::replace(&mut t.img, Image { w: 0, h: 0, px: Vec::new() }))
+        Some(std::mem::replace(&mut t.img, Arc::new(Image { w: 0, h: 0, px: Vec::new() })))
     });
     let Some(img) = img else { return Err(Refused::Empty) };
     // (off the screen before the screen is taken)
@@ -692,7 +700,7 @@ fn mark_up(can: bool, open: impl FnOnce(Image) -> Result<(), (super::overlay::Re
         windows_sys::Win32::Graphics::Dwm::DwmFlush();
     }
     let began = Instant::now();
-    match open(img) {
+    match open(Arc::unwrap_or_clone(img)) {
         Ok(()) => {
             close();
             Ok(())
@@ -702,7 +710,7 @@ fn mark_up(can: bool, open: impl FnOnce(Image) -> Result<(), (super::overlay::Re
                 if let Ok(mut g) = c.try_borrow_mut() {
                     if let Some(t) = g.as_mut() {
                         if img.w > 0 && img.h > 0 {
-                            t.img = img;
+                            t.img = Arc::new(img);
                         }
                         // (the time it was away is not counted from what it had left)
                         t.start += began.elapsed();
@@ -811,7 +819,7 @@ pub fn selftest_swipe(out: &str) {
             SendMessageW(hwnd, WM_LBUTTONUP, 0, at(x0 + dx - shown, y0 + dy));
         };
         let hwnd_now = || THUMB.with(|c| c.borrow().as_ref().map(|t| t.hwnd));
-        show_of("Saved", img, Kind::Shot, None, false);
+        show_of("Saved", img.into(), Kind::Shot, None, false);
         pump(200);
         let Some(h) = hwnd_now() else {
             let _ = std::fs::write(out, "no card");
@@ -883,7 +891,7 @@ pub fn selftest_flight(out: &str) {
         fly_from(area[0], area[1], area[2], area[3]);
         let t = Instant::now();
         let clear = crate::test_env("SKYSHOT_FLIGHT_CLEAR").is_some();
-        show_of("Copied", img, Kind::Shot, None, clear);
+        show_of("Copied", img.into(), Kind::Shot, None, clear);
         said.push(format!("picture {w} x {h} (see-through {clear}), from {area:?}; shown in {:.1} ms", t.elapsed().as_secs_f32() * 1000.0));
         // where a window's picture lies on the screen (inside its room for the shadow)
         let lies = |f: &Fly| {
@@ -1236,7 +1244,7 @@ mod tests {
 
     /// A card with no window on the screen (its window handle is none: nothing is shown).
     fn card(excluded: bool) {
-        let t = Thumb { hwnd: null_mut(), layer: Layer::new(20, 20).unwrap(), bd: None, s: 1.0, pos: (0, 0), area: unsafe { zeroed() }, img: pic(), clear: false, small: Pixmap::new(8, 5).unwrap(), view: View { label: "Copied".into(), hover: None }, start: Instant::now(), tracking: false, inside: false, kind: Kind::Shot, file: None, press: None, swipe: None, settle: None, shown: 0, enter: None, fly: None, grown: 1.0, excluded, hidden: false, pulse: None, from: None, slide: None, lit: crate::ui::pin::Lit::still(true, None), easing: false, alpha: 0 };
+        let t = Thumb { hwnd: null_mut(), layer: Layer::new(20, 20).unwrap(), bd: None, s: 1.0, pos: (0, 0), area: unsafe { zeroed() }, img: pic().into(), clear: false, small: Pixmap::new(8, 5).unwrap(), view: View { label: "Copied".into(), hover: None }, start: Instant::now(), tracking: false, inside: false, kind: Kind::Shot, file: None, press: None, swipe: None, settle: None, shown: 0, enter: None, fly: None, grown: 1.0, excluded, hidden: false, pulse: None, from: None, slide: None, lit: crate::ui::pin::Lit::still(true, None), easing: false, alpha: 0 };
         THUMB.with(|c| *c.borrow_mut() = Some(t));
     }
 

@@ -521,6 +521,14 @@ pub fn hush() -> bool {
     })
 }
 
+/// For the measuring test (repeat.rs): every pin closed, as its × closes it.
+#[cfg(feature = "measure")]
+pub fn test_close_all() {
+    for hwnd in PINS.with(|p| p.borrow().iter().map(|x| x.hwnd).collect::<Vec<_>>()) {
+        close_by_user(hwnd);
+    }
+}
+
 /// The pin goes at once (Mark up opened on it: it is hidden already).
 fn close(hwnd: HWND) {
     let gone = PINS.with(|p| {

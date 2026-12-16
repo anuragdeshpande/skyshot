@@ -43,13 +43,22 @@ pub fn crop(shot: &Shot, l: i32, t: i32, r: i32, b: i32, arrows: &[Mark]) -> Opt
     let (w, h) = ((r - l) as usize, (b - t) as usize);
     let mut px = vec![0u8; w * h * 4];
     let sw = shot.w as usize;
-    // The marks are drawn where the overlay draws them: on the whole picture, at the screen's
-    // own coordinates, kept to the selection; the rectangle is cut out of that. Drawn on the
-    // cut-out piece instead, a smooth edge came out a shade different in a pixel or two.
-    let mut marked: Vec<u8> = Vec::new();
+    // The marks are drawn where the overlay draws them: at the screen's own coordinates, kept
+    // to the selection; the rectangle is cut out of that. Drawn on the cut-out piece instead, a
+    // smooth edge came out a shade different in a pixel or two. They are drawn on the top left
+    // part of the picture that holds the selection and every mark whole, with room to spare
+    // (`marked_part`): the same coordinates, nothing cut off that the whole picture keeps, so
+    // the same pixels, without a copy of the whole screen (all of a 4K screen for a small
+    // area with one arrow; three screens of it with three monitors).
+    let (mut marked, mut mw): (Vec<u8>, usize) = (Vec::new(), sw);
     if !arrows.is_empty() {
-        marked = shot.px.clone();
-        if let Some(mut pm) = tiny_skia::PixmapMut::from_bytes(&mut marked, shot.w as u32, shot.h as u32) {
+        let (gw, gh) = marked_part(shot.w, shot.h, r, b, arrows);
+        marked = Vec::with_capacity(gw * gh * 4);
+        for row in shot.px.chunks_exact(sw * 4).take(gh) {
+            marked.extend_from_slice(&row[..gw * 4]);
+        }
+        mw = gw;
+        if let Some(mut pm) = tiny_skia::PixmapMut::from_bytes(&mut marked, gw as u32, gh as u32) {
             // (the spotlights dim the rest of the picture, under everything else drawn on it)
             crate::draw::draw_spots(&mut pm, arrows, (l as f32, t as f32, r as f32, b as f32), 0.0, 0.0, 1.0);
             for a in arrows {
@@ -59,10 +68,45 @@ pub fn crop(shot: &Shot, l: i32, t: i32, r: i32, b: i32, arrows: &[Mark]) -> Opt
     }
     let from: &[u8] = if marked.is_empty() { &shot.px } else { &marked };
     for row in 0..h {
-        let s = ((t as usize + row) * sw + l as usize) * 4;
+        let s = ((t as usize + row) * mw + l as usize) * 4;
         px[row * w * 4..(row + 1) * w * 4].copy_from_slice(&from[s..s + w * 4]);
     }
     Some(Image { w: w as u32, h: h as u32, px })
+}
+
+/// The width and height of the top left part of a picture of `sw` x `sh` that marks are drawn
+/// on for `crop`: past the selection's right and bottom edges (`r`, `b`) and past all that
+/// each mark can reach, with room to spare; the whole picture where that is further than its
+/// edge, or a mark's place cannot be told.
+fn marked_part(sw: i32, sh: i32, r: i32, b: i32, marks: &[Mark]) -> (usize, usize) {
+    let (mut right, mut bottom) = (r as f32, b as f32);
+    for m in marks {
+        let (_, _, mut mr, mut mb) = m.bbox();
+        // (how far a stroke, a head, a shadow or text can stand out from its box, and more)
+        let size = match m {
+            Mark::Arrow(a) => {
+                let (cx, cy) = a.ctrl();
+                (mr, mb) = (mr.max(cx), mb.max(cy));
+                a.width
+            }
+            Mark::Rect { width, .. } | Mark::Shape { width, .. } => *width,
+            Mark::Pen { width, marker, .. } => crate::draw::pen_width(*width, *marker),
+            Mark::Text { px, .. } | Mark::Callout { px, .. } | Mark::Label { px, .. } => *px,
+            Mark::Step { r, .. } => *r,
+            Mark::Lens { l, t, r, b, sx, sy } => {
+                (mr, mb) = (mr.max(*sx + (r - l).abs() + (b - t).abs()), mb.max(*sy + (r - l).abs() + (b - t).abs()));
+                0.0
+            }
+            Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Spot { .. } => 0.0,
+        };
+        let reach = 64.0 + 8.0 * size;
+        let (mr, mb) = (mr + reach, mb + reach);
+        if !(mr.is_finite() && mb.is_finite()) {
+            return (sw as usize, sh as usize);
+        }
+        (right, bottom) = (right.max(mr), bottom.max(mb));
+    }
+    ((right.ceil() as i64).clamp(r as i64, sw as i64) as usize, (bottom.ceil() as i64).clamp(b as i64, sh as i64) as usize)
 }
 
 /// Makes everything outside the freeform outline `pts` (in the picture's own pixels)
@@ -153,24 +197,7 @@ pub fn encode_png_clear(img: &Image) -> Option<Vec<u8>> {
 
 /// The same with the picture's own density, in percent (see `encode_png_at`).
 pub fn encode_png_clear_at(img: &Image, scale: u32) -> Option<Vec<u8>> {
-    let mut rgba = Vec::with_capacity(img.w as usize * img.h as usize * 4);
-    for p in img.px.as_chunks::<4>().0 {
-        rgba.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
-    }
-    let mut out = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut out, img.w, img.h);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.set_compression(png::Compression::Fast);
-        if scale > 100 {
-            let ppm = (72.0 * scale as f64 / 100.0 / 0.0254).round() as u32;
-            enc.set_pixel_dims(Some(png::PixelDimensions { xppu: ppm, yppu: ppm, unit: png::Unit::Meter }));
-        }
-        let mut wr = enc.write_header().ok()?;
-        wr.write_image_data(&rgba).ok()?;
-    }
-    Some(out)
+    encode_rows(img, scale, true)
 }
 
 /// A capture written as a file of the kind `ext`: a freeform area (`clear`) keeps its
@@ -196,14 +223,24 @@ pub fn encode_png(img: &Image) -> Option<Vec<u8>> {
 /// The same with the picture's own density, in percent (200 for a Retina picture; 100 or less
 /// leaves it out): for a picture that was taken earlier, on another screen.
 pub fn encode_png_at(img: &Image, scale: u32) -> Option<Vec<u8>> {
-    let mut rgb = Vec::with_capacity(img.w as usize * img.h as usize * 3);
-    for p in img.px.as_chunks::<4>().0 {
-        rgb.extend_from_slice(&[p[2], p[1], p[0]]);
+    encode_rows(img, scale, false)
+}
+
+/// Rows of the picture packed at a time (`encode_rows`).
+const PNG_BAND: usize = 32;
+
+/// A PNG of the picture, RGB or with its see-through pixels (`alpha`): packed a band of rows at a
+/// time, as it is turned from BGRA, straight into the file. (No second copy of the whole picture
+/// in the file's own layout, nor of the packed data: a 4K picture needed 30 MB more for that.)
+fn encode_rows(img: &Image, scale: u32, alpha: bool) -> Option<Vec<u8>> {
+    let (w, n) = (img.w as usize, if alpha { 4 } else { 3 });
+    if img.px.len() != w * img.h as usize * 4 {
+        return None;
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(img.px.len() / 8);
     {
         let mut enc = png::Encoder::new(&mut out, img.w, img.h);
-        enc.set_color(png::ColorType::Rgb);
+        enc.set_color(if alpha { png::ColorType::Rgba } else { png::ColorType::Rgb });
         enc.set_depth(png::BitDepth::Eight);
         // (lossless either way; the fast setting saves a 4K picture several times quicker for a
         // slightly larger file)
@@ -214,7 +251,23 @@ pub fn encode_png_at(img: &Image, scale: u32) -> Option<Vec<u8>> {
             enc.set_pixel_dims(Some(png::PixelDimensions { xppu: ppm, yppu: ppm, unit: png::Unit::Meter }));
         }
         let mut wr = enc.write_header().ok()?;
-        wr.write_image_data(&rgb).ok()?;
+        let mut st = wr.stream_writer_with_size(1 << 20).ok()?;
+        let mut band = vec![0u8; w * n * PNG_BAND];
+        for rows in img.px.chunks(w * 4 * PNG_BAND) {
+            let len = rows.len() / 4 * n;
+            if alpha {
+                for (d, p) in band[..len].as_chunks_mut::<4>().0.iter_mut().zip(rows.as_chunks::<4>().0) {
+                    *d = [p[2], p[1], p[0], p[3]];
+                }
+            } else {
+                for (d, p) in band[..len].as_chunks_mut::<3>().0.iter_mut().zip(rows.as_chunks::<4>().0) {
+                    *d = [p[2], p[1], p[0]];
+                }
+            }
+            std::io::Write::write_all(&mut st, &band[..len]).ok()?;
+        }
+        st.finish().ok()?;
+        wr.finish().ok()?;
     }
     Some(out)
 }
@@ -730,5 +783,157 @@ mod tests {
         assert!(has(&retina));
         // (both are the same picture)
         assert_eq!(decode_png(&plain).unwrap().px, decode_png(&retina).unwrap().px);
+    }
+
+    /// A picture like a screen: windows of colour with lines of "text" on them, a little noise.
+    fn screen_like(w: u32, h: u32) -> Image {
+        let mut seed = 0x2545F491u32;
+        let mut px = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let (bx, by) = (x / 480, y / 270);
+                let text = (y % 24) < 12 && (x / 7 + y / 24 * 3) % 9 < 6 && (seed & 3) != 0;
+                let v = if text { [20, 20, 24] } else { [(40 + bx * 23) as u8, (60 + by * 19) as u8, (90 + (bx + by) * 11) as u8] };
+                px.extend_from_slice(&[v[0], v[1], v[2], 255]);
+            }
+        }
+        Image { w, h, px }
+    }
+
+    /// A PNG packed as it was before `encode_rows`: the whole picture turned first, then packed
+    /// in one piece (`alpha`: with its see-through pixels).
+    fn whole_png(img: &Image, alpha: bool) -> Vec<u8> {
+        let n = if alpha { 4 } else { 3 };
+        let mut raw = Vec::with_capacity(img.w as usize * img.h as usize * n);
+        for p in img.px.as_chunks::<4>().0 {
+            raw.extend_from_slice(&[p[2], p[1], p[0], p[3]][..n]);
+        }
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, img.w, img.h);
+            enc.set_color(if alpha { png::ColorType::Rgba } else { png::ColorType::Rgb });
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_compression(png::Compression::Fast);
+            enc.write_header().unwrap().write_image_data(&raw).unwrap();
+        }
+        out
+    }
+
+    /// The PNG packed a band of rows at a time is the same picture as one packed whole, with and
+    /// without its see-through pixels, at any height (a last band that is not whole too), and
+    /// no larger.
+    #[test]
+    fn a_png_packed_by_bands_is_the_same_picture() {
+        for (w, h) in [(1, 1), (37, 5), (300, 77), (640, 400)] {
+            let mut img = screen_like(w, h);
+            for (i, p) in img.px.chunks_exact_mut(4).enumerate() {
+                p[3] = (i * 7 % 256) as u8;
+            }
+            for alpha in [false, true] {
+                let ours = if alpha { encode_png_clear_at(&img, 0) } else { encode_png_at(&img, 0) }.unwrap();
+                let whole = whole_png(&img, alpha);
+                let (a, b) = (decode_png(&ours).unwrap(), decode_png(&whole).unwrap());
+                assert_eq!((a.w, a.h), (w, h));
+                assert!(a.px == b.px, "{w} x {h}, alpha {alpha}: another picture");
+                assert!(ours.len() <= whole.len() + 64, "{w} x {h}: {} bytes, whole {}", ours.len(), whole.len());
+            }
+        }
+        // (a picture whose pixels do not fill it is no PNG)
+        assert!(encode_png(&Image { w: 10, h: 10, px: vec![0; 12] }).is_none());
+    }
+
+    /// (by hand) How long a 4K screen takes to pack as a PNG, a band of rows at a time and, as it
+    /// was, whole; and how large it is:
+    /// `cargo test --release png_time -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn png_time() {
+        let img = screen_like(3840, 2160);
+        for (name, f) in [("by bands", &(|i: &Image| encode_png(i).unwrap()) as &dyn Fn(&Image) -> Vec<u8>), ("whole", &|i: &Image| whole_png(i, false))] {
+            let mut times = Vec::new();
+            let mut size = 0;
+            for _ in 0..9 {
+                let t = std::time::Instant::now();
+                size = f(&img).len();
+                times.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            times.sort_by(|a, b| a.total_cmp(b));
+            eprintln!("4K PNG {name}: median {:.1} ms, best {:.1} ms, {:.2} MB", times[4], times[0], size as f64 / 1048576.0);
+        }
+    }
+
+    /// The picture with its marks as `crop` made it before `marked_part`: drawn on a copy of the
+    /// whole screen.
+    fn crop_on_whole(shot: &Shot, l: i32, t: i32, r: i32, b: i32, marks: &[Mark]) -> Image {
+        let mut marked = shot.px.clone();
+        {
+            let mut pm = tiny_skia::PixmapMut::from_bytes(&mut marked, shot.w as u32, shot.h as u32).unwrap();
+            crate::draw::draw_spots(&mut pm, marks, (l as f32, t as f32, r as f32, b as f32), 0.0, 0.0, 1.0);
+            for a in marks {
+                crate::draw::draw_mark_in(&mut pm, a, 0.0, 0.0, 1.0, Some((l, t, r, b)));
+            }
+        }
+        let whole = Shot { x: 0, y: 0, w: shot.w, h: shot.h, px: marked };
+        crop(&whole, l, t, r, b, &[]).unwrap()
+    }
+
+    /// Marks of every kind drawn for a picture are the same pixels, to the last one, as when
+    /// they were drawn on a copy of the whole screen: in an area in the middle, at the
+    /// screen's edges, with marks that run out of the area, past the screen's edge, bent,
+    /// very wide, a lens that shows a place far from it.
+    #[test]
+    fn the_marks_are_drawn_as_on_the_whole_screen() {
+        use crate::draw::{Arrow, ShapeKind};
+        let (sw, sh) = (900, 600);
+        let shot = Shot { x: 0, y: 0, w: sw, h: sh, px: screen_like(sw as u32, sh as u32).px };
+        let c = crate::ui::overlay::COLORS[0];
+        let marks_at = |x: f32, y: f32| -> Vec<Mark> {
+            let mut bent = Arrow::new(x, y, x + 260.0, y + 40.0, c, 6.0);
+            (bent.bx, bent.by) = (30.0, 120.0);
+            let mut two = Arrow::new(x + 300.0, y + 200.0, x - 40.0, y + 10.0, c, 22.0);
+            two.heads = 2;
+            vec![
+                Mark::Arrow(bent),
+                Mark::Arrow(two),
+                Mark::Arrow(Arrow::new(x + 10.5, y + 300.3, x + 700.0, y + 520.7, c, 40.0)),
+                Mark::Rect { l: x - 20.3, t: y + 5.0, r: x + 140.7, b: y + 90.2, color: c, width: 9.0 },
+                Mark::Shape { l: x + 40.0, t: y + 60.0, r: x + 200.5, b: y + 180.0, color: c, width: 7.0, kind: ShapeKind::Star },
+                Mark::Shape { l: x + 100.0, t: y - 30.0, r: x + 260.0, b: y + 70.0, color: c, width: 5.0, kind: ShapeKind::Ellipse },
+                Mark::Shape { l: x + 150.0, t: y + 150.0, r: x + 230.0, b: y + 240.0, color: c, width: 5.0, kind: ShapeKind::Triangle },
+                Mark::Pen { pts: vec![(x, y + 100.0), (x + 50.3, y + 140.0), (x + 90.0, y + 90.6), (x + 400.0, y + 330.0)], color: c, width: 6.0, marker: false },
+                Mark::Pen { pts: vec![(x + 20.0, y + 200.0), (x + 300.0, y + 210.0)], color: c, width: 10.0, marker: true },
+                Mark::Text { x: x + 30.4, y: y + 250.6, text: "Marks at the edge".into(), color: c, px: 28.0 },
+                Mark::Callout { x: x + 220.0, y: y + 20.0, text: "Callout".into(), color: c, px: 20.0, dx: 60.0, dy: -40.0 },
+                Mark::Label { x: x + 260.0, y: y + 280.0, text: "Label".into(), color: c, px: 18.0 },
+                Mark::Step { x: x + 10.0, y: y + 10.0, n: 3, color: c, r: 16.0 },
+                Mark::Blur { l: x + 60.0, t: y + 20.0, r: x + 200.0, b: y + 120.0, k: 1.0 },
+                Mark::BlurShape { l: x + 220.0, t: y + 100.0, r: x + 320.0, b: y + 220.0, k: 1.0, pts: vec![(0.0, 0.0), (1.0, 0.2), (0.6, 1.0)] },
+                Mark::Pixel { l: x + 120.0, t: y + 200.0, r: x + 260.0, b: y + 300.0, k: 1.0 },
+                Mark::Spot { l: x + 30.0, t: y + 30.0, r: x + 160.0, b: y + 130.0 },
+                Mark::Lens { l: x + 150.0, t: y + 40.0, r: x + 250.0, b: y + 140.0, sx: x + 500.0, sy: y + 380.0 },
+            ]
+        };
+        let mut checked = 0;
+        for (l, t, r, b) in [(200, 150, 520, 400), (0, 0, 300, 200), (600, 380, 900, 600), (10, 300, 890, 590), (0, 0, 900, 600)] {
+            for (x, y) in [(l as f32 + 20.0, t as f32 + 15.0), (r as f32 - 60.0, b as f32 - 50.0), (l as f32 - 100.0, t as f32 - 80.0)] {
+                let marks = marks_at(x, y);
+                // (each kind alone, and all of them together)
+                for (k, one) in (0..marks.len()).map(|k| vec![marks[k].clone()]).chain(std::iter::once(marks.clone())).enumerate() {
+                    let ours = crop(&shot, l, t, r, b, &one).unwrap();
+                    let whole = crop_on_whole(&shot, l, t, r, b, &one);
+                    assert!(ours.px == whole.px, "area {:?}, marks at {:?}: mark {k} (all of them: {})", (l, t, r, b), (x, y), marks.len());
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 5 * 3 * 19);
+        // (only the part that holds them is copied: here much less than the whole screen)
+        let (gw, gh) = marked_part(sw, sh, 300, 200, &[Mark::Rect { l: 20.0, t: 20.0, r: 100.0, b: 100.0, color: c, width: 4.0 }]);
+        assert!(gw * gh < (sw * sh / 2) as usize, "{gw} x {gh}");
+        // (and the whole picture where a mark reaches past every bound)
+        assert_eq!(marked_part(sw, sh, 300, 200, &[Mark::Rect { l: 20.0, t: 20.0, r: f32::INFINITY, b: 100.0, color: c, width: 4.0 }]), (900, 600));
     }
 }

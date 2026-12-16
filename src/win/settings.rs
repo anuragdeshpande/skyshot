@@ -75,6 +75,8 @@ struct Win {
     /// the timer that asks for frames for it runs.
     warm: bool,
     warm_timer: bool,
+    /// The first frame is being drawn, before the window shows (`render_first`).
+    first: bool,
 }
 
 /// Who asks for frames: the Settings window (`own`: something of it moves) and its preview
@@ -285,7 +287,13 @@ impl Win {
         }
         self.own_moving = moving;
         self.pace.own = moving;
-        self.render_side();
+        if self.first {
+            // (the preview comes with the next frame: see `render_first`)
+            let hwnd = self.hwnd;
+            self.pace.keep(|| super::overlay::Pacer::start(hwnd));
+        } else {
+            self.render_side();
+        }
         // (while something is still to be made ahead: a frame now and then for it, which
         // makes a piece when nothing else is drawn)
         let warm = crate::ui::settings::warming() || self.warm;
@@ -299,6 +307,17 @@ impl Win {
             }
             self.warm_timer = warm;
         }
+    }
+
+    /// The window's first frame, drawn before it shows. It fades in from nothing, so nothing of
+    /// that frame is seen yet, the live preview beside it least of all: the preview (10 ms to make
+    /// the first time) is drawn from the next frame on, the first in which any of it shows, and
+    /// the window is on the screen that much sooner. (With less motion the window is there whole
+    /// at once, and so is the preview, in the same frame as before.)
+    fn render_first(&mut self) {
+        self.first = !anim::reduced();
+        self.render();
+        self.first = false;
     }
 
     /// One frame of whatever moves: all of the window while something of its own does, else
@@ -539,8 +558,8 @@ pub fn open(tab: Option<usize>) {
         let Some(layer) = (if hwnd.is_null() { None } else { Layer::new(ww, wh) }) else { return };
         let tab = tab.unwrap_or_else(|| LAST_TAB.with(|t| t.get())).min(TABS.len() - 1);
         let view = View { tab, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0, focus: None };
-        let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, last: Instant::now(), shown: 0.0, old: None, cross: 1.0, sliding: false, own_moving: false, side: None, dragging: false, resit: false, pace: Pace::new(), put: None, warm: false, warm_timer: false };
-        w.render();
+        let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, last: Instant::now(), shown: 0.0, old: None, cross: 1.0, sliding: false, own_moving: false, side: None, dragging: false, resit: false, pace: Pace::new(), put: None, warm: false, warm_timer: false, first: false };
+        w.render_first();
         WIN.with(|c| *c.borrow_mut() = Some(w));
         SetTimer(hwnd, T_WATCH, 500, None);
         ShowWindow(hwnd, SW_SHOW);
@@ -1011,7 +1030,7 @@ mod tests {
             let m = (M * s).round() as i32;
             let bd = super::super::layer::glass_behind(hwnd, x + m, y + m, (W * s) as i32, (H * s) as i32);
             let view = View { tab: 0, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, height: 0.0, focus: None };
-            let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, last: Instant::now(), shown: 1.0, old: None, cross: 1.0, sliding: false, own_moving: false, side: None, dragging: false, resit: false, pace: Pace::new(), put: None, warm: false, warm_timer: false };
+            let mut w = Win { hwnd, layer, bd, s, x, y, view, tracking: false, last: Instant::now(), shown: 1.0, old: None, cross: 1.0, sliding: false, own_moving: false, side: None, dragging: false, resit: false, pace: Pace::new(), put: None, warm: false, warm_timer: false, first: false };
             w.render();
             WIN.with(|c| *c.borrow_mut() = Some(w));
             hwnd

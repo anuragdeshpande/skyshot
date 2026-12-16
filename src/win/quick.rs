@@ -83,6 +83,8 @@ fn take(l: i32, t: i32, r: i32, b: i32) {
         crate::notify("Skyshot", "That area is not on a screen now. Capture an area again.");
         return;
     };
+    // (one picture for the clipboard history and the card: shared, not copied)
+    let img = std::sync::Arc::new(img);
     if !overlay::copy_out(img.clone()) {
         crate::sound::play(crate::sound::Sound::Error);
         crate::notify("Skyshot", "The screenshot could not be copied. Try again.");
@@ -95,7 +97,7 @@ fn take(l: i32, t: i32, r: i32, b: i32) {
 }
 
 /// The capture's thumbnail, when the notes after copying and saving are on.
-pub fn done(label: &str, img: output::Image) {
+pub fn done(label: &str, img: impl Into<std::sync::Arc<output::Image>>) {
     if config::get().toasts {
         thumb::show(label, img);
     }

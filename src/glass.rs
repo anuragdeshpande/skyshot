@@ -712,12 +712,30 @@ pub fn rows_par(data: &mut [u8], w: i32, r: [i32; 4], f: impl Fn(usize, &mut [u8
     helpers::run(parts.len(), &band);
 }
 
-/// Threads that wait for rows to work on. They are started once and kept: a frame asks for
-/// them several times (the ring's shadow, each of its bands, its see-through far side), and
-/// starting eight threads each time cost more than the rows themselves.
+/// Has the helpers that draw rows started, should they have ended at rest, without waiting
+/// for them: called as a window is about to be drawn (the screen is taken for its glass
+/// first), so that its first frame finds them there.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn wake_helpers() {
+    helpers::wake();
+}
+
+/// Threads that wait for rows to work on. They are started once and kept while there is work:
+/// a frame asks for them several times (the ring's shadow, each of its bands, its see-through
+/// far side), and starting eight threads each time cost more than the rows themselves. At rest
+/// they end (`REST`: 30 s without work, on Windows), and are started again as a window is about
+/// to be drawn (`wake_helpers`) or by the next work, one thread starting the others, so that
+/// the caller pays for one start and is not kept waiting even for that: it does the rows no
+/// helper has taken yet itself.
 mod helpers {
     use std::collections::VecDeque;
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    use std::time::Duration;
+
+    /// How long a helper waits for work before it ends. (On Windows, whose windows wake them
+    /// as the screen is taken for their glass, `wake_helpers`; on the Mac they stay, as they
+    /// always did, until it does the same: docs/MAC-TODO-PERF.md.)
+    const REST: Option<Duration> = if cfg!(windows) { Some(Duration::from_secs(30)) } else { None };
 
     /// One part of a `run`: the work, which part of it, and where to say that it is done.
     struct Job(*const (dyn Fn(usize) + Sync), usize, Arc<Done>);
@@ -742,53 +760,100 @@ mod helpers {
         }
     }
 
+    /// The work waiting, and how many helpers there are (or are being started).
+    #[derive(Default)]
+    struct State {
+        jobs: VecDeque<Job>,
+        helpers: usize,
+    }
+
     #[derive(Default)]
     struct Queue {
-        jobs: Mutex<VecDeque<Job>>,
+        state: Mutex<State>,
         more: Condvar,
     }
 
-    fn queue() -> &'static (Arc<Queue>, usize) {
-        static Q: OnceLock<(Arc<Queue>, usize)> = OnceLock::new();
-        Q.get_or_init(|| {
-            let q = Arc::new(Queue::default());
-            let want = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 16) - 1;
-            let mut n = 0;
-            for _ in 0..want {
-                let q = q.clone();
-                let made = std::thread::Builder::new().name("rows".into()).spawn(move || loop {
-                    let job = {
-                        let mut jobs = q.jobs.lock().unwrap_or_else(|e| e.into_inner());
-                        loop {
-                            match jobs.pop_front() {
-                                Some(j) => break j,
-                                None => jobs = q.more.wait(jobs).unwrap_or_else(|e| e.into_inner()),
-                            }
-                        }
-                    };
-                    let Job(work, k, done) = job;
-                    // SAFETY: see `Job`. (A panic in the work is kept in this thread; the rows it
-                    // was to do stay as they were.)
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work)(k) }));
-                    *done.left.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
-                    done.all.notify_all();
-                });
-                n += made.is_ok() as usize;
-            }
-            (q, n)
-        })
+    fn queue() -> &'static Arc<Queue> {
+        static Q: OnceLock<Arc<Queue>> = OnceLock::new();
+        Q.get_or_init(|| Arc::new(Queue::default()))
     }
 
-    /// How many threads there are beside the caller's own.
+    /// How many threads there are beside the caller's own, when there is work.
     pub fn count() -> usize {
-        queue().1
+        static N: OnceLock<usize> = OnceLock::new();
+        *N.get_or_init(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 16) - 1)
+    }
+
+    /// A helper: the work as it comes; it ends after `REST` without any.
+    fn helper(q: Arc<Queue>) {
+        loop {
+            let job = {
+                let mut st = q.state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(j) = st.jobs.pop_front() {
+                        break j;
+                    }
+                    let timed_out;
+                    (st, timed_out) = match REST {
+                        Some(rest) => {
+                            let (g, waited) = q.more.wait_timeout(st, rest).unwrap_or_else(|e| e.into_inner());
+                            (g, waited.timed_out())
+                        }
+                        None => (q.more.wait(st).unwrap_or_else(|e| e.into_inner()), false),
+                    };
+                    // (counted off while the queue is held: work put in after this starts
+                    // another, see `run`)
+                    if timed_out && st.jobs.is_empty() {
+                        st.helpers -= 1;
+                        return;
+                    }
+                }
+            };
+            let Job(work, k, done) = job;
+            // SAFETY: see `Job`. (A panic in the work is kept in this thread; the rows it was
+            // to do stay as they were.)
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work)(k) }));
+            *done.left.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+            done.all.notify_all();
+        }
+    }
+
+    /// Starts `n` helpers: one thread, which starts the others and then is one of them.
+    fn start(q: &Arc<Queue>, n: usize) {
+        let q2 = q.clone();
+        let first = std::thread::Builder::new().name("rows".into()).spawn(move || {
+            for _ in 1..n {
+                let q3 = q2.clone();
+                if std::thread::Builder::new().name("rows".into()).spawn(move || helper(q3)).is_err() {
+                    q2.state.lock().unwrap_or_else(|e| e.into_inner()).helpers -= 1;
+                }
+            }
+            helper(q2)
+        });
+        if first.is_err() {
+            q.state.lock().unwrap_or_else(|e| e.into_inner()).helpers -= n;
+        }
+    }
+
+    /// Starts the helpers that are missing (all of them after a rest), and returns at once.
+    pub fn wake() {
+        let q = queue();
+        let missing = {
+            let mut st = q.state.lock().unwrap_or_else(|e| e.into_inner());
+            let missing = count().saturating_sub(st.helpers);
+            st.helpers += missing;
+            missing
+        };
+        if missing > 0 {
+            start(q, missing);
+        }
     }
 
     /// Calls `work(0)` to `work(n - 1)`, each once, on the caller's thread and the helpers, and
     /// returns when all are done.
     pub fn run(n: usize, work: &(dyn Fn(usize) + Sync)) {
-        let (q, helpers) = queue();
-        if n <= 1 || *helpers == 0 {
+        let q = queue();
+        if n <= 1 || count() == 0 {
             (0..n).for_each(work);
             return;
         }
@@ -796,22 +861,28 @@ mod helpers {
         *done.left.lock().unwrap_or_else(|e| e.into_inner()) = n - 1;
         // SAFETY: only the lifetime is changed, for the queue; see `Job`.
         let ptr: *const (dyn Fn(usize) + Sync) = unsafe { std::mem::transmute::<&(dyn Fn(usize) + Sync), &'static (dyn Fn(usize) + Sync)>(work) };
-        {
-            let mut jobs = q.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let missing = {
+            let mut st = q.state.lock().unwrap_or_else(|e| e.into_inner());
             for k in 1..n {
-                jobs.push_back(Job(ptr, k, done.clone()));
+                st.jobs.push_back(Job(ptr, k, done.clone()));
             }
+            let missing = count().saturating_sub(st.helpers);
+            st.helpers += missing;
+            missing
+        };
+        if missing > 0 {
+            start(q, missing);
         }
         q.more.notify_all();
         let _wait = Wait(&done);
         work(0);
         // (and whatever no helper has taken yet is done here: with the helpers busy for
-        // another caller, this one does not stand waiting)
+        // another caller, or not started yet, this one does not stand waiting)
         loop {
             let mine = {
-                let mut jobs = q.jobs.lock().unwrap_or_else(|e| e.into_inner());
-                match jobs.iter().position(|j| Arc::ptr_eq(&j.2, &done)) {
-                    Some(i) => jobs.remove(i),
+                let mut st = q.state.lock().unwrap_or_else(|e| e.into_inner());
+                match st.jobs.iter().position(|j| Arc::ptr_eq(&j.2, &done)) {
+                    Some(i) => st.jobs.remove(i),
                     None => None,
                 }
             };
@@ -820,6 +891,32 @@ mod helpers {
             // meanwhile, and a panic in `work` then cannot leave `Wait` waiting for ever)
             *done.left.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
             work(k);
+        }
+    }
+
+    /// How many helpers there are now (for the tests).
+    #[cfg(test)]
+    pub fn alive() -> usize {
+        queue().state.lock().unwrap_or_else(|e| e.into_inner()).helpers
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// Every part is done once, whether the helpers are there yet or not; and once started
+        /// they stay for the next work, as many as there are cores beside the caller's.
+        #[test]
+        fn every_part_is_done_once_and_the_helpers_stay_while_there_is_work() {
+            for _ in 0..50 {
+                let hits: Vec<AtomicUsize> = (0..37).map(|_| AtomicUsize::new(0)).collect();
+                run(hits.len(), &|k| {
+                    hits[k].fetch_add(1, Ordering::SeqCst);
+                });
+                assert!(hits.iter().all(|h| h.load(Ordering::SeqCst) == 1));
+            }
+            assert_eq!(alive(), count());
         }
     }
 }

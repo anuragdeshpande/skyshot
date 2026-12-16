@@ -1136,15 +1136,19 @@ pub fn read_pictures(reader: Reader, first: std::time::Duration, pause: std::tim
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     *running = Some((tx, stop.clone()));
-    // (a rest that ends at once when the pass is told to stop)
-    fn rest(d: std::time::Duration, stop: &std::sync::atomic::AtomicBool) {
-        let t0 = crate::ui::anim::now();
-        while !stop.load(SeqCst) && crate::ui::anim::since(t0) < d {
-            std::thread::sleep(std::time::Duration::from_millis(20).min(d));
+    // (a rest that ends at once when the pass is told to stop: asleep until then, not looking
+    // every few milliseconds. A picture that comes meanwhile is read after it all the same.)
+    fn rest(d: std::time::Duration, stop: &std::sync::atomic::AtomicBool, rx: &std::sync::mpsc::Receiver<()>) {
+        let until = std::time::Instant::now() + d;
+        while !stop.load(SeqCst) {
+            let Some(left) = until.checked_duration_since(std::time::Instant::now()).filter(|l| !l.is_zero()) else { break };
+            if let Err(std::sync::mpsc::RecvTimeoutError::Disconnected) = rx.recv_timeout(left) {
+                break;
+            }
         }
     }
     Some(std::thread::spawn(move || {
-        rest(first, &stop);
+        rest(first, &stop, &rx);
         while !stop.load(SeqCst) {
             let Some(e) = next_unread() else {
                 // (nothing to read: asleep until a picture comes, or the pass is stopped)
@@ -1168,7 +1172,7 @@ pub fn read_pictures(reader: Reader, first: std::time::Duration, pause: std::tim
                     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
             }
-            rest(pause, &stop);
+            rest(pause, &stop, &rx);
         }
     }))
 }
