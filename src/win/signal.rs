@@ -52,6 +52,8 @@ struct ChipWin {
     /// The chip's middle in the window, in pixels.
     mid: (f32, f32),
     word: String,
+    /// How long it stays, in seconds (`signal::CHIP_S`, or `NOTICE_S` near the corner).
+    total: f32,
     s: f32,
     at: Instant,
 }
@@ -77,7 +79,7 @@ pub fn chip_near_corner(word: &str) {
         let (cw, _) = signal::chip_size(word, s);
         let edge = crate::ui::thumb::EDGE * s;
         let (cx, cy) = (wa.right as f32 - edge - cw * s / 2.0, wa.bottom as f32 - edge - CHIP_H * s / 2.0);
-        show_chip(word, cx, cy, s);
+        show_chip(word, cx, cy, s, signal::NOTICE_S);
     }
 }
 
@@ -93,7 +95,7 @@ pub fn chip_at(word: &str, x: i32, y: i32) {
     let wa = work_area(POINT { x, y });
     let area = [wa.left as f32, wa.top as f32, (wa.right - wa.left) as f32, (wa.bottom - wa.top) as f32];
     let (cx, cy) = signal::chip_by(word, x as f32, y as f32, area, s);
-    show_chip(word, cx, cy, s);
+    show_chip(word, cx, cy, s, signal::CHIP_S);
 }
 
 /// The work area (the screen without the taskbar) of the screen a point is on.
@@ -107,7 +109,7 @@ fn work_area(at: POINT) -> RECT {
 }
 
 /// The chip's window, its middle at (cx, cy) on the screen in pixels, at scale `s`.
-fn show_chip(word: &str, cx: f32, cy: f32, s: f32) {
+fn show_chip(word: &str, cx: f32, cy: f32, s: f32, total: f32) {
     unsafe {
         let [bx, by, bw, bh] = signal::chip_bounds(word, cx, cy, s);
         let (x, y, w, h) = (bx.floor() as i32, by.floor() as i32, bw.ceil() as i32 + 2, bh.ceil() as i32 + 2);
@@ -134,7 +136,7 @@ fn show_chip(word: &str, cx: f32, cy: f32, s: f32) {
             DestroyWindow(hwnd);
             return;
         };
-        let mut c = ChipWin { hwnd, layer, pos: (x, y), mid: (cx - x as f32, cy - y as f32), word: word.to_string(), s, at: crate::ui::anim::now() };
+        let mut c = ChipWin { hwnd, layer, pos: (x, y), mid: (cx - x as f32, cy - y as f32), word: word.to_string(), total, s, at: crate::ui::anim::now() };
         c.frame();
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(hwnd, 1, 15, None);
@@ -145,7 +147,7 @@ fn show_chip(word: &str, cx: f32, cy: f32, s: f32) {
 impl ChipWin {
     /// Draws the chip as it is now and shows it; false once it is over.
     fn frame(&mut self) -> bool {
-        let t = crate::ui::anim::since(self.at).as_secs_f32();
+        let t = signal::stretched(crate::ui::anim::since(self.at).as_secs_f32(), self.total);
         let (lw, lh) = (self.layer.w, self.layer.h);
         let buf = self.layer.bytes();
         buf.fill(0);

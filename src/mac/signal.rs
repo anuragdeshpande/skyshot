@@ -42,6 +42,8 @@ struct ChipWin {
     surface: Surface,
     mid: (f32, f32),
     word: String,
+    /// How long it stays, in seconds (`signal::CHIP_S`, or `NOTICE_S` near the corner).
+    total: f32,
     at: Instant,
 }
 
@@ -64,7 +66,7 @@ pub fn chip_near_corner(word: &str) {
     let edge = crate::ui::thumb::EDGE as f64;
     // (the chip's middle, in points on the screen)
     let (cx, cy) = (vx + vw - edge - cw as f64 / 2.0, vy + vh - edge - CHIP_H as f64 / 2.0);
-    show_chip(word, cx, cy, screen.scale);
+    show_chip(word, cx, cy, screen.scale, signal::NOTICE_S);
 }
 
 /// Shows a chip with `word` ("Copied") for something done at (x, y) on the screen, in points:
@@ -80,7 +82,7 @@ pub fn chip_at(word: &str, x: f64, y: f64) {
     let (vx, vy, vw, vh) = screen.visible;
     // (beside the pointer's arrow, where it is still: `signal::chip_by`, as on Windows)
     let (cx, cy) = signal::chip_by(word, x as f32, y as f32, [vx as f32, vy as f32, vw as f32, vh as f32], 1.0);
-    show_chip(word, cx as f64, cy as f64, screen.scale);
+    show_chip(word, cx as f64, cy as f64, screen.scale, signal::CHIP_S);
 }
 
 /// The chip beside the pointer where it is now (the history's row, a pin's Copy).
@@ -90,7 +92,7 @@ pub fn chip_by_pointer(word: &str) {
 }
 
 /// The chip's window, its middle at (cx, cy) on the screen in points, on a screen of `scale`.
-fn show_chip(word: &str, cx: f64, cy: f64, scale: f64) {
+fn show_chip(word: &str, cx: f64, cy: f64, scale: f64, total: f32) {
     let s = scale as f32;
     let [bx, by, bw, bh] = signal::chip_bounds(word, cx as f32, cy as f32, 1.0);
     let (x, y, w, h) = ((bx as f64).floor(), (by as f64).floor(), (bw as f64).ceil() + 2.0, (bh as f64).ceil() + 2.0);
@@ -102,7 +104,7 @@ fn show_chip(word: &str, cx: f64, cy: f64, scale: f64) {
         return;
     }
     let mid = (((cx - x) * s as f64) as f32, ((cy - y) * s as f64) as f32);
-    let mut c = ChipWin { surface, mid, word: word.to_string(), at: crate::ui::anim::now() };
+    let mut c = ChipWin { surface, mid, word: word.to_string(), total, at: crate::ui::anim::now() };
     c.frame();
     c.surface.show(false);
     CHIP.with(|g| *g.borrow_mut() = Some(c));
@@ -112,7 +114,7 @@ fn show_chip(word: &str, cx: f64, cy: f64, scale: f64) {
 impl ChipWin {
     /// Draws the chip as it is now; false once it is over.
     fn frame(&mut self) -> bool {
-        let t = crate::ui::anim::since(self.at).as_secs_f32();
+        let t = signal::stretched(crate::ui::anim::since(self.at).as_secs_f32(), self.total);
         let (lw, lh) = (self.surface.w, self.surface.h);
         let s = self.surface.scale as f32;
         self.surface.buf.fill(0);

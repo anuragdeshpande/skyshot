@@ -23,6 +23,27 @@ use tiny_skia::{FilterQuality, Pixmap, PixmapMut, PixmapPaint, Stroke, Transform
 pub const PULSE_S: f32 = 0.42;
 /// How long the chip lasts, in seconds (and with it, the whole sign).
 pub const CHIP_S: f32 = 0.9;
+/// How long the chip near the corner for something that arrived from another computer
+/// ("Text from MacBook Pro") stays: it is not the answer to a click the eyes are on, so it
+/// must stay long enough to be read (owner's report, 16 Dec 2026: it went too fast).
+pub const NOTICE_S: f32 = 2.6;
+
+/// The chip's own time for a chip that stays `total` seconds: it pops in as one of `CHIP_S`,
+/// holds while it is whole, and fades out over the same last part. For `CHIP_S` or shorter,
+/// `t` itself.
+pub fn stretched(t: f32, total: f32) -> f32 {
+    if total <= CHIP_S || t < 0.0 {
+        return t;
+    }
+    let (whole, fade) = (CHIP_S * 0.5, CHIP_S * 0.22);
+    if t < whole {
+        t
+    } else if t < total - fade {
+        whole
+    } else {
+        CHIP_S - (total - t)
+    }
+}
 /// How long a window that goes after the click (the clipboard history) stays for its sign
 /// before it goes, in seconds.
 pub const HOLD_S: f32 = 0.38;
@@ -359,6 +380,13 @@ mod tests {
         assert!(chip_with(0.95 * CHIP_S, true).unwrap().alpha < 0.3);
         // (the pulse ends well before the chip; the history waits less than both)
         assert!(HOLD_S < PULSE_S && PULSE_S < CHIP_S);
+        // (a notice stays longer: whole for most of it, faded at its end, gone after it)
+        assert_eq!(stretched(0.1, NOTICE_S), 0.1);
+        let held = chip_with(stretched(1.5, NOTICE_S), false).unwrap();
+        assert_eq!((held.alpha, held.scale), (1.0, 1.0));
+        assert!(chip_with(stretched(NOTICE_S - 0.05, NOTICE_S), false).unwrap().alpha < 0.3);
+        assert_eq!(chip_with(stretched(NOTICE_S, NOTICE_S), false), None);
+        assert_eq!(stretched(0.5, CHIP_S), 0.5);
     }
 
     #[test]
