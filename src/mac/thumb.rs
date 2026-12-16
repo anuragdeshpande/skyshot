@@ -123,6 +123,7 @@ fn show_of(img: impl Into<Arc<Image>>, k: f64, label: &str, card: Card, file: Op
     super::toast::close();
     // (said just before, for this card only)
     let from = fly::take_from();
+    let preview_from = fly::take_preview_from();
     let (mx, my) = capture::mouse();
     let Some(screen) = capture::screen_at(mx, my) else { return };
     let s = screen.scale as f32;
@@ -144,9 +145,26 @@ fn show_of(img: impl Into<Arc<Image>>, k: f64, label: &str, card: Card, file: Op
     // (it lands where the card's window really is: macOS puts it on whole points, which may
     // not be where it was asked to be)
     let [wx, wy, _, _] = fly::frame_of(&surface);
-    // (a large area sets off from the pointer: `fly::flight_of`)
-    let path = fly::flight_of(from, (img.w, img.h), (wx, wy), (small.width(), small.height()), screen.scale, fly::reduced(), Some((mx, my)));
-    let flying = path.and_then(|p| Fly::new(p, thumb::Sprite::new(full, small.width(), clear), screen.scale));
+    let (path, sprite_src) = if let Some(pfrom) = preview_from {
+        let p = fly::flight_direct(pfrom, (wx, wy), (small.width(), small.height()), screen.scale, fly::reduced());
+        let src = if full.height() as f32 > full.width() as f32 * 1.6 {
+            let aspect = (pfrom[3] / pfrom[2].max(1.0)) as f32;
+            let ch = ((full.width() as f32 * aspect).round() as u32).clamp(1, full.height());
+            let mut sub = Pixmap::new(full.width(), ch);
+            if let Some(sub_pm) = sub.as_mut() {
+                let bytes = (full.width() * ch * 4) as usize;
+                sub_pm.data_mut().copy_from_slice(&full.data()[..bytes]);
+            }
+            sub.unwrap_or(full)
+        } else {
+            full
+        };
+        (p, src)
+    } else {
+        // (a large area sets off from the pointer: `fly::flight_of`)
+        (fly::flight_of(from, (img.w, img.h), (wx, wy), (small.width(), small.height()), screen.scale, fly::reduced(), Some((mx, my))), full)
+    };
+    let flying = path.and_then(|p| Fly::new(p, thumb::Sprite::new(sprite_src, small.width(), clear), screen.scale));
     let grown = if flying.is_some() { 0.0 } else { 1.0 };
     let mut t = Thumb { surface, img, clear, k, small, bd, view: View { label: label.into(), hover: None }, s, x, y, start: Instant::now(), card, file, press: None, gesture: None, dx: 0.0, track: (Instant::now(), 0.0, 0.0), settle: None, hidden: false, enter: None, fly: flying, grown, pulse: None, from: None, slide_in: None, lit: crate::ui::pin::Lit::still(true, None), easing: false };
     t.render();

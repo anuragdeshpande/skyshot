@@ -10,7 +10,7 @@
 
 use crate::draw::*;
 use crate::text::{self, Font};
-use crate::ui::stitch::{clear_leaving_side, paint_sides, row_bands, settled, shift_checked, shift_sure, still_bottom, still_sides, Moved, BANDS};
+use crate::ui::stitch::{clear_leaving_side, paint_sides, row_bands, settled, settled_fuzzy, shift_checked, shift_fuzzy, shift_sure, still_bottom, still_bottom_fuzzy, still_sides, Moved, BANDS};
 use std::collections::HashMap;
 use tiny_skia::PixmapMut;
 
@@ -168,13 +168,31 @@ impl Joiner {
         }
         let bands = row_bands(&cur, self.w, self.h);
         // (the first time the page moves shows how much of the bottom stands still)
-        let bottom = if self.started { self.bottom } else { self.bottom.max(still_bottom(&self.prev_bands, &bands).min(self.h / 3)) };
+        let mut bottom = if self.started { self.bottom } else { self.bottom.max(still_bottom(&self.prev_bands, &bands).min(self.h / 3)) };
         // (the automatic capture only ever moves on, by about as far as it asked the page to;
         // and on a page that repeats, a guess that fits is not yet the distance: `Unsure`)
-        let moved = if self.by_hand {
+        let exact = if self.by_hand {
             shift_sure(&self.prev_bands, &bands, bottom)
         } else {
             shift_checked(&self.prev_bands, &bands, bottom, near.unwrap_or(0))
+        };
+        let moved = match exact {
+            Moved::Nowhere => {
+                if settled_fuzzy(&self.prev, &cur, self.w) {
+                    self.lost = false;
+                    return Step::Same;
+                }
+                if !self.started {
+                    bottom = self.bottom.max(still_bottom_fuzzy(&self.prev, &cur, self.w, self.h).min(self.h / 3));
+                }
+                let fuzzy = shift_fuzzy(&self.prev, &cur, self.w, self.h, bottom);
+                if !self.by_hand && matches!(fuzzy, Moved::Back(_)) {
+                    Moved::Nowhere
+                } else {
+                    fuzzy
+                }
+            }
+            m => m,
         };
         let (d, back) = match moved {
             Moved::On(d) => (d, false),
@@ -281,6 +299,60 @@ impl Joiner {
         self.out.extend_from_slice(&self.prev[content * self.row..]);
         let h = self.out.len() / self.row;
         (self.out, h)
+    }
+
+    /// Downsamples the stitched image so far (including the pinned bottom edge) into a
+    /// compact BGRX preview `(pw, ph, px)` of width `target_w` and at most `max_h` rows.
+    /// Once taller than `max_h`, anchors to the newest bottom rows at crisp `target_w`.
+    pub fn render_preview(&self, target_w: usize, max_h: usize) -> Option<(usize, usize, Vec<u8>)> {
+        if self.w == 0 || target_w == 0 || max_h == 0 || self.row == 0 {
+            return None;
+        }
+        let out_rows = self.out.len() / self.row;
+        let total_h = out_rows + self.bottom;
+        if total_h == 0 {
+            return None;
+        }
+        let scale = target_w as f64 / self.w as f64;
+        let full_scaled_h = ((total_h as f64 * scale).round() as usize).max(1);
+        let (src_start, src_span, out_h) = if full_scaled_h <= max_h {
+            (0usize, total_h, full_scaled_h)
+        } else {
+            let span = ((max_h as f64 / scale).round() as usize).clamp(1, total_h);
+            (total_h - span, span, max_h)
+        };
+        let row_slice = |sy: usize| -> &[u8] {
+            if sy < out_rows {
+                &self.out[sy * self.row..(sy + 1) * self.row]
+            } else {
+                let by = self.h - self.bottom + (sy - out_rows);
+                &self.prev[by * self.row..(by + 1) * self.row]
+            }
+        };
+        let mut px = vec![0u8; target_w * out_h * 4];
+        for dy in 0..out_h {
+            let y0 = src_start + (dy * src_span) / out_h;
+            let y1 = (src_start + ((dy + 1) * src_span) / out_h).max(y0 + 1).min(total_h);
+            let ym = (y0 + y1) / 2;
+            let r0 = row_slice(y0);
+            let rm = row_slice(ym);
+            let dst = &mut px[dy * target_w * 4..(dy + 1) * target_w * 4];
+            for dx in 0..target_w {
+                let x0 = (dx * self.w) / target_w;
+                let x1 = (((dx + 1) * self.w) / target_w).max(x0 + 1).min(self.w);
+                let xm = (x0 + x1) / 2;
+                let p0 = &r0[x0 * 4..x0 * 4 + 4];
+                let p1 = &r0[xm * 4..xm * 4 + 4];
+                let p2 = &rm[x0 * 4..x0 * 4 + 4];
+                let p3 = &rm[xm * 4..xm * 4 + 4];
+                let di = dx * 4;
+                for c in 0..3 {
+                    dst[di + c] = ((p0[c] as u16 + p1[c] as u16 + p2[c] as u16 + p3[c] as u16 + 2) >> 2) as u8;
+                }
+                dst[di + 3] = 255;
+            }
+        }
+        Some((target_w, out_h, px))
     }
 }
 
@@ -457,6 +529,8 @@ pub trait Rig {
     /// A picture was joined; `still`: the page had not moved. (A control that has to leave
     /// the screen for every look comes back here, while the page rests.)
     fn rest(&mut self, _still: bool) {}
+    /// Called with the updated `Joiner` after initial capture and whenever new rows are added.
+    fn preview(&mut self, _join: &Joiner) {}
 }
 
 /// How scrolling by hand came out.
@@ -505,6 +579,7 @@ pub fn session(rig: &mut impl Rig, w: usize, h: usize, scale: f32, max_rows: usi
     }
     let Some(first) = rig.grab().filter(|px| px.len() == w * h * 4) else { return Outcome::Failed };
     let mut join = Joiner::new(first, w, h, scale, max_rows, true);
+    rig.preview(&join);
     rig.tell(Says::Height(join.height()));
     let (mut blind, mut fault) = (0, false);
     loop {
@@ -521,6 +596,9 @@ pub fn session(rig: &mut impl Rig, w: usize, h: usize, scale: f32, max_rows: usi
             Some(px) => {
                 blind = 0;
                 let step = join.push(px, None);
+                if matches!(step, Step::Added(_)) {
+                    rig.preview(&join);
+                }
                 rig.tell(if join.full() {
                     Says::Full
                 } else if join.lost() {
@@ -957,6 +1035,120 @@ pub fn render_interactive(buf: &mut [u8], lw: i32, lh: i32, s: f32, says: Says, 
         let done_ink = if hover == PillHover::Done { lit_ink(false) } else { ink() };
         text::draw(buf, lw, lh, dx.round() as i32, (o + PH * s / 2.0).round() as i32 - dh / 2, "Done", Font::Strong, done_ink, 255, s);
     }
+}
+
+/// Outer margin of the live side stitched preview window (for its drop shadow).
+pub const PREVIEW_W: f32 = 196.0;
+pub const PREVIEW_M: f32 = 14.0;
+pub const PREVIEW_PAD: f32 = 8.0;
+
+/// Draws the persistent capture boundary around the chosen rectangle `(pad, pad, aw, ah)`
+/// so the user always sees what area is being recorded while scrolling.
+pub fn render_frame(buf: &mut [u8], lw: i32, lh: i32, pad: i32, aw: i32, ah: i32, s: f32) {
+    buf.fill(0);
+    let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
+    let bw = (2.0 * s).round().max(2.0);
+    let halo = (1.0 * s).round().max(1.0);
+    let (ox, oy, fw, fh) = (pad as f32 - bw - halo, pad as f32 - bw - halo, aw as f32 + 2.0 * (bw + halo), ah as f32 + 2.0 * (bw + halo));
+    stroke_rrect(&mut pm, ox, oy, fw, fh, 3.0 * s, halo, 0x000000, 110);
+    let (bx, by, bw_w, bw_h) = (pad as f32 - bw, pad as f32 - bw, aw as f32 + 2.0 * bw, ah as f32 + 2.0 * bw);
+    fill_rect(&mut pm, bx, by, bw_w, bw, ACCENT, 240);
+    fill_rect(&mut pm, bx, by + bw_h - bw, bw_w, bw, ACCENT, 240);
+    fill_rect(&mut pm, bx, by + bw, bw, bw_h - 2.0 * bw, ACCENT, 240);
+    fill_rect(&mut pm, bx + bw_w - bw, by + bw, bw, bw_h - 2.0 * bw, ACCENT, 240);
+    let rim = (1.0 * s).round().max(1.0);
+    stroke_rrect(&mut pm, pad as f32 - rim * 0.5, pad as f32 - rim * 0.5, aw as f32 + rim, ah as f32 + rim, 2.0 * s, rim, 0xffffff, 180);
+}
+
+/// Positions the side preview panel (`pw` x `ph` points) right beside the captured rectangle
+/// `(l, t, r, b)` inside screen bounds `m`, falling back left or inset on full-width areas.
+pub fn place_preview(area: (i32, i32, i32, i32), m: (i32, i32, i32, i32), pw: i32, ph: i32) -> (i32, i32) {
+    let (l, t, r, _) = area;
+    let gap = 12;
+    let y = t.clamp(m.1, (m.3 - ph).max(m.1));
+    if r + gap + pw <= m.2 {
+        (r + gap, y)
+    } else if l - gap - pw >= m.0 {
+        (l - gap - pw, y)
+    } else {
+        ((m.2 - pw - 8).max(m.0), y)
+    }
+}
+
+/// Renders the live stitched preview card into premultiplied BGRA `buf` (`lw` x `lh`), returning
+/// the rendered image bounds `[x, y, w, h]` in window-local design units for fly-out targeting.
+pub fn render_preview_panel(buf: &mut [u8], lw: i32, lh: i32, s: f32, img: Option<(usize, usize, &[u8])>, total_rows: usize) -> [f32; 4] {
+    buf.fill(0);
+    let card_w = lw as f32 / s - 2.0 * PREVIEW_M;
+    let card_h = lh as f32 / s - 2.0 * PREVIEW_M;
+    let o = (PREVIEW_M * s).round();
+    let rad = 12.0 * s;
+    {
+        let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else {
+            return [PREVIEW_M + PREVIEW_PAD, PREVIEW_M + PREVIEW_PAD, 10.0, 10.0];
+        };
+        for i in (1..=8).rev() {
+            let g = i as f32 * 1.5 * s;
+            let f = 1.0 - i as f32 / 9.0;
+            fill_rrect(&mut pm, o - g, o - g + 3.0 * s, card_w * s + 2.0 * g, card_h * s + 2.0 * g, rad + g, 0x000000, (14.0 * f * f).round().max(1.0) as u8);
+        }
+        fill_rrect(&mut pm, o, o, card_w * s, card_h * s, rad, glass_rgb(), 238);
+        stroke_rrect(&mut pm, o, o, card_w * s, card_h * s, rad, 1.0, layer(), la(42));
+    }
+
+    let inner_x = o + PREVIEW_PAD * s;
+    let inner_y = o + PREVIEW_PAD * s;
+    let inner_w = ((card_w - 2.0 * PREVIEW_PAD) * s).max(1.0);
+    let mut drawn = [PREVIEW_M + PREVIEW_PAD, PREVIEW_M + PREVIEW_PAD, (card_w - 2.0 * PREVIEW_PAD).max(1.0), (card_h - 2.0 * PREVIEW_PAD).max(1.0)];
+
+    if let Some((iw, ih, px)) = img {
+        if iw > 0 && ih > 0 && px.len() >= iw * ih * 4 {
+            let max_dh = ((card_h - 2.0 * PREVIEW_PAD) * s).round() as usize;
+            let (dw, dh) = (inner_w.round().max(1.0) as usize, ih.min(max_dh.max(1)));
+            let x0 = inner_x.round() as i32;
+            let y0 = inner_y.round() as i32;
+            let irad = 6.0 * s;
+            let copy_w = dw.min(iw);
+            for y in 0..dh {
+                let py = y0 + y as i32;
+                if py < 0 || py >= lh {
+                    continue;
+                }
+                for x in 0..copy_w {
+                    let px_x = x0 + x as i32;
+                    if px_x < 0 || px_x >= lw {
+                        continue;
+                    }
+                    // Soft rounded-corner coverage at 6pt radius.
+                    let cx = if (x as f32) < irad { irad - x as f32 } else if (x as f32) > copy_w as f32 - irad { x as f32 - (copy_w as f32 - irad) } else { 0.0 };
+                    let cy = if (y as f32) < irad { irad - y as f32 } else if (y as f32) > dh as f32 - irad { y as f32 - (dh as f32 - irad) } else { 0.0 };
+                    if cx > 0.0 && cy > 0.0 && cx * cx + cy * cy > irad * irad {
+                        continue;
+                    }
+                    let si = (y * iw + x) * 4;
+                    let di = (py as usize * lw as usize + px_x as usize) * 4;
+                    buf[di..di + 4].copy_from_slice(&px[si..si + 4]);
+                }
+            }
+            if let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) {
+                stroke_rrect(&mut pm, x0 as f32 - 0.5, y0 as f32 - 0.5, copy_w as f32 + 1.0, dh as f32 + 1.0, irad, 1.0, layer(), la(45));
+                // Subtle bottom-left height badge.
+                let label = if total_rows >= 1000 { format!("{} {:03} px", total_rows / 1000, total_rows % 1000) } else { format!("{total_rows} px") };
+                let (tw, th) = text::measure(&label, Font::Small, s);
+                let pw_b = tw as f32 + 12.0 * s;
+                let ph_b = th as f32 + 6.0 * s;
+                let bx = (x0 as f32 + 6.0 * s).round();
+                let by = ((y0 + dh as i32) as f32 - ph_b - 6.0 * s).round().max(y0 as f32 + 4.0 * s);
+                fill_rrect(&mut pm, bx, by, pw_b, ph_b, ph_b / 2.0, 0x000000, 165);
+                let tx = (bx + 6.0 * s).round() as i32;
+                let ty = (by + 3.0 * s).round() as i32;
+                drop(pm);
+                text::draw(buf, lw, lh, tx, ty, &label, Font::Small, 0xffffff, 240, s);
+            }
+            drawn = [x0 as f32 / s, y0 as f32 / s, copy_w as f32 / s, dh as f32 / s];
+        }
+    }
+    drawn
 }
 
 /// How the control comes in, `t` seconds after it was shown: how much of it shows (0 to 255)
@@ -2039,5 +2231,36 @@ mod tests {
             render_interactive(&mut buf, lw, lh, s, Says::Height(3240), PillHover::Cancel);
             assert!(buf.iter().any(|&b| b != 0));
         }
+    }
+
+    #[test]
+    fn joiner_render_preview_scales_and_anchors_to_bottom_when_tall() {
+        let (w, h) = (400, 200);
+        let first = page(w, h);
+        let mut join = Joiner::new(first.clone(), w, h, 1.0, 5000, true);
+        let (pw, ph, px) = join.render_preview(100, 300).expect("initial preview");
+        assert_eq!((pw, ph), (100, 50));
+        assert_eq!(px.len(), pw * ph * 4);
+
+        // Append several strips so scaled height > 80 px and verify preview caps cleanly at 80 px.
+        let mut full = first;
+        for step in 1..=6 {
+            let extra = page(w, h + step * 80);
+            let slice = extra[step * 80 * w * 4..(step * 80 + h) * w * 4].to_vec();
+            assert_eq!(join.push(slice, None), Step::Added(80));
+            full = extra;
+        }
+        let _ = full;
+        let (pw2, ph2, px2) = join.render_preview(100, 80).expect("capped preview");
+        assert_eq!((pw2, ph2), (100, 80));
+        assert_eq!(px2.len(), pw2 * ph2 * 4);
+    }
+
+    #[test]
+    fn place_preview_prefers_right_then_left_then_inset() {
+        let m = (0, 0, 1440, 900);
+        assert_eq!(place_preview((100, 120, 600, 700), m, 224, 500), (612, 120));
+        assert_eq!(place_preview((800, 120, 1400, 700), m, 224, 500), (564, 120));
+        assert_eq!(place_preview((20, 50, 1420, 850), m, 224, 500), (1208, 50));
     }
 }

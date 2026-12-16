@@ -18,6 +18,8 @@ thread_local! {
     /// Where on the screen (points) the picture of the next card was taken, and when that was
     /// said.
     static FROM: Cell<Option<(Instant, [f64; 4])>> = const { Cell::new(None) };
+    /// Where the live stitched side preview showed (points) just before clicking Done.
+    static PREVIEW_FROM: Cell<Option<(Instant, [f64; 4])>> = const { Cell::new(None) };
     /// For the live test: each frame of the last flight (ms into it, the window's frame and the
     /// picture in it, in points from the top left of the main screen, and how much shows).
     static FLOWN: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
@@ -42,6 +44,29 @@ pub fn fly_from(area: [f64; 4]) {
 /// What `fly_from` said for this card, taken (it is for one card only).
 pub fn take_from() -> Option<[f64; 4]> {
     FROM.with(|f| f.take()).filter(|(said, _)| said.elapsed().as_secs() < 3).map(|(_, r)| r)
+}
+
+/// Sets the screen origin `[x, y, w, h]` (points) of the live stitched preview card so the
+/// final preview card glides smoothly from it into its corner resting spot.
+pub fn fly_from_preview(area: [f64; 4]) {
+    PREVIEW_FROM.with(|f| f.set(Some((Instant::now(), area))));
+}
+
+/// Takes and clears any pending stitched-preview flight origin.
+pub fn take_preview_from() -> Option<[f64; 4]> {
+    PREVIEW_FROM.with(|f| f.take()).filter(|(said, _)| said.elapsed().as_secs() < 3).map(|(_, r)| r)
+}
+
+/// Direct flight between an on-screen preview box `area` (points) and the corner card's
+/// image slot (`win` points + `small` pixels), without aspect-ratio rejection for tall pages.
+pub fn flight_direct(area: [f64; 4], win: (f64, f64), small: (u32, u32), k: f64, reduced: bool) -> Option<Flight> {
+    if reduced || area[2] < 4.0 || area[3] < 4.0 || small.0 < 4 || small.1 < 4 {
+        return None;
+    }
+    let (sx, sy) = thumb::slot(small.0, small.1, k as f32);
+    let to = [(win.0 * k).round() as f32 + sx as f32, (win.1 * k).round() as f32 + sy as f32, small.0 as f32, small.1 as f32];
+    let from = [(area[0] * k) as f32, (area[1] * k) as f32, (area[2] * k) as f32, (area[3] * k) as f32];
+    Some(Flight { from, to })
 }
 
 /// Whether the picture flies at all: not with Reduce motion (nor with the test's own switch

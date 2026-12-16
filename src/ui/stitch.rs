@@ -412,6 +412,296 @@ pub fn clear_leaving_side(still: &[u8], cur: &[u8], added: &mut [u8], w: usize, 
     }
 }
 
+/// How many rows at the bottom of two pictures are almost identical (tolerating 1–2 LSB
+/// dithering everywhere across the row without diluting localized strip changes), used as
+/// fallback when exact `still_bottom` finds nothing.
+pub fn still_bottom_fuzzy(a: &[u8], b: &[u8], w: usize, h: usize) -> usize {
+    if w == 0 || h == 0 || a.len() < w * h * 4 || b.len() < w * h * 4 {
+        return 0;
+    }
+    let row = w * 4;
+    let step = (w / 160).max(1);
+    (0..h)
+        .rev()
+        .take_while(|&y| row_near(&a[y * row..(y + 1) * row], &b[y * row..(y + 1) * row], step))
+        .count()
+}
+
+#[derive(Clone, Copy)]
+struct BandStat {
+    mean: [u8; 3],
+    edge: u16,
+}
+
+impl BandStat {
+    fn diff(self, other: Self) -> (u16, u16) {
+        let dr = self.mean[0].abs_diff(other.mean[0]) as u16;
+        let dg = self.mean[1].abs_diff(other.mean[1]) as u16;
+        let db = self.mean[2].abs_diff(other.mean[2]) as u16;
+        let rgb = dr.max(dg).max(db);
+        let edge = self.edge.abs_diff(other.edge);
+        (rgb, edge)
+    }
+}
+
+fn band_stats(px: &[u8], w: usize, h: usize) -> Vec<[BandStat; BANDS]> {
+    let bw = (w / BANDS).max(1);
+    let stride = w * 4;
+    let mut out = Vec::with_capacity(h);
+    for y in 0..h {
+        let row = &px[y * stride..(y + 1) * stride];
+        let mut row_stats = [BandStat { mean: [0; 3], edge: 0 }; BANDS];
+        for (i, slot) in row_stats.iter_mut().enumerate() {
+            let (x0, x1) = ((i * bw).min(w), ((i + 1) * bw).min(w));
+            let (mut s0, mut s1, mut s2, mut se, mut cnt) = (0u32, 0u32, 0u32, 0u32, 0u32);
+            let mut prev_luma: Option<i32> = None;
+            for x in (x0..x1).step_by(2) {
+                let p = &row[x * 4..x * 4 + 4];
+                s0 += p[0] as u32;
+                s1 += p[1] as u32;
+                s2 += p[2] as u32;
+                let luma = (p[0] as i32 + p[1] as i32 * 2 + p[2] as i32) >> 2;
+                if let Some(pl) = prev_luma {
+                    se += luma.abs_diff(pl);
+                }
+                prev_luma = Some(luma);
+                cnt += 1;
+            }
+            if cnt > 0 {
+                *slot = BandStat {
+                    mean: [(s0 / cnt) as u8, (s1 / cnt) as u8, (s2 / cnt) as u8],
+                    edge: (se / cnt.max(1)).min(u16::MAX as u32) as u16,
+                };
+            }
+        }
+        out.push(row_stats);
+    }
+    out
+}
+
+/// Fallback noise-tolerant matcher for captures affected by display dithering or subtle
+/// translucency shimmer where exact byte hashing returns `Moved::Nowhere`.
+pub fn shift_fuzzy(prev: &[u8], cur: &[u8], w: usize, h: usize, bottom: usize) -> Moved {
+    let stride = w * 4;
+    if w < BANDS || h < 32 || prev.len() < stride * h || cur.len() < stride * h {
+        return Moved::Nowhere;
+    }
+    let eff_h = h.saturating_sub(bottom);
+    if eff_h < 24 {
+        return Moved::Nowhere;
+    }
+    let y0 = eff_h / 8;
+    let top = eff_h.saturating_sub(y0 + 16);
+    if top <= 1 {
+        return Moved::Nowhere;
+    }
+
+    let sa = band_stats(prev, w, eff_h);
+    let sb = band_stats(cur, w, eff_h);
+
+    let mut moving = [false; BANDS];
+    let mut n_moving = 0usize;
+    for (i, m) in moving.iter_mut().enumerate() {
+        let changed = (y0..eff_h)
+            .filter(|&y| {
+                let (rgb, edge) = sa[y][i].diff(sb[y][i]);
+                rgb > 5 || edge > 4
+            })
+            .count();
+        *m = changed * 6 >= (eff_h - y0);
+        n_moving += *m as usize;
+    }
+    if n_moving == 0 {
+        return Moved::Nowhere;
+    }
+
+    let bands_near = |ra: &[BandStat; BANDS], rb: &[BandStat; BANDS]| -> bool {
+        let hits = (0..BANDS)
+            .filter(|&i| {
+                if !moving[i] {
+                    return false;
+                }
+                let (rgb, edge) = ra[i].diff(rb[i]);
+                rgb <= 12 && edge <= 10
+            })
+            .count();
+        hits * 5 >= n_moving * 3
+    };
+    let row_active = |stats: &[[BandStat; BANDS]], y: usize| -> bool {
+        y > 0
+            && (0..BANDS).any(|i| {
+                if !moving[i] {
+                    return false;
+                }
+                let (rgb, edge) = stats[y][i].diff(stats[y - 1][i]);
+                rgb > 5 || edge > 4
+            })
+    };
+
+    let active_a: Vec<bool> = (0..eff_h).map(|y| row_active(&sa, y)).collect();
+    let active_b: Vec<bool> = (0..eff_h).map(|y| row_active(&sb, y)).collect();
+    let bw = (w / BANDS).max(1);
+
+    struct Coarse {
+        s: isize,
+        band_mae: f32,
+    }
+    let mut coarse: Vec<Coarse> = Vec::new();
+
+    for back in [false, true] {
+        let (st_a, st_b, act_b) = if back { (&sb, &sa, &active_a) } else { (&sa, &sb, &active_b) };
+        let saying: Vec<usize> = (y0.max(1)..eff_h).filter(|&y| act_b[y]).collect();
+        for d in 1..top {
+            let total = eff_h - d - y0;
+            if total < 16 {
+                continue;
+            }
+            let n = total.min(24);
+            let near = (0..n)
+                .filter(|&i| {
+                    let y = y0 + i * total / n;
+                    bands_near(&st_b[y], &st_a[y + d])
+                })
+                .count();
+            if near * 2 < n {
+                continue;
+            }
+            let said = saying.partition_point(|&y| y < eff_h - d);
+            if said < 6 {
+                continue;
+            }
+            let sn = said.min(24);
+            let s_near = (0..sn).filter(|&i| bands_near(&st_b[saying[i * said / sn]], &st_a[saying[i * said / sn] + d])).count();
+            if s_near * 2 < sn {
+                continue;
+            }
+
+            let mut err_sum = 0u64;
+            let mut cnt = 0u64;
+            let step_y = (total / 48).max(1);
+            for y in (y0..eff_h - d).step_by(step_y) {
+                for i in (0..BANDS).filter(|&i| moving[i]) {
+                    let (rgb, _) = st_b[y][i].diff(st_a[y + d][i]);
+                    err_sum += rgb as u64;
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                coarse.push(Coarse {
+                    s: if back { -(d as isize) } else { d as isize },
+                    band_mae: err_sum as f32 / cnt as f32,
+                });
+            }
+        }
+    }
+
+    if coarse.is_empty() {
+        return Moved::Nowhere;
+    }
+    coarse.sort_by(|x, y| x.band_mae.total_cmp(&y.band_mae));
+    coarse.truncate(16);
+
+    #[derive(Clone, Copy)]
+    struct Verified {
+        s: isize,
+        mae: f32,
+    }
+    let mut verified: Vec<Verified> = Vec::new();
+    for cand in coarse {
+        let back = cand.s < 0;
+        let d = cand.s.unsigned_abs();
+        let (pa, pb, act_b) = if back { (cur, prev, &active_a) } else { (prev, cur, &active_b) };
+        let saying: Vec<usize> = (y0.max(1)..eff_h - d).filter(|&y| act_b[y]).collect();
+        if saying.len() < 4 {
+            continue;
+        }
+        let step_s = (saying.len() / 48).max(1);
+        let step_x = ((n_moving * bw) / 48).clamp(2, 6);
+        let (mut ok_px, mut tot_px, mut detail_ok, mut detail_tot, mut err_sum) = (0usize, 0usize, 0usize, 0usize, 0u64);
+
+        let total = eff_h - d - y0;
+        let step_u = (total / 24).max(1);
+        for y in (y0..eff_h - d).step_by(step_u) {
+            let rb = &pb[y * stride..];
+            let ra = &pa[(y + d) * stride..];
+            for band in (0..BANDS).filter(|&i| moving[i]) {
+                let (x0, x1) = ((band * bw).min(w), ((band + 1) * bw).min(w));
+                for x in (x0..x1).step_by(step_x) {
+                    let o = x * 4;
+                    let m = rb[o].abs_diff(ra[o]).max(rb[o + 1].abs_diff(ra[o + 1])).max(rb[o + 2].abs_diff(ra[o + 2]));
+                    tot_px += 1;
+                    ok_px += (m <= 14) as usize;
+                    err_sum += m as u64;
+                }
+            }
+        }
+        for &y in saying.iter().step_by(step_s) {
+            let rb = &pb[y * stride..];
+            let ra = &pa[(y + d) * stride..];
+            for band in (0..BANDS).filter(|&i| moving[i]) {
+                let (x0, x1) = ((band * bw).min(w), ((band + 1) * bw).min(w));
+                for x in (x0..x1).step_by(step_x) {
+                    let o = x * 4;
+                    let m = rb[o].abs_diff(ra[o]).max(rb[o + 1].abs_diff(ra[o + 1])).max(rb[o + 2].abs_diff(ra[o + 2]));
+                    detail_tot += 1;
+                    detail_ok += (m <= 14) as usize;
+                    err_sum += m as u64;
+                }
+            }
+        }
+
+        let px_count = tot_px + detail_tot;
+        if px_count == 0 || tot_px == 0 || detail_tot == 0 {
+            continue;
+        }
+        let match_ratio = ok_px as f32 / tot_px as f32;
+        let detail_ratio = detail_ok as f32 / detail_tot as f32;
+        let mae = err_sum as f32 / px_count as f32;
+        if match_ratio >= 0.80 && detail_ratio >= 0.72 && mae <= 6.5 {
+            verified.push(Verified { s: cand.s, mae });
+        }
+    }
+
+    let Some(&best) = verified.iter().min_by(|x, y| x.mae.total_cmp(&y.mae)) else {
+        return Moved::Nowhere;
+    };
+    let unambiguous = verified.iter().all(|o| (o.s - best.s).abs() <= 3 || o.mae >= best.mae + 1.8 || o.mae >= best.mae * 1.45);
+    if !unambiguous {
+        return Moved::Unsure;
+    }
+    if best.s < 0 {
+        Moved::Back((-best.s) as usize)
+    } else {
+        Moved::On(best.s as usize)
+    }
+}
+
+/// Whether two pixel rows differ by more than 1-LSB display dithering across the row
+/// (requires >= 98% of sampled pixels to be within 1 step).
+fn row_near(a: &[u8], b: &[u8], step: usize) -> bool {
+    let mut tot = 0usize;
+    let mut ok = 0usize;
+    for (p, q) in a.chunks_exact(4).zip(b.chunks_exact(4)).step_by(step) {
+        let m = p[0].abs_diff(q[0]).max(p[1].abs_diff(q[1])).max(p[2].abs_diff(q[2]));
+        tot += 1;
+        ok += (m <= 1) as usize;
+    }
+    tot > 0 && ok * 50 >= tot * 49
+}
+
+/// Noise-tolerant stationary check used only after exact hash matching returns `Nowhere`
+/// (handles macOS display dithering / subtle translucency shimmer without losing 1-LSB
+/// precision on crisp frames).
+pub fn settled_fuzzy(a: &[u8], b: &[u8], w: usize) -> bool {
+    let row = w * 4;
+    if w == 0 || a.len() != b.len() {
+        return false;
+    }
+    let rows = a.len() / row;
+    let step = (w / 160).max(1);
+    a.chunks_exact(row).zip(b.chunks_exact(row)).filter(|(p, q)| p != q && !row_near(p, q, step)).count() * 50 <= rows
+}
+
 /// Whether two pictures are the same but for a few rows (a blinking caret, a spinner).
 pub fn settled(a: &[u8], b: &[u8], w: usize) -> bool {
     let row = w * 4;
@@ -542,6 +832,58 @@ mod tests {
         for (from, to) in [(0, 13), (560, 600), (300, 520), (100, 600)] {
             assert_eq!(shift_sure(&at(from), &at(to), 48), Moved::On(to - from), "{from} to {to}");
         }
+    }
+
+    #[test]
+    fn shift_fuzzy_matches_with_dithering_and_vibrancy_noise() {
+        let (w, rows, h) = (960, 2000, 720);
+        let page = lines(w, rows);
+        let add_screen_noise = |slice: &[u8]| -> Vec<u8> {
+            let mut out = slice.to_vec();
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * w + x) * 4;
+                    let d = (((x * 13 + y * 29) % 7) as i16) - 3; // screen-locked +/- 3 LSB dithering
+                    for c in 0..3 {
+                        out[i + c] = (out[i + c] as i16 + d).clamp(0, 255) as u8;
+                    }
+                }
+            }
+            out
+        };
+        for (from, to) in [(100, 185), (420, 620), (80, 400)] {
+            let a = &page[from * w * 4..(from + h) * w * 4];
+            let b = add_screen_noise(&page[to * w * 4..(to + h) * w * 4]);
+            assert_eq!(shift_sure(&row_bands(a, w, h), &row_bands(&b, w, h), 48), Moved::Nowhere);
+            assert_eq!(shift_fuzzy(a, &b, w, h, 48), Moved::On(to - from), "fuzzy forward {from}->{to}");
+            assert_eq!(shift_fuzzy(&b, a, w, h, 48), Moved::Back(to - from), "fuzzy back {to}->{from}");
+        }
+    }
+
+    #[test]
+    fn shift_fuzzy_rejects_non_overlapping_jumps() {
+        let (w, rows, h) = (960, 3200, 720);
+        let page = lines(w, rows);
+        for (from, to) in [(0, 900), (200, 1200), (1400, 300)] {
+            let a = &page[from * w * 4..(from + h) * w * 4];
+            let b = &page[to * w * 4..(to + h) * w * 4];
+            let got = shift_fuzzy(a, b, w, h, 48);
+            assert!(matches!(got, Moved::Nowhere | Moved::Unsure), "jump {from}->{to}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn settled_tolerates_minor_dithering_noise() {
+        let (w, h) = (400, 300);
+        let a = lines(w, h + 100)[..w * h * 4].to_vec();
+        let mut b = a.clone();
+        for p in b.chunks_exact_mut(4).step_by(3) {
+            p[0] = p[0].saturating_sub(1);
+            p[1] = p[1].saturating_add(1);
+        }
+        assert!(settled_fuzzy(&a, &b, w));
+        let scrolled = &lines(w, h + 100)[40 * w * 4..(40 + h) * w * 4];
+        assert!(!settled_fuzzy(&a, scrolled, w));
     }
 }
 
