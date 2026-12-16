@@ -751,9 +751,41 @@ pub fn full_save() {
     }
 }
 
+const HOTKEY_SCROLL_ESC: u32 = 100;
+
+thread_local! {
+    static SCROLL_ESC_HK: Cell<Ref> = const { Cell::new(std::ptr::null()) };
+}
+
+/// Registers a temporary permission-free Carbon `Esc` hotkey while scrolling capture runs.
+pub fn register_scroll_esc() {
+    unregister_scroll_esc();
+    let mut out: Ref = std::ptr::null();
+    let id = EventHotKeyID { signature: u32::from_be_bytes(*b"Skys"), id: HOTKEY_SCROLL_ESC };
+    let err = unsafe { RegisterEventHotKey(53, 0, id, GetApplicationEventTarget(), 0, &mut out) };
+    if err == 0 && !out.is_null() {
+        SCROLL_ESC_HK.with(|cell| cell.set(out));
+    }
+}
+
+/// Unregisters the temporary Carbon `Esc` hotkey used during scrolling capture.
+pub fn unregister_scroll_esc() {
+    let hk = SCROLL_ESC_HK.with(|cell| cell.replace(std::ptr::null()));
+    if !hk.is_null() {
+        unsafe {
+            UnregisterEventHotKey(hk);
+        }
+    }
+}
+
 /// One of the global shortcuts was pressed: its id is its place in `config::hotkeys` plus one
 /// (`ui::panel::ACT_*`).
 fn hotkey(id: u32) {
+    if id == HOTKEY_SCROLL_ESC {
+        scroll::request_stop();
+        byhand::cancel_from_key();
+        return;
+    }
     // While recording, any of the hotkeys stops it.
     if rec::active() {
         rec::stop();

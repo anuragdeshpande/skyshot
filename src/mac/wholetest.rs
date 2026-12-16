@@ -428,10 +428,6 @@ fn control(when: &str) {
 /// back, scrolls on, and ends it with Done.
 fn by_hand() {
     let Some(((x, y, w, h), k, ph)) = PAGE.with(|p| p.borrow().as_ref().map(|pg| (pg.area, pg.k, pg.h))) else { return finish() };
-    if !unsafe { AXIsProcessTrusted() } {
-        super::log("whole page test: by hand skipped: it needs the Accessibility permission (its taps)");
-        return finish();
-    }
     AT.store(0, Ordering::SeqCst);
     super::later(0.3, move || {
         super::byhand::start(x, y, w, h, k);

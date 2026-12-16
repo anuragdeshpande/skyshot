@@ -62,7 +62,7 @@ static PROBING: AtomicBool = AtomicBool::new(false);
 /// Accessibility. The third place is then unused.)
 fn here() -> [bool; 3] {
     #[cfg(not(feature = "appstore"))]
-    return [capture::allowed(), unsafe { AXIsProcessTrusted() }, super::clip::access() == super::clip::Access::Allowed];
+    return [capture::allowed(), unsafe { CGPreflightPostEventAccess() || AXIsProcessTrusted() }, super::clip::access() == super::clip::Access::Allowed];
     #[cfg(feature = "appstore")]
     return [capture::allowed(), super::clip::access() == super::clip::Access::Allowed, true];
 }
@@ -469,7 +469,9 @@ fn open_access(i: usize) {
             "Privacy_ScreenCapture"
         }
         Some("Accessibility") => {
-            super::ask_accessibility();
+            unsafe {
+                CGRequestPostEventAccess();
+            }
             "Privacy_Accessibility"
         }
         _ => "Privacy_Pasteboard",

@@ -77,7 +77,7 @@ pub fn pages() -> &'static [Page] {
 #[cfg(not(feature = "appstore"))]
 pub const ACCESS: &[(&str, &str, bool)] = &[
     ("Screen Recording", "Needed: without it nothing can be captured", true),
-    ("Accessibility", "For Whole page captures", false),
+    ("Accessibility", "Optional: for auto-scroll & click-to-paste", false),
     ("Paste from Other Apps", "For sharing what you copy with your computers", false),
 ];
 #[cfg(feature = "appstore")]

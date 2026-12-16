@@ -715,6 +715,18 @@ pub const PW: f32 = 214.0;
 pub use crate::ui::recpill::{PH, PM};
 /// The Done button: from where to where along the control, and how high.
 const DONE: (f32, f32, f32) = (PW - 62.0, PW - 6.0, 28.0);
+/// Interactive macOS capsule dimensions (adds a compact Cancel button beside Done so
+/// manual scrolling works with Screen Recording permission alone, no global event taps).
+pub const PW_INTERACTIVE: f32 = 248.0;
+const DONE_I: (f32, f32, f32) = (PW_INTERACTIVE - 94.0, PW_INTERACTIVE - 38.0, 28.0);
+const CANCEL_I: (f32, f32, f32) = (PW_INTERACTIVE - 34.0, PW_INTERACTIVE - 6.0, 28.0);
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PillHover {
+    None,
+    Done,
+    Cancel,
+}
 /// How long the control takes to come in (s); with less motion it is there at once.
 pub const ARRIVE: f32 = 0.18;
 
@@ -737,6 +749,11 @@ pub enum Spot {
 /// The size of the control's window at this scaling (the capsule and its shadow).
 pub fn size(s: f32) -> (i32, i32) {
     (((PW + 2.0 * PM) * s).round() as i32, ((PH + 2.0 * PM) * s).round() as i32)
+}
+
+/// The size of the interactive macOS control (with Done + Cancel).
+pub fn size_interactive(s: f32) -> (i32, i32) {
+    (((PW_INTERACTIVE + 2.0 * PM) * s).round() as i32, ((PH + 2.0 * PM) * s).round() as i32)
 }
 
 /// Where the control's window (`ww` by `wh`) goes: just under the area (l, t, r, b), else
@@ -779,6 +796,22 @@ pub fn on_done(px: i32, py: i32, s: f32) -> bool {
     let o = (PM * s).round();
     let (x, y) = ((px as f32 - o) / s, (py as f32 - o) / s);
     x >= DONE.0 && x < DONE.1 && (y - PH / 2.0).abs() <= DONE.2 / 2.0
+}
+
+/// Hit-tests the interactive macOS capsule (`Done` or `Cancel`).
+pub fn hit_interactive(px: i32, py: i32, s: f32) -> PillHover {
+    let o = (PM * s).round();
+    let (x, y) = ((px as f32 - o) / s, (py as f32 - o) / s);
+    if (y - PH / 2.0).abs() > DONE_I.2 / 2.0 {
+        return PillHover::None;
+    }
+    if x >= DONE_I.0 && x < DONE_I.1 {
+        PillHover::Done
+    } else if x >= CANCEL_I.0 && x < CANCEL_I.1 {
+        PillHover::Cancel
+    } else {
+        PillHover::None
+    }
 }
 
 /// What the control says.
@@ -886,6 +919,44 @@ pub fn leave(t: f32, reduced: bool) -> Option<u8> {
         return None;
     }
     Some(((1.0 - crate::ui::anim::ease_out(t / LEAVE)) * 255.0).round() as u8)
+}
+
+/// Interactive macOS capsule with `Done` and `×` (`Cancel`) buttons.
+pub fn render_interactive(buf: &mut [u8], lw: i32, lh: i32, s: f32, says: Says, hover: PillHover) {
+    let label = words(says);
+    let saving = says == Says::Saving;
+    buf.fill(0);
+    let o = (PM * s).round();
+    let u = |v: f32| o + v * s;
+    {
+        let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
+        crate::ui::recpill::capsule(&mut pm, o, PW_INTERACTIVE, s);
+        if !saving {
+            draw_icon(&mut pm, Icon::Scroll, u(22.0), u(PH / 2.0), 18.0 * s, ink());
+            let (dx, dy, dw, dh) = (u(DONE_I.0), u((PH - DONE_I.2) / 2.0), (DONE_I.1 - DONE_I.0) * s, DONE_I.2 * s);
+            fill_rrect(&mut pm, dx, dy, dw, dh, dh / 2.0, layer(), la(32));
+            if hover == PillHover::Done {
+                hover_tile(&mut pm, dx, dy, dw, dh, dh / 2.0, 1.0, false, true, s);
+            }
+            let (cx, cy, cw, ch) = (u(CANCEL_I.0), u((PH - CANCEL_I.2) / 2.0), (CANCEL_I.1 - CANCEL_I.0) * s, CANCEL_I.2 * s);
+            fill_rrect(&mut pm, cx, cy, cw, ch, ch / 2.0, layer(), la(22));
+            if hover == PillHover::Cancel {
+                hover_tile(&mut pm, cx, cy, cw, ch, ch / 2.0, 1.0, true, true, s);
+            }
+            let cancel_ink = if hover == PillHover::Cancel { lit_ink(true) } else { soft() };
+            draw_icon(&mut pm, Icon::Close, u((CANCEL_I.0 + CANCEL_I.1) / 2.0), u(PH / 2.0), 14.0 * s, cancel_ink);
+        }
+    }
+    let (tw, th) = text::measure(&label, Font::Strong, s);
+    let mid = (o + PH * s / 2.0).round() as i32 - th / 2;
+    let tx = if saving { o + (PW_INTERACTIVE * s - tw as f32) / 2.0 } else { u(38.0) };
+    text::draw(buf, lw, lh, tx.round() as i32, mid, &label, Font::Strong, ink(), 255, s);
+    if !saving {
+        let (dw, dh) = text::measure("Done", Font::Strong, s);
+        let dx = u((DONE_I.0 + DONE_I.1) / 2.0) - dw as f32 / 2.0;
+        let done_ink = if hover == PillHover::Done { lit_ink(false) } else { ink() };
+        text::draw(buf, lw, lh, dx.round() as i32, (o + PH * s / 2.0).round() as i32 - dh / 2, "Done", Font::Strong, done_ink, 255, s);
+    }
 }
 
 /// How the control comes in, `t` seconds after it was shown: how much of it shows (0 to 255)
@@ -1953,5 +2024,20 @@ mod tests {
         let mut j = Joiner::new(pa.px.clone(), w, h, scale, 60_000, false);
         eprintln!("replay: as the automatic capture joins it: {:?}", j.push(pb.px.clone(), Some(near)));
     }
-}
 
+    #[test]
+    fn interactive_control_hits_done_and_cancel_cleanly() {
+        for s in [1.0f32, 2.0] {
+            let (lw, lh) = size_interactive(s);
+            let o = (PM * s).round();
+            let done_mid = ((o + (DONE_I.0 + DONE_I.1) / 2.0 * s) as i32, (o + PH / 2.0 * s) as i32);
+            let cancel_mid = ((o + (CANCEL_I.0 + CANCEL_I.1) / 2.0 * s) as i32, (o + PH / 2.0 * s) as i32);
+            assert_eq!(hit_interactive(done_mid.0, done_mid.1, s), PillHover::Done);
+            assert_eq!(hit_interactive(cancel_mid.0, cancel_mid.1, s), PillHover::Cancel);
+            assert_eq!(hit_interactive((o + 30.0 * s) as i32, done_mid.1, s), PillHover::None);
+            let mut buf = vec![0u8; (lw * lh * 4) as usize];
+            render_interactive(&mut buf, lw, lh, s, Says::Height(3240), PillHover::Cancel);
+            assert!(buf.iter().any(|&b| b != 0));
+        }
+    }
+}
