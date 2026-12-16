@@ -39,6 +39,8 @@ pub(super) static CUT: AtomicBool = AtomicBool::new(false);
 pub(super) static PART: AtomicBool = AtomicBool::new(false);
 /// Whether the user stopped the last capture (Esc, a click, or the mouse moved).
 pub(super) static STOPPED: AtomicBool = AtomicBool::new(false);
+/// Set by the temporary Carbon `Esc` hotkey while auto-scroll is active.
+static USER_STOP_REQ: AtomicBool = AtomicBool::new(false);
 /// The most picture the capture holds, whatever the height: as on Windows.
 pub(super) const MAX_BYTES: usize = 600_000_000;
 
@@ -46,28 +48,35 @@ pub fn active() -> bool {
     ACTIVE.load(Ordering::SeqCst)
 }
 
-/// Whether Skyshot may post and watch the mouse and the keys (Accessibility); when not,
-/// macOS is asked, and the user is told where to allow it.
+/// Signals an active auto-scroll capture to stop cleanly (from permission-free Carbon `Esc`).
+pub fn request_stop() {
+    if active() {
+        USER_STOP_REQ.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Checks whether Skyshot has the minimal Post Event permission needed to synthesize scroll
+/// wheel events for automatic scrolling. Requests lazily on demand and recommends `By hand`
+/// (which requires Screen Recording only) if declined.
 pub(super) fn trusted_or_ask() -> bool {
-    if unsafe { AXIsProcessTrusted() } {
+    if unsafe { CGPreflightPostEventAccess() || AXIsProcessTrusted() } {
         return true;
     }
-    // (macOS shows where to allow it)
-    unsafe {
-        let key = kAXTrustedCheckOptionPrompt as *const objc2::runtime::AnyObject;
-        let yes: objc2::rc::Retained<objc2::runtime::AnyObject> = objc2::msg_send![objc2::class!(NSNumber), numberWithBool: true];
-        let opts: objc2::rc::Retained<objc2::runtime::AnyObject> = objc2::msg_send![objc2::class!(NSDictionary), dictionaryWithObject: &*yes, forKey: key];
-        AXIsProcessTrustedWithOptions(objc2::rc::Retained::as_ptr(&opts) as Ref);
+    let granted = unsafe { CGRequestPostEventAccess() };
+    if granted {
+        return true;
     }
-    // (macOS only puts its question once: after that the settings page is opened here)
     let _ = std::process::Command::new("open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility").spawn();
-    crate::notify("Skyshot needs permission", "Allow it under Accessibility to scroll pages");
+    crate::notify(
+        "Auto-scroll needs Post Event permission",
+        "Allow Skyshot under Accessibility, or use Whole page > By hand (no extra permission needed).",
+    );
     false
 }
 
 /// Clears what the last capture left, before the next one begins.
 pub(super) fn reset() {
-    for flag in [&CUT, &PART, &STOPPED] {
+    for flag in [&CUT, &PART, &STOPPED, &USER_STOP_REQ] {
         flag.store(false, Ordering::SeqCst);
     }
 }
@@ -85,8 +94,9 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, scale: f64) {
         return;
     }
     reset();
+    super::register_scroll_esc();
     output::PNG_SCALE.store((scale * 100.0).round() as u32, Ordering::Relaxed);
-    crate::notify("Scrolling down the page", "Move the mouse, click or press Esc to stop here.");
+    crate::notify("Scrolling down the page", "Move the mouse or press Esc to stop here.");
     std::thread::spawn(move || {
         let t0 = std::time::Instant::now();
         let mut wheel = Wheel { middle: (x + w / 2.0, y + h / 2.0), lens: Lens::new(x, y, w, h), first: None, scale: 1.0 };
@@ -127,6 +137,7 @@ pub fn finished(ptr: usize) {
         // (not one of ours: a stray call)
         return;
     }
+    super::unregister_scroll_esc();
     let done = (ptr != 0).then(|| unsafe { *Box::from_raw(ptr as *mut Done) });
     // (scrolled by hand: its control and its watch on the mouse and the keys go first)
     if super::byhand::close() {
@@ -294,16 +305,12 @@ fn park(x: f64, y: f64) {
     }
 }
 
-/// Whether the user wants it to stop: Esc, a mouse button, or the pointer moved away from where
-/// the capture put it (the middle of the area, in points) by more than `ui::stitch::STOP_MOVE`
-/// points (a small twitch of the hand does not stop it).
+/// Whether the user wants it to stop: Esc (via permission-free Carbon hotkey) or moving the
+/// pointer away from `(cx, cy)` by more than `ui::stitch::STOP_MOVE` points.
+/// Avoids `CGEventSourceKeyState` / `CGEventSourceButtonState` global input polling.
 fn user_stops(cx: f64, cy: f64) -> Option<&'static str> {
-    if esc_down() {
+    if USER_STOP_REQ.load(Ordering::SeqCst) {
         return Some("Esc");
-    }
-    // (the combined state of every source: what the user's own mouse does counts)
-    if (0..3).any(|b| unsafe { CGEventSourceButtonState(0, b) }) {
-        return Some("a click");
     }
     let (mx, my) = super::capture::mouse();
     let far = crate::ui::stitch::STOP_MOVE as f64;
@@ -311,10 +318,6 @@ fn user_stops(cx: f64, cy: f64) -> Option<&'static str> {
         return Some("the mouse moved");
     }
     None
-}
-
-fn esc_down() -> bool {
-    unsafe { CGEventSourceKeyState(0, 53) }
 }
 
 /// How many points the wheel is turned for so many notches (down the page; up when negative).

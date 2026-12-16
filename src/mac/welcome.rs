@@ -58,7 +58,11 @@ static PROBING: AtomicBool = AtomicBool::new(false);
 
 /// What this running copy sees of each permission.
 fn here() -> [bool; 3] {
-    [capture::allowed(), unsafe { AXIsProcessTrusted() }, super::clip::access() == super::clip::Access::Allowed]
+    [
+        capture::allowed(),
+        unsafe { CGPreflightPostEventAccess() || AXIsProcessTrusted() },
+        super::clip::access() == super::clip::Access::Allowed,
+    ]
 }
 
 /// The permissions as the step shows them: given and counting, given but waiting for a
@@ -459,7 +463,9 @@ fn open_access(i: usize) {
             "Privacy_ScreenCapture"
         }
         1 => {
-            super::ask_accessibility();
+            unsafe {
+                CGRequestPostEventAccess();
+            }
             "Privacy_Accessibility"
         }
         _ => "Privacy_Pasteboard",

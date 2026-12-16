@@ -73,7 +73,7 @@ pub fn pages() -> &'static [Page] {
 /// The permission rows (Mac): name, what it is for, whether Skyshot works without it.
 pub const ACCESS: [(&str, &str, bool); 3] = [
     ("Screen Recording", "Needed: without it nothing can be captured", true),
-    ("Accessibility", "For Whole page captures", false),
+    ("Accessibility", "Optional: for auto-scroll & click-to-paste", false),
     ("Paste from Other Apps", "For sharing what you copy with your computers", false),
 ];
 
