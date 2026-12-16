@@ -2047,6 +2047,7 @@ impl Host {
                         VK_UP => Key::Up,
                         VK_DOWN => Key::Down,
                         VK_DELETE => Key::Delete,
+                        VK_SPACE => Key::Space,
                         k @ 0x41..=0x5A => Key::Letter(k as u8),
                         _ => Key::Other,
                     };

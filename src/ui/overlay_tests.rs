@@ -8886,3 +8886,84 @@ fn calm_band_strip() {
     }
     set_film_time(None);
 }
+
+
+#[test]
+fn single_key_tool_shortcuts_select_and_toggle_tools_like_macshot() {
+    let mut o = ov();
+    // Each tool/variant shortcut activates the matching tool and variant.
+    let cases = [
+        (Key::Letter(b'A'), Tool::Arrow, Some(0)),
+        (Key::Letter(b'L'), Tool::Arrow, Some(2)),
+        (Key::Letter(b'R'), Tool::Shape, Some(0)),
+        (Key::Letter(b'O'), Tool::Shape, Some(1)),
+        (Key::Letter(b'P'), Tool::Pen, Some(0)),
+        (Key::Letter(b'M'), Tool::Pen, Some(1)),
+        (Key::Letter(b'T'), Tool::Text, None),
+        (Key::Letter(b'N'), Tool::Step, Some(0)),
+        (Key::Letter(b'B'), Tool::Hide, None),
+        (Key::Letter(b'H'), Tool::Focus, Some(0)),
+    ];
+    for (k, want_tool, want_var) in cases {
+        assert_eq!(o.key_down(k, false, false), Action::None);
+        assert_eq!(o.tool, want_tool, "key pressed for {want_tool:?}");
+        if let Some(v) = want_var {
+            assert_eq!(o.vars[want_tool.idx()], v, "variant for {want_tool:?}");
+        }
+        // Pressing the exact same key again toggles back to Tool::None.
+        assert_eq!(o.key_down(k, false, false), Action::None);
+        assert_eq!(o.tool, Tool::None);
+    }
+
+    // V and Space deselect the active tool.
+    o.key_down(Key::Letter(b'R'), false, false);
+    assert_eq!(o.tool, Tool::Shape);
+    o.key_down(Key::Letter(b'V'), false, false);
+    assert_eq!(o.tool, Tool::None);
+
+    o.key_down(Key::Letter(b'P'), false, false);
+    assert_eq!(o.tool, Tool::Pen);
+    o.key_down(Key::Space, false, false);
+    assert_eq!(o.tool, Tool::None);
+
+    // I toggles eyedropper on and off.
+    o.key_down(Key::Letter(b'I'), false, false);
+    assert!(o.dropper);
+    o.key_down(Key::Letter(b'I'), false, false);
+    assert!(!o.dropper);
+}
+
+#[test]
+fn tool_shortcuts_do_not_hijack_typing_or_preselection_guides() {
+    // Before selection: guides color-copy C still works and tool shortcuts do not activate.
+    let mut o = overlay_at(1.0);
+    o.mouse_move(100, 100);
+    assert_eq!(o.key_down(Key::Letter(b'R'), false, false), Action::None);
+    assert_eq!(o.tool, Tool::None);
+    if o.guides() {
+        assert_eq!(o.key_down(Key::Letter(b'C'), false, false), Action::CopyColor);
+    }
+
+    // While typing in a text mark: unmodified letters and Space must not switch tools.
+    let mut o = ov();
+    o.key_down(Key::Letter(b'T'), false, false);
+    assert_eq!(o.tool, Tool::Text);
+    o.typing = Some((300, 300, "hello".into()));
+    o.key_down(Key::Letter(b'R'), false, false);
+    o.key_down(Key::Space, false, false);
+    assert_eq!(o.tool, Tool::Text);
+    o.type_char(' ' as u32);
+    o.type_char('r' as u32);
+    assert_eq!(o.typing.as_ref().map(|t| t.2.as_str()), Some("hello r"));
+}
+
+#[test]
+fn tool_shortcut_closes_open_ring_and_activates_tool() {
+    let mut o = overlay_at(1.0);
+    o.ring_kind = Some(radial::Kind::One);
+    select(&mut o, SEL);
+    assert!(o.ring.is_some());
+    o.key_down(Key::Letter(b'B'), false, false);
+    assert!(o.ring.is_none());
+    assert_eq!(o.tool, Tool::Hide);
+}

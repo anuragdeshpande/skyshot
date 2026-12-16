@@ -2743,7 +2743,13 @@ impl Overlay {
                 (n.into(), s.into())
             }
             Some(Slot::Tool(k)) => {
-                let (n, s) = tool_words(Tool::ALL[k]);
+                let tool = Tool::ALL[k];
+                let (n, s) = tool_words(tool);
+                if r.look.keys {
+                    if let Some(key) = tool.shortcut(self.vars[tool.idx()]) {
+                        return (n.into(), key.into());
+                    }
+                }
                 (n.into(), s.into())
             }
             Some(Slot::Opt(j)) => {
@@ -2758,7 +2764,17 @@ impl Overlay {
                     return o.segs.get(j).map(|s| secs_words(cmd, s.0)).unwrap_or_default();
                 }
                 match o.segs.get(j) {
-                    Some(seg) => opt_words(o.tool, o.style, seg.0, self.width),
+                    Some(seg) => {
+                        let (n, mut s) = opt_words(o.tool, o.style, seg.0, self.width);
+                        if r.look.keys {
+                            if let Btn::Var(v) = seg.0 {
+                                if let Some(key) = o.tool.shortcut(v) {
+                                    s = key.into();
+                                }
+                            }
+                        }
+                        (n, s)
+                    }
                     None => (String::new(), String::new()),
                 }
             }

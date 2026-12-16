@@ -426,6 +426,7 @@ impl Host {
             126 => Key::Up,
             // (on a Mac the key that deletes is the backspace key)
             51 | 117 => Key::Delete,
+            49 => Key::Space,
             _ => match k.plain.chars().next().map(|c| c.to_ascii_uppercase()) {
                 Some(c) if c.is_ascii_uppercase() => Key::Letter(c as u8),
                 _ => Key::Other,
