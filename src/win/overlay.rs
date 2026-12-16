@@ -1778,6 +1778,8 @@ fn perform(hwnd: HWND, act: Action) {
             // nothing, and can be tried again)
             // (the same picture is the thumbnail's that says it was copied: a see-through one
             // is copied from where it is, and then goes to the card)
+            // (the card shares the picture with the history's packing, no copy of it is made)
+            let img = std::sync::Arc::new(img);
             let (copied, card) = if clear {
                 let ok = copy_clear(&img);
                 (ok, notify.then_some(img))
@@ -1795,7 +1797,7 @@ fn perform(hwnd: HWND, act: Action) {
                 crate::sound::play(crate::sound::Sound::Shutter);
                 super::thumb::fly_from(from.0, from.1, from.2, from.3);
                 match card {
-                    Some(img) if clear => super::thumb::show_clear("Copied", img),
+                    Some(img) if clear => super::thumb::show_clear("Copied", std::sync::Arc::unwrap_or_clone(img)),
                     Some(img) => crate::shot_done("Copied", img),
                     None => {}
                 }
@@ -1886,7 +1888,9 @@ struct Made {
 
 /// Puts a picture on the clipboard; and, when that worked, into the clipboard history and out
 /// to the other computers when sharing is on (packed on a thread of its own).
-pub fn copy_out(img: output::Image) -> bool {
+/// (`img` may be shared with the card that shows it: packed from the same picture, not a copy.)
+pub fn copy_out(img: impl Into<std::sync::Arc<output::Image>>) -> bool {
+    let img = img.into();
     if !output::copy_to_clipboard(crate::tray_hwnd(), &img) {
         return false;
     }

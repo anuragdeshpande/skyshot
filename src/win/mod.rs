@@ -552,7 +552,7 @@ pub fn open_history() {
 
 /// A capture was made and copied or saved: its thumbnail in the corner (see thumb.rs), when
 /// the notes are on.
-pub fn shot_done(label: &str, img: output::Image) {
+pub fn shot_done(label: &str, img: impl Into<std::sync::Arc<output::Image>>) {
     quick::done(label, img);
 }
 
