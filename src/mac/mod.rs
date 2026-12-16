@@ -535,7 +535,7 @@ fn target() -> Option<Retained<Target>> {
 /// Sends an event of a window to the part of Skyshot the window belongs to.
 pub fn dispatch(kind: Kind, ev: Ev) {
     match kind {
-        Kind::Overlay => overlay::event(ev),
+        Kind::Overlay(i) => overlay::event(i, ev),
         Kind::Panel => flyout::event(ev),
         Kind::Note => toast::event(ev),
         Kind::Pill | Kind::Frame => rec::event(kind, ev),
