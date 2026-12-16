@@ -17,6 +17,7 @@ use crate::ui::hand::{self, End, Need, Outcome, PillHover, Says, Spot};
 use objc2::msg_send;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How it is to end: 0 while it runs, 1 done, 2 cancelled (Esc / ×).
@@ -35,9 +36,31 @@ const OWNER_MS: u64 = 3000;
 /// window server shows the change with its next frame or two.
 const CLEAR_MS: u64 = 250;
 
-/// The interactive control beside the area, on the main thread.
+/// Live preview snapshot shared from the background capture thread to the main thread.
+struct PreviewSnap {
+    w: usize,
+    h: usize,
+    px: Vec<u8>,
+    total_rows: usize,
+}
+
+struct PreviewShare {
+    ver: AtomicU64,
+    snap: Mutex<Option<PreviewSnap>>,
+    target_w: usize,
+    max_h: usize,
+}
+
+/// The interactive control beside the area, plus the persistent capture frame and live side
+/// preview window on the main thread.
 struct Hand {
     pane: Surface,
+    frame: Option<Surface>,
+    preview: Option<Surface>,
+    pv_pos: (f64, f64),
+    pv_rect: [f64; 4],
+    pv_share: Arc<PreviewShare>,
+    pv_ver: u64,
     /// Where the control stands (points, from the top-left of the main screen) and its size.
     pos: (f64, f64),
     size: (f64, f64),
@@ -89,6 +112,12 @@ struct Parts {
     area: (f64, f64, f64, f64),
     scale: f64,
     pane: Option<Surface>,
+    frame: Option<Surface>,
+    preview: Option<Surface>,
+    pv_pos: (f64, f64),
+    pv_size: (f64, f64),
+    pv_rect: [f64; 4],
+    pv_share: Option<Arc<PreviewShare>>,
     pos: (f64, f64),
     size: (f64, f64),
     spot: Spot,
@@ -101,6 +130,7 @@ impl hand::Setup for Parts {
             Need::Window => {
                 let (x, y, w, h) = self.area;
                 let Some(screen) = capture::screen_at(x + w / 2.0, y + h / 2.0) else { return false };
+                self.scale = screen.scale;
                 let (ww, wh) = hand::size_interactive(1.0);
                 let (ww, wh) = (ww as f64, wh as f64);
                 let Some(pane) = Surface::new_styled(Kind::Hand, x, y + h, ww, wh, self.scale, LEVEL_FLOAT, false, false, NONACTIVATING) else { return false };
@@ -114,7 +144,35 @@ impl hand::Setup for Parts {
                 let r = |v: f64| v.round() as i32;
                 let (px, py, spot) = hand::place((r(x), r(y), r(x + w), r(y + h)), (r(m.0), r(m.1), r(m.2), r(m.3)), ww as i32, wh as i32, left_out);
                 (self.pos, self.size, self.spot) = ((px as f64, py as f64), (ww, wh), spot);
+
+                // Persistent border around the capture area (stays locked while user scrolls).
+                let pad = 4.0;
+                let frame = Surface::new_styled(Kind::HandFrame, x - pad, y - pad, w + 2.0 * pad, h + 2.0 * pad, self.scale, LEVEL_FLOAT, false, false, NONACTIVATING).inspect(|f| {
+                    f.click_through();
+                    f.hide_from_capture();
+                    capture::keep_out(f.number() as u32, true);
+                });
+
+                // Live stitched preview window positioned cleanly beside the capture rectangle.
+                let (vx, vy, vw, vh) = screen.visible;
+                let pv_w = (hand::PREVIEW_W + 2.0 * hand::PREVIEW_M) as f64;
+                let pv_h = (h + 2.0 * (hand::PREVIEW_M + hand::PREVIEW_PAD) as f64).clamp(220.0, (vh - 40.0).max(220.0));
+                let (pvx, pvy) = hand::place_preview((r(x), r(y), r(x + w), r(y + h)), (r(vx), r(vy), r(vx + vw), r(vy + vh)), pv_w as i32, pv_h as i32);
+                let preview = Surface::new_styled(Kind::HandPreview, pvx as f64, pvy as f64, pv_w, pv_h, self.scale, LEVEL_FLOAT, false, false, NONACTIVATING).inspect(|p| {
+                    p.click_through();
+                    p.hide_from_capture();
+                    capture::keep_out(p.number() as u32, true);
+                });
+                self.pv_pos = (pvx as f64, pvy as f64);
+                self.pv_size = (pv_w, pv_h);
+                self.pv_rect = [x, y, w, h];
+                let target_w = ((hand::PREVIEW_W - 2.0 * hand::PREVIEW_PAD) as f64 * self.scale).round().max(16.0) as usize;
+                let max_h = ((pv_h - 2.0 * (hand::PREVIEW_M + hand::PREVIEW_PAD) as f64) * self.scale).round().max(16.0) as usize;
+                self.pv_share = Some(Arc::new(PreviewShare { ver: AtomicU64::new(0), snap: Mutex::new(None), target_w, max_h }));
+
                 self.pane = Some(pane);
+                self.frame = frame;
+                self.preview = preview;
                 true
             }
             Need::Surface => {
@@ -127,6 +185,25 @@ impl hand::Setup for Parts {
                 pane.set_alpha(alpha);
                 pane.show(false);
                 pane.invalidate(None);
+
+                if let Some(frame) = self.frame.as_mut() {
+                    let (_, _, w, h) = self.area;
+                    let (flw, flh) = (frame.w, frame.h);
+                    hand::render_frame(&mut frame.buf, flw, flh, (4.0 * s).round() as i32, (w * s).round() as i32, (h * s).round() as i32, s as f32);
+                    frame.set_alpha(alpha);
+                    frame.show(false);
+                    frame.invalidate(None);
+                }
+                if let Some(preview) = self.preview.as_mut() {
+                    let (plw, plh) = (preview.w, preview.h);
+                    let ph = (self.area.3 * s).round() as usize;
+                    let drawn = hand::render_preview_panel(&mut preview.buf, plw, plh, s as f32, None, ph);
+                    self.pv_rect = [self.pv_pos.0 + drawn[0] as f64, self.pv_pos.1 + drawn[1] as f64, drawn[2] as f64, drawn[3] as f64];
+                    preview.set_alpha(alpha);
+                    preview.show(false);
+                    preview.invalidate(None);
+                }
+
                 self.since = Instant::now();
                 true
             }
@@ -143,8 +220,8 @@ impl hand::Setup for Parts {
     fn free(&mut self, need: Need) {
         match need {
             Need::Window => {
-                if let Some(pane) = self.pane.take() {
-                    pane.close();
+                for s in [self.pane.take(), self.frame.take(), self.preview.take()].into_iter().flatten() {
+                    s.close();
                 }
             }
             Need::Timer => super::stop_timer(super::Timer::Hand),
@@ -156,6 +233,9 @@ impl hand::Setup for Parts {
 impl Start for Parts {
     fn launch(&mut self) {
         let Some(pane) = self.pane.take() else { return };
+        let frame = self.frame.take();
+        let preview = self.preview.take();
+        let pv_share = self.pv_share.take().unwrap_or_else(|| Arc::new(PreviewShare { ver: AtomicU64::new(0), snap: Mutex::new(None), target_w: 180, max_h: 400 }));
         let (x, y, w, h) = self.area;
         let scale = self.scale;
         let (pw, ph) = ((w * scale).round() as usize, (h * scale).round() as usize);
@@ -165,6 +245,12 @@ impl Start for Parts {
         let reduced = super::settings::reduce_motion();
         let hand = Hand {
             pane,
+            frame,
+            preview,
+            pv_pos: self.pv_pos,
+            pv_rect: self.pv_rect,
+            pv_share: pv_share.clone(),
+            pv_ver: 0,
             pos: self.pos,
             size: self.size,
             spot: self.spot,
@@ -181,7 +267,7 @@ impl Start for Parts {
         std::thread::spawn(move || {
             let t0 = Instant::now();
             let max_rows = ((MAX_HEIGHT * scale) as usize).min(MAX_BYTES / (pw * 4).max(1));
-            let mut rig = Live { lens: Lens::new(x, y, w, h), began: Instant::now() };
+            let mut rig = Live { lens: Lens::new(x, y, w, h), began: Instant::now(), pv: pv_share };
             let done = match hand::session(&mut rig, pw, ph, scale as f32, max_rows) {
                 Outcome::Page { px, rows, part, cut } => {
                     CUT.store(cut, Ordering::SeqCst);
@@ -225,8 +311,23 @@ pub fn start(x: f64, y: f64, w: f64, h: f64, scale: f64) {
     if !super::ensure_allowed() {
         return;
     }
+    let scale = capture::screen_at(x + w / 2.0, y + h / 2.0).map(|s| s.scale).unwrap_or(scale);
     output::PNG_SCALE.store((scale * 100.0).round() as u32, Ordering::Relaxed);
-    let mut parts = Parts { area: (x, y, w, h), scale, pane: None, pos: (0.0, 0.0), size: (0.0, 0.0), spot: Spot::Below, since: Instant::now() };
+    let mut parts = Parts {
+        area: (x, y, w, h),
+        scale,
+        pane: None,
+        frame: None,
+        preview: None,
+        pv_pos: (0.0, 0.0),
+        pv_size: (0.0, 0.0),
+        pv_rect: [x, y, w, h],
+        pv_share: None,
+        pos: (0.0, 0.0),
+        size: (0.0, 0.0),
+        spot: Spot::Below,
+        since: Instant::now(),
+    };
     if let Some(Err(need)) = start_with(&mut parts) {
         super::log(&format!("scroll by hand: not begun, {} could not be had", ["the window", "its picture", "the clock", "the mouse control", "the key control"][need as usize]));
         crate::sound::play(crate::sound::Sound::Error);
@@ -245,6 +346,7 @@ pub fn cancel_from_key() {
 struct Live {
     lens: Lens,
     began: Instant,
+    pv: Arc<PreviewShare>,
 }
 
 impl hand::Rig for Live {
@@ -295,6 +397,15 @@ impl hand::Rig for Live {
             Ordering::SeqCst,
         );
     }
+
+    fn preview(&mut self, join: &hand::Joiner) {
+        if let Some((w, h, px)) = join.render_preview(self.pv.target_w, self.pv.max_h) {
+            if let Ok(mut g) = self.pv.snap.lock() {
+                *g = Some(PreviewSnap { w, h, px, total_rows: join.height() });
+                self.pv.ver.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
 }
 
 /// Ends scrolling by hand (once); whether this ended it.
@@ -322,7 +433,8 @@ fn current_says(hd: &mut Hand, end: u8) -> Says {
     }
 }
 
-/// One frame of the control (`Timer::Hand`): what it says now, hover state, and arrival motion.
+/// One frame of the control (`Timer::Hand`): what it says now, hover state, arrival motion,
+/// and live stitched side preview updates when new rows are joined.
 pub fn frame() {
     HAND.with(|c| {
         let Ok(mut g) = c.try_borrow_mut() else { return };
@@ -331,7 +443,24 @@ pub fn frame() {
         let end = HAND_END.load(Ordering::SeqCst);
         if end == 2 {
             hd.pane.set_alpha(0);
+            if let Some(f) = &hd.frame {
+                f.set_alpha(0);
+            }
+            if let Some(p) = &hd.preview {
+                p.set_alpha(0);
+            }
             return;
+        }
+        let ver = hd.pv_share.ver.load(Ordering::Acquire);
+        if ver != hd.pv_ver {
+            let snap = hd.pv_share.snap.lock().ok().and_then(|mut g| g.take());
+            hd.pv_ver = ver;
+            if let (Some(sn), Some(preview)) = (snap, hd.preview.as_mut()) {
+                let (plw, plh) = (preview.w, preview.h);
+                let drawn = hand::render_preview_panel(&mut preview.buf, plw, plh, hd.scale as f32, Some((sn.w, sn.h, &sn.px)), sn.total_rows);
+                preview.invalidate(None);
+                hd.pv_rect = [hd.pv_pos.0 + drawn[0] as f64, hd.pv_pos.1 + drawn[1] as f64, drawn[2] as f64, drawn[3] as f64];
+            }
         }
         let says = current_says(hd, end);
         let hover = if end == 0 { hd.hover } else { PillHover::None };
@@ -349,44 +478,65 @@ pub fn frame() {
             let ((x, y), (w, h)) = (hd.pos, hd.size);
             hd.pane.resize(x, y + dy, w, h);
             hd.pane.set_alpha(alpha);
+            if let Some(f) = &hd.frame {
+                f.set_alpha(alpha);
+            }
+            if let Some(p) = &hd.preview {
+                p.set_alpha(alpha);
+            }
         }
     });
 }
 
-/// Events on the interactive `By hand` capsule (`Done` and `Cancel` buttons).
-pub fn event(ev: Ev) {
+/// Events on the interactive `By hand` capsule (`Done` and `Cancel` buttons), border frame,
+/// or live stitched preview window.
+pub fn event(kind: Kind, ev: Ev) {
     HAND.with(|c| {
         let Ok(mut g) = c.try_borrow_mut() else { return };
         let Some(hd) = g.as_mut() else { return };
-        match ev {
-            Ev::Draw(dirty) => hd.pane.blit(dirty),
-            Ev::MouseMove(x, y) => {
-                let next = if HAND_END.load(Ordering::SeqCst) == 0 {
-                    hand::hit_interactive(x, y, hd.scale as f32)
-                } else {
-                    PillHover::None
-                };
-                if next != hd.hover {
-                    hd.hover = next;
-                    let says = current_says(hd, HAND_END.load(Ordering::SeqCst));
-                    hd.drawn = Some((says, next));
-                    let (lw, lh) = (hd.pane.w, hd.pane.h);
-                    hand::render_interactive(&mut hd.pane.buf, lw, lh, hd.scale as f32, says, next);
-                    hd.pane.invalidate(None);
+        match kind {
+            Kind::HandFrame => {
+                if let Ev::Draw(dirty) = ev {
+                    if let Some(f) = &hd.frame {
+                        f.blit(dirty);
+                    }
                 }
             }
-            Ev::Exited => {
-                if hd.hover != PillHover::None {
-                    hd.hover = PillHover::None;
-                    let says = current_says(hd, HAND_END.load(Ordering::SeqCst));
-                    hd.drawn = Some((says, PillHover::None));
-                    let (lw, lh) = (hd.pane.w, hd.pane.h);
-                    hand::render_interactive(&mut hd.pane.buf, lw, lh, hd.scale as f32, says, PillHover::None);
-                    hd.pane.invalidate(None);
+            Kind::HandPreview => {
+                if let Ev::Draw(dirty) = ev {
+                    if let Some(p) = &hd.preview {
+                        p.blit(dirty);
+                    }
                 }
             }
-            Ev::MouseUp(x, y) if HAND_END.load(Ordering::SeqCst) == 0 => {
-                match hand::hit_interactive(x, y, hd.scale as f32) {
+            _ => match ev {
+                Ev::Draw(dirty) => hd.pane.blit(dirty),
+                Ev::MouseMove(x, y) => {
+                    let next = if HAND_END.load(Ordering::SeqCst) == 0 {
+                        hand::hit_interactive(x, y, hd.scale as f32)
+                    } else {
+                        PillHover::None
+                    };
+                    if next != hd.hover {
+                        hd.hover = next;
+                        let says = current_says(hd, HAND_END.load(Ordering::SeqCst));
+                        hd.drawn = Some((says, next));
+                        let (lw, lh) = (hd.pane.w, hd.pane.h);
+                        hand::render_interactive(&mut hd.pane.buf, lw, lh, hd.scale as f32, says, next);
+                        hd.pane.invalidate(None);
+                    }
+                }
+                Ev::Exited => {
+                    if hd.hover != PillHover::None {
+                        hd.hover = PillHover::None;
+                        let says = current_says(hd, HAND_END.load(Ordering::SeqCst));
+                        hd.drawn = Some((says, PillHover::None));
+                        let (lw, lh) = (hd.pane.w, hd.pane.h);
+                        hand::render_interactive(&mut hd.pane.buf, lw, lh, hd.scale as f32, says, PillHover::None);
+                        hd.pane.invalidate(None);
+                    }
+                }
+                Ev::MouseUp(x, y) if HAND_END.load(Ordering::SeqCst) == 0 => match hand::hit_interactive(x, y, hd.scale as f32) {
                     PillHover::Done => {
                         let _ = hand_end(End::Done);
                     }
@@ -394,21 +544,30 @@ pub fn event(ev: Ev) {
                         let _ = hand_end(End::Cancel);
                     }
                     PillHover::None => {}
-                }
-            }
-            _ => {}
+                },
+                _ => {}
+            },
         }
     });
 }
 
-/// Scrolling by hand is over: the control and temporary Esc hotkey go.
-pub fn close() -> bool {
-    let Some(hd) = HAND.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) else { return false };
+/// Scrolling by hand is over: the control, capture border, side preview, and Esc hotkey go.
+/// Returns `(cancelled, preview_rect_in_points)`.
+pub fn close() -> (bool, Option<[f64; 4]>) {
+    let Some(hd) = HAND.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) else {
+        return (false, None);
+    };
     super::unregister_scroll_esc();
     super::stop_timer(super::Timer::Hand);
+    let pv_rect = hd.preview.as_ref().map(|_| hd.pv_rect);
     hd.pane.close();
-    drop(hd);
-    HAND_END.load(Ordering::SeqCst) == 2
+    if let Some(f) = hd.frame {
+        f.close();
+    }
+    if let Some(p) = hd.preview {
+        p.close();
+    }
+    (HAND_END.load(Ordering::SeqCst) == 2, pv_rect)
 }
 
 /// For the test (wholetest.rs): what the control is, while it runs: its window's sharing type

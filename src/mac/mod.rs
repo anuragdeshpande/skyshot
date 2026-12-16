@@ -510,7 +510,7 @@ pub fn dispatch(kind: Kind, ev: Ev) {
         Kind::Trim => trim::event(ev),
         Kind::Pick => pick::event(ev),
         Kind::Print => print::event(ev),
-        Kind::Hand => byhand::event(ev),
+        Kind::Hand | Kind::HandFrame | Kind::HandPreview => byhand::event(kind, ev),
         Kind::TestPage => wholetest::event(ev),
         Kind::Count(i) => overlay::count_event(i, ev),
     }

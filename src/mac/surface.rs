@@ -41,6 +41,10 @@ pub enum Kind {
     Print,
     /// The control of a whole page scrolled by hand.
     Hand,
+    /// Persistent border highlighting the capture rectangle during manual scrolling.
+    HandFrame,
+    /// Live side stitched preview window shown during manual scrolling.
+    HandPreview,
     /// The test's own page under Whole page (wholetest.rs).
     TestPage,
     /// A countdown's windows while the screen is live (count.rs): 0 its shape, 1 to 4 the thin

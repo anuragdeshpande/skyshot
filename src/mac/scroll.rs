@@ -225,8 +225,9 @@ pub fn finished(ptr: usize) {
     }
     super::unregister_scroll_esc();
     let done = (ptr != 0).then(|| unsafe { *Box::from_raw(ptr as *mut Done) });
-    // (scrolled by hand: its control and its watch on the mouse and the keys go first)
-    if super::byhand::close() {
+    // (scrolled by hand: its control, capture frame, side preview, and hotkey go first)
+    let (cancelled, preview_rect) = super::byhand::close();
+    if cancelled {
         // (Esc: nothing is kept, and nothing is said)
         return;
     }
@@ -285,6 +286,9 @@ pub fn finished(ptr: usize) {
     }
     // (the card in the corner, as after any capture: the page, and what to do with it next)
     if let Some(card) = card {
+        if let Some(rect) = preview_rect {
+            super::fly::fly_from_preview(rect);
+        }
         super::thumb::show(page, scale, card);
     }
 }
