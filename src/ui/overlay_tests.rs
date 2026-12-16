@@ -8967,3 +8967,35 @@ fn tool_shortcut_closes_open_ring_and_activates_tool() {
     assert!(o.ring.is_none());
     assert_eq!(o.tool, Tool::Hide);
 }
+
+#[test]
+fn scroll_explicit_auto_distinguishes_default_from_explicit_auto() {
+    let press = |o: &mut Overlay, btn: Btn| {
+        let p = o.layout().unwrap().items.into_iter().find(|(x, _)| *x == btn).map(|(_, r)| ((r.l + r.r) / 2, (r.t + r.b) / 2)).unwrap();
+        click(o, p.0, p.1)
+    };
+    let mut o = ov();
+    assert!(!o.scroll_explicit_auto);
+    assert_eq!(press(&mut o, Btn::Scroll), Action::Scroll);
+    assert!(!o.scroll_explicit_auto);
+
+    let mut o = ov();
+    assert_eq!(o.key_down(Key::Letter(b'L'), true, false), Action::Scroll);
+    assert!(!o.scroll_explicit_auto);
+
+    let mut o = ov();
+    let p = spot(&o, Btn::Scroll);
+    o.mouse_move(p.0, p.1);
+    o.mouse_move(p.0 + 1, p.1);
+    let q = o.row_layout().unwrap().items.into_iter().find(|(b, _)| *b == Btn::Auto).map(|(_, r)| ((r.l + r.r) / 2, (r.t + r.b) / 2)).unwrap();
+    assert_eq!(click(&mut o, q.0, q.1), Action::Scroll);
+    assert!(o.scroll_explicit_auto);
+
+    let mut o = ov();
+    let p = spot(&o, Btn::Scroll);
+    o.mouse_move(p.0, p.1);
+    o.mouse_move(p.0 + 1, p.1);
+    let q = o.row_layout().unwrap().items.into_iter().find(|(b, _)| *b == Btn::ByHand).map(|(_, r)| ((r.l + r.r) / 2, (r.t + r.b) / 2)).unwrap();
+    assert_eq!(click(&mut o, q.0, q.1), Action::ScrollHand);
+    assert!(!o.scroll_explicit_auto);
+}

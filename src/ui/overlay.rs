@@ -1152,6 +1152,10 @@ pub struct Overlay {
     /// The capture was cancelled and is leaving the screen (`leave`): since when, and the
     /// point along the toolbar it draws back to.
     leaving: Option<(std::time::Instant, f32)>,
+    /// True only when the user explicitly clicked `Auto` under `Whole page`; default
+    /// `Whole page` / `Cmd+L` leaves this false so macOS can use `By hand` without
+    /// triggering System & App Protection Override prompts.
+    pub scroll_explicit_auto: bool,
 }
 
 impl Drop for Overlay {
@@ -1475,6 +1479,7 @@ impl Overlay {
             win_pick: None,
             win_round: Vec::new(),
             leaving: None,
+            scroll_explicit_auto: false,
         }
     }
 
@@ -2297,6 +2302,7 @@ impl Overlay {
         } else if letter(b'R') {
             Action::Record
         } else if letter(b'L') {
+            self.scroll_explicit_auto = false;
             Action::Scroll
         } else if letter(b'G') {
             Action::Gif
@@ -3575,7 +3581,10 @@ impl Overlay {
             Mi::Pin => return Action::Pin,
             Mi::Record => return Action::Record,
             Mi::Gif => return Action::Gif,
-            Mi::Scroll => return Action::Scroll,
+            Mi::Scroll => {
+                self.scroll_explicit_auto = false;
+                return Action::Scroll;
+            }
             Mi::Cancel => return Action::Close,
             Mi::Full if self.frame_locked() => {}
             Mi::Full => {
@@ -4191,7 +4200,10 @@ impl Overlay {
                     }
                 }
             }
-            Btn::Scroll => return Action::Scroll,
+            Btn::Scroll => {
+                self.scroll_explicit_auto = false;
+                return Action::Scroll;
+            }
             // The colour is for what is drawn next, and for the selected mark.
             Btn::Color(i) => {
                 self.set_color(COLORS[i]);
@@ -4252,6 +4264,7 @@ impl Overlay {
             Btn::Auto | Btn::ByHand => {
                 if self.chips_of() == Some(Btn::Scroll) {
                     self.count_use(Btn::Scroll);
+                    self.scroll_explicit_auto = b == Btn::Auto;
                     return if b == Btn::ByHand && BY_HAND { Action::ScrollHand } else { Action::Scroll };
                 }
             }

@@ -375,17 +375,6 @@ pub fn update_done(ok: bool) {
 
 /// Lets go of the single-instance lock, so that the new version can start while this one is
 /// still on its way out.
-/// Asks macOS for Accessibility (for scrolling capture): it puts Skyshot on that settings
-/// page's list, and the first time it shows its own question.
-pub fn ask_accessibility() {
-    unsafe {
-        let key = kAXTrustedCheckOptionPrompt as *const AnyObject;
-        let yes: Retained<AnyObject> = msg_send![class!(NSNumber), numberWithBool: true];
-        let opts: Retained<AnyObject> = msg_send![class!(NSDictionary), dictionaryWithObject: &*yes, forKey: key];
-        AXIsProcessTrustedWithOptions(Retained::as_ptr(&opts) as Ref);
-    }
-}
-
 /// Starts `app` as the copy that carries on (after an update, or a restart for a permission),
 /// and leaves once macOS has taken the request. If it would not start it, this copy stays,
 /// keeps being the one that runs, and says so: false then.

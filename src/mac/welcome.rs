@@ -8,7 +8,6 @@
 //! restart would see.
 
 use super::capture;
-use super::ffi::*;
 use super::flyout;
 use super::surface::{Ev, Kind, Surface, LEVEL_FLOAT};
 use crate::config;
@@ -57,20 +56,19 @@ static PROBED: AtomicU8 = AtomicU8::new(0);
 static PROBING: AtomicBool = AtomicBool::new(false);
 
 /// What this running copy sees of each permission.
-fn here() -> [bool; 3] {
+fn here() -> [bool; 2] {
     [
         capture::allowed(),
-        unsafe { CGPreflightPostEventAccess() || AXIsProcessTrusted() },
         super::clip::access() == super::clip::Access::Allowed,
     ]
 }
 
 /// The permissions as the step shows them: given and counting, given but waiting for a
 /// restart, or not given.
-fn access_now() -> [Access; 3] {
+fn access_now() -> [Access; 2] {
     let h = here();
     let p = PROBED.load(Ordering::SeqCst);
-    let fresh = [p & 1 != 0, h[1], p & 2 != 0];
+    let fresh = [p & 1 != 0, p & 2 != 0];
     std::array::from_fn(|i| {
         if h[i] {
             Access::Granted
@@ -135,7 +133,7 @@ pub fn access_probe() {
     if h[0] {
         out.push_str("screen ");
     }
-    if h[2] {
+    if h[1] {
         out.push_str("paste ");
     }
     println!("{}", out.trim());
@@ -156,7 +154,7 @@ impl Win {
         moving |= anim::approach(&mut self.cross, 1.0, dt, 0.22);
         moving |= anim::approach(&mut self.view.dot, self.view.page as f32, dt, 0.2);
         // (a check mark pops when its permission is given; it goes at once when taken away)
-        for i in 0..3 {
+        for i in 0..2 {
             if self.view.access[i] == Access::Needs {
                 self.view.pop[i] = 0.0;
             } else {
@@ -291,7 +289,7 @@ pub fn open(page: usize) {
     view.page = page.min(pages().len() - 1);
     view.dot = view.page as f32;
     view.access = access_now();
-    for i in 0..3 {
+    for i in 0..2 {
         view.pop[i] = if view.access[i] == Access::Needs { 0.0 } else { 1.0 };
     }
     let shown = if anim::reduced() { 1.0 } else { 0.0 };
@@ -462,12 +460,6 @@ fn open_access(i: usize) {
             capture::ask();
             "Privacy_ScreenCapture"
         }
-        1 => {
-            unsafe {
-                CGRequestPostEventAccess();
-            }
-            "Privacy_Accessibility"
-        }
         _ => "Privacy_Pasteboard",
     };
     let _ = std::process::Command::new("/usr/bin/open").arg(format!("x-apple.systempreferences:com.apple.preference.security?{page}")).spawn();
@@ -630,7 +622,7 @@ pub fn test_focus() -> Option<(Option<Item>, bool)> {
 }
 
 /// For the tests: which step is showing, and whether the warning line is.
-pub fn test_state() -> Option<(usize, bool, [Access; 3])> {
+pub fn test_state() -> Option<(usize, bool, [Access; 2])> {
     WIN.with(|c| c.borrow().as_ref().map(|w| (w.view.page, w.view.warn, w.view.access)))
 }
 

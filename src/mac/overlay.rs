@@ -1314,7 +1314,11 @@ fn perform(act: Action) {
                 .map(|p| p.screen.scale)
                 .unwrap_or(host.scale);
             if act == Action::Scroll {
-                super::scroll::start(x, y, w, h, k);
+                if host.ov.scroll_explicit_auto {
+                    super::scroll::start_explicit_auto(x, y, w, h, k);
+                } else {
+                    super::scroll::start_default(x, y, w, h, k);
+                }
             } else if act == Action::ScrollHand {
                 super::byhand::start(x, y, w, h, k);
             } else {
