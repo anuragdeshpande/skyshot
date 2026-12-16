@@ -55,11 +55,17 @@ pub fn request_stop() {
     }
 }
 
+/// Whether Skyshot already holds permission to inject synthetic scroll wheel events for
+/// automatic scrolling (no prompt triggered).
+pub fn can_auto() -> bool {
+    unsafe { CGPreflightPostEventAccess() || AXIsProcessTrusted() }
+}
+
 /// Checks whether Skyshot has the minimal Post Event permission needed to synthesize scroll
 /// wheel events for automatic scrolling. Requests lazily on demand and recommends `By hand`
 /// (which requires Screen Recording only) if declined.
 pub(super) fn trusted_or_ask() -> bool {
-    if unsafe { CGPreflightPostEventAccess() || AXIsProcessTrusted() } {
+    if can_auto() {
         return true;
     }
     let granted = unsafe { CGRequestPostEventAccess() };
@@ -69,9 +75,89 @@ pub(super) fn trusted_or_ask() -> bool {
     let _ = std::process::Command::new("open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility").spawn();
     crate::notify(
         "Auto-scroll needs Post Event permission",
-        "Allow Skyshot under Accessibility, or use Whole page > By hand (no extra permission needed).",
+        "Allow Skyshot under System & App Protection Override / Accessibility, or use Whole page > By hand (no extra permission needed).",
     );
     false
+}
+
+/// Asks before triggering macOS's System & App Protection Override / Accessibility prompt for
+/// explicit Auto-scroll, offering `By hand` as a zero-override default.
+fn confirm_auto_permission() -> Option<bool> {
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use objc2_foundation::NSString;
+
+    if objc2_foundation::MainThreadMarker::new().is_none() {
+        return None;
+    }
+    unsafe {
+        let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
+        let _: () = msg_send![&*app, activateIgnoringOtherApps: true];
+        let alert: Retained<AnyObject> = msg_send![class!(NSAlert), new];
+        let _: () = msg_send![&*alert, setMessageText: &*NSString::from_str("Auto-scroll requires macOS System & App Protection Override")];
+        let _: () = msg_send![
+            &*alert,
+            setInformativeText: &*NSString::from_str(
+                "To scroll another app automatically, macOS requires the broad \"System & App Protection Override\" permission (macOS displays a warning listing Messages, Mail, Photos, Safari, etc. for any app posting wheel events).\n\n\"By hand\" captures the same full page while you scroll manually using Screen Recording only."
+            )
+        ];
+        let _: *mut AnyObject = msg_send![&*alert, addButtonWithTitle: &*NSString::from_str("Use By hand")];
+        let _: *mut AnyObject = msg_send![&*alert, addButtonWithTitle: &*NSString::from_str("Request Auto-scroll Permission")];
+        let _: *mut AnyObject = msg_send![&*alert, addButtonWithTitle: &*NSString::from_str("Cancel")];
+        let windows: Retained<AnyObject> = msg_send![&*app, windows];
+        let n: usize = msg_send![&*windows, count];
+        let mut lowered = Vec::new();
+        for k in 0..n {
+            let w: *mut AnyObject = msg_send![&*windows, objectAtIndex: k];
+            let level: isize = msg_send![w, level];
+            if level >= super::surface::LEVEL_FLOAT {
+                let _: () = msg_send![w, setLevel: 0isize];
+                lowered.push((Retained::retain(w), level));
+            }
+        }
+        let r: isize = msg_send![&*alert, runModal];
+        for (w, level) in lowered.into_iter().filter_map(|(w, l)| w.map(|w| (w, l))) {
+            let _: () = msg_send![&*w, setLevel: level];
+        }
+        match r {
+            1000 => Some(false),
+            1001 => Some(true),
+            _ => None,
+        }
+    }
+}
+
+/// Starts default `Whole page` capture: uses Auto-scroll only when Post Event access is already
+/// granted, otherwise routes cleanly to `By hand` with zero extra permission prompts.
+pub fn start_default(x: f64, y: f64, w: f64, h: f64, scale: f64) {
+    if can_auto() {
+        start(x, y, w, h, scale);
+    } else {
+        super::byhand::start(x, y, w, h, scale);
+    }
+}
+
+/// Starts explicit `Whole page > Auto` capture: runs immediately if already permitted, or warns
+/// before invoking macOS's System & App Protection Override prompt.
+pub fn start_explicit_auto(x: f64, y: f64, w: f64, h: f64, scale: f64) {
+    if w < 60.0 || h < 120.0 {
+        crate::notify("Skyshot", "Select a taller area of the page to scroll through.");
+        return;
+    }
+    if can_auto() {
+        start(x, y, w, h, scale);
+        return;
+    }
+    match confirm_auto_permission() {
+        Some(false) => super::byhand::start(x, y, w, h, scale),
+        Some(true) => {
+            if trusted_or_ask() {
+                start(x, y, w, h, scale);
+            }
+        }
+        None => {}
+    }
 }
 
 /// Clears what the last capture left, before the next one begins.

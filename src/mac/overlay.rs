@@ -1001,15 +1001,17 @@ fn perform(act: Action) {
             // The selection in points on the screen.
             let (sc, k) = (host.screen, host.screen.scale);
             let (x, y, w, h) = (sc.x + s.l as f64 / k, sc.y + s.t as f64 / k, s.w() as f64 / k, s.h() as f64 / k);
-            // (the Mac App Store build has no Auto: Whole page is By hand there, by every way
-            // it is asked for, and the scroller is left out of it)
             #[cfg(not(feature = "appstore"))]
             let auto = act == Action::Scroll;
             #[cfg(feature = "appstore")]
             let auto = false;
             if auto {
                 #[cfg(not(feature = "appstore"))]
-                super::scroll::start(x, y, w, h, k);
+                if host.ov.scroll_explicit_auto {
+                    super::scroll::start_explicit_auto(x, y, w, h, k);
+                } else {
+                    super::scroll::start_default(x, y, w, h, k);
+                }
             } else if act == Action::ScrollHand || act == Action::Scroll {
                 super::byhand::start(x, y, w, h, k);
             } else {

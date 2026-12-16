@@ -72,16 +72,10 @@ pub fn pages() -> &'static [Page] {
 }
 
 /// The permission rows (Mac): name, what it is for, whether Skyshot works without it.
-/// (The Mac App Store build asks no Accessibility: a sandboxed app cannot have it, and has
-/// nothing that needs it.)
-#[cfg(not(feature = "appstore"))]
 pub const ACCESS: &[(&str, &str, bool)] = &[
     ("Screen Recording", "Needed: without it nothing can be captured", true),
-    ("Accessibility", "Optional: for auto-scroll & click-to-paste", false),
     ("Paste from Other Apps", "For sharing what you copy with your computers", false),
 ];
-#[cfg(feature = "appstore")]
-pub const ACCESS: &[(&str, &str, bool)] = &[("Screen Recording", "Needed: without it nothing can be captured", true), ("Paste from Other Apps", "For sharing what you copy with your computers", false)];
 
 /// How a permission stands.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -145,8 +139,8 @@ pub struct View {
     /// "Set up now" was chosen for more than one computer.
     pub devices: bool,
     /// The permissions (Mac), and how far each one's check mark has popped, 0 to 1.
-    pub access: [Access; 3],
-    pub pop: [f32; 3],
+    pub access: [Access; 2],
+    pub pop: [f32; 2],
     /// Next was pressed on the permissions step without Screen Recording: the line that says
     /// so shows.
     pub warn: bool,
@@ -156,7 +150,7 @@ pub struct View {
 
 impl View {
     pub fn new() -> View {
-        View { page: 0, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, dot: 0.0, time: 0.0, devices: false, access: [Access::Needs; 3], pop: [0.0; 3], warn: false, focus: None }
+        View { page: 0, hover: None, hover_a: 1.0, knobs: knob_targets(), slide: 0.0, dot: 0.0, time: 0.0, devices: false, access: [Access::Needs; 2], pop: [0.0; 2], warn: false, focus: None }
     }
 
     pub fn current(&self) -> Page {
@@ -633,7 +627,7 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     }
                 }
                 if v.warn {
-                    labels.push(("Skyshot cannot capture without Screen Recording. Press Next again to go on anyway.".into(), P + dx + 2.0, 92.0 + 3.0 * 62.0 + 12.0, Font::Small, 0xff9f0a, 255));
+                    labels.push(("Skyshot cannot capture without Screen Recording. Press Next again to go on anyway.".into(), P + dx + 2.0, 92.0 + ACCESS.len() as f32 * 62.0 + 12.0, Font::Small, 0xff9f0a, 255));
                 }
             }
             Page::Menu => {

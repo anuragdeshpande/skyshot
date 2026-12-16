@@ -761,7 +761,7 @@ fn welcome(path: &str, s: f32) {
     view.dot = view.page as f32;
     view.time = std::env::var("SKYSHOT_WELCOME_TIME").ok().and_then(|v| v.parse().ok()).unwrap_or(100.0);
     if let Ok(a) = std::env::var("SKYSHOT_WELCOME_ACCESS") {
-        for (i, c) in a.chars().take(3).enumerate() {
+        for (i, c) in a.chars().take(2).enumerate() {
             view.access[i] = match c {
                 'G' => Access::Granted,
                 'R' => Access::NeedsRestart,
