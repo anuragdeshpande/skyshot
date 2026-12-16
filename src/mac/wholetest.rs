@@ -574,11 +574,11 @@ mod tests {
             }
             panic!("the page itself: {} rows differ, from {:?} to {:?}; in the first, columns {:?}..{:?} ({})", bad.len(), bad.first(), bad.last(), cols.first(), cols.last(), cols.len());
         }
-        // Through pictures stepped by where they lie on the screen, as the eight-bit ones of
-        // the live trial were, the same page cannot be joined: why the lens looks deeper.
+        // Through pictures stepped by 1 LSB (matching 8-bit display dithering), the fuzzy
+        // dithering fallback joins across the full page instead of stalling at `h`.
         let mut p = Over { px, w, h, at: 0, end: rows - h, noisy: true };
-        let page = hand::auto(&mut p, w, h, 2.0, 60_000, 400).expect("a first picture");
-        assert!(page.part && page.rows == h, "stepped pictures do not join: {} rows", page.rows);
+        let page = hand::auto(&mut p, w, h, 2.0, 60_000, 400).expect("a joined page");
+        assert!(!page.part && page.rows >= rows, "stepped pictures join across the page: {} of {rows} rows", page.rows);
         // (unless the page moves by the pattern's own 32 pixels)
         let (a, b) = (stepped(view_of(w, h, 0), w), stepped(view_of(w, h, 64), w));
         assert_eq!(same_moved(&a, &b, w, 64), (h - 64, h - 64));
