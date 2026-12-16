@@ -1536,6 +1536,51 @@ fn tests(args: &[String]) {
         if test_env("SKYSHOT_TYPES_TEST").is_some() {
             later(0.5, history::types_test);
         }
+        // `SKYSHOT_WEIGHT_TEST=1`: the work of a day, briefly, then Skyshot stays at rest to be
+        // measured from outside (threads, memory): a whole screen saved, an area's text read
+        // (Copy text), pictures put in the history and read for its search (Vision), a short
+        // recording. The log says when each is done ("weight test: ..."); it quits after 120 s.
+        if test_env("SKYSHOT_WEIGHT_TEST").is_some() {
+            let say = |s: &str| log(&format!("weight test: {s}"));
+            later(1.0, move || {
+                crate::full_save();
+                say("a whole screen saved");
+            });
+            later(3.0, move || {
+                overlay::open(false);
+                overlay::test_select(&std::env::temp_dir().join("skyshot-weight-crop.png"));
+                overlay::test_ocr();
+                say("an area's text asked for");
+            });
+            later(9.0, move || {
+                overlay::close_for_test();
+                for i in 0..4u32 {
+                    let img = crate::output::Image { w: 800, h: 500, px: (0..800 * 500).flat_map(|p| [((p + i) % 251) as u8, 90, 200, 255]).collect() };
+                    if let Some(png) = crate::output::encode_png(&img) {
+                        crate::history::add_image(&img, &png, None);
+                    }
+                }
+                crate::history::add("weight test words", None);
+                history::open();
+                say("pictures in the history, to be read");
+            });
+            later(14.0, move || {
+                history::test_close();
+                if let Some(s) = capture::screens().first().copied() {
+                    rec::start(s.x + 200.0, s.y + 200.0, 480.0, 300.0, s.scale, false);
+                }
+                say("recording");
+            });
+            later(18.0, move || {
+                rec::stop();
+                say("recording stopped");
+            });
+            later(22.0, move || {
+                thumb::close();
+                say("workload done: at rest from now");
+            });
+            later(120.0, quit);
+        }
         // `SKYSHOT_SIGN_TEST=1`: the sign that something was done, at each place (signal.rs).
         if test_env("SKYSHOT_SIGN_TEST").is_some() {
             later(0.3, signal::test_drive);
