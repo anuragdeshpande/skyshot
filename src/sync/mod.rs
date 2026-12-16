@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -144,8 +144,13 @@ static CORE: OnceLock<Core> = OnceLock::new();
 /// Raised by every start and stop: threads of an older run see it and end.
 static GEN: AtomicU64 = AtomicU64::new(0);
 static RUNNING: AtomicBool = AtomicBool::new(false);
-/// Announce at once instead of waiting for the next round.
+/// Announce at once instead of waiting for the next round (`announce_now`).
 static ANNOUNCE_NOW: AtomicBool = AtomicBool::new(false);
+/// The port the run going now holds: its threads sleep until something comes, and are woken
+/// through it (`wake`).
+static RUN_PORT: AtomicU16 = AtomicU16::new(0);
+/// The pinger of the run going now: it sleeps between its rounds, and a stop wakes it to end.
+static PINGER: Mutex<Option<std::thread::Thread>> = Mutex::new(None);
 /// Connections from others being served now.
 static INCOMING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Copied text waiting to go out (sending never holds up the caller: a slow computer cannot
@@ -511,7 +516,13 @@ pub fn start() -> bool {
     // (a run stopped a moment ago may hold the port still: its threads see the stop within
     // half a second and let go of it. Started again sooner, sharing said the port was in use.)
     let until = Instant::now() + LET_GO_WITHIN;
+    let mut woken = Instant::now();
     while HOLDING.load(Ordering::SeqCst) > 0 && Instant::now() < until {
+        // (they were woken by the stop; again now and then, should a wake have been missed)
+        if woken.elapsed() >= Duration::from_millis(100) {
+            wake(true);
+            woken = Instant::now();
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
     let udp = UdpSocket::bind((ip, p));
@@ -522,9 +533,8 @@ pub fn start() -> bool {
     };
     let _ = udp.set_broadcast(true);
     let _ = udp.join_multicast_v4(&MULTICAST, &Ipv4Addr::UNSPECIFIED);
-    let _ = udp.set_read_timeout(Some(Duration::from_millis(400)));
-    let _ = tcp.set_nonblocking(true);
     let gen = GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    RUN_PORT.store(p, Ordering::SeqCst);
     RUNNING.store(true, Ordering::SeqCst);
     log(&format!("started on port {p} as {}", lock().name));
     // (each thread lets the count go only after its socket: see `HOLDING`)
@@ -537,7 +547,8 @@ pub fn start() -> bool {
         listener(tcp, gen);
         drop(b);
     });
-    std::thread::spawn(move || pinger(gen));
+    let pinger = std::thread::spawn(move || pinger(gen));
+    *PINGER.lock().unwrap_or_else(|e| e.into_inner()) = Some(pinger.thread().clone());
     if OUTBOX.get().is_none() {
         let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Out)>(8);
         if OUTBOX.set(tx).is_ok() {
@@ -561,8 +572,39 @@ pub fn active() -> bool {
 pub fn stop() {
     GEN.fetch_add(1, Ordering::SeqCst);
     RUNNING.store(false, Ordering::SeqCst);
+    // (its announcer, listener and pinger sleep until something comes: they are woken to end)
+    wake(true);
+    if let Some(t) = PINGER.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        t.unpark();
+    }
     drop_all();
     log("stopped");
+}
+
+/// Announces at once, instead of at the next round.
+fn announce_now() {
+    ANNOUNCE_NOW.store(true, Ordering::SeqCst);
+    wake(false);
+}
+
+/// Wakes the announcer of the run that holds `RUN_PORT` (a datagram of one byte, which is
+/// no announcement) and, with `listener`, its listener too (a connection that is dropped). They
+/// sleep until something comes: nothing wakes Skyshot while nothing happens. (On a thread of
+/// its own: whoever asks never waits for it.)
+fn wake(listener: bool) {
+    let p = RUN_PORT.load(Ordering::SeqCst);
+    if p == 0 {
+        return;
+    }
+    let to = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p);
+    if let Ok(u) = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)) {
+        let _ = u.send_to(&[0], to);
+    }
+    if listener {
+        std::thread::spawn(move || {
+            let _ = TcpStream::connect_timeout(&to, Duration::from_millis(500));
+        });
+    }
 }
 
 fn alive(gen: u64) -> bool {
@@ -616,14 +658,14 @@ pub fn open_pairing_with(code: &str) -> Option<String> {
         return None;
     }
     lock().pairing = Some((code.to_string(), Instant::now() + PAIRING_FOR));
-    ANNOUNCE_NOW.store(true, Ordering::SeqCst);
+    announce_now();
     log("Add device is open");
     Some(code.to_string())
 }
 
 pub fn close_pairing() {
     lock().pairing = None;
-    ANNOUNCE_NOW.store(true, Ordering::SeqCst);
+    announce_now();
 }
 
 /// Leaves the group: the key is forgotten and every connection ends.
@@ -864,7 +906,7 @@ fn announcer(udp: UdpSocket, gen: u64) {
     let mut last: Option<Instant> = None;
     let mut buf = [0u8; 256];
     while alive(gen) {
-        if last.map(|t| t.elapsed() >= ANNOUNCE_EVERY).unwrap_or(true) || ANNOUNCE_NOW.swap(false, Ordering::SeqCst) {
+        if last.map(|t| t.elapsed() >= ANNOUNCE_EVERY).unwrap_or(true) | ANNOUNCE_NOW.swap(false, Ordering::SeqCst) {
             let pkt = {
                 let mut i = lock();
                 if i.pairing.as_ref().map(|(_, until)| Instant::now() >= *until).unwrap_or(false) {
@@ -877,6 +919,10 @@ fn announcer(udp: UdpSocket, gen: u64) {
             }
             last = Some(Instant::now());
         }
+        // (it sleeps until the next round or until something comes: an announcement, or a
+        // wake from this computer, `wake`)
+        let left = last.map(|t| ANNOUNCE_EVERY.saturating_sub(t.elapsed())).unwrap_or_default();
+        let _ = udp.set_read_timeout(Some(left.max(Duration::from_millis(5))));
         if let Ok((n, from)) = udp.recv_from(&mut buf) {
             // (a computer that is not in the group yet, heard while "Add device" is open, is
             // answered straight away: its broadcast got here, ours may not get there)
@@ -957,8 +1003,10 @@ fn heard_by(i: &mut Inner, b: &[u8], from: SocketAddr, gen: u64) -> Option<Socke
 // ---- connections ----
 
 fn listener(tcp: TcpListener, gen: u64) {
+    // (it sleeps in `accept` until a connection comes; a stop wakes it with one of its own)
     while alive(gen) {
         match tcp.accept() {
+            Ok(_) if !alive(gen) => break,
             Ok((s, from)) => {
                 // (a stranger opening many connections gets no more threads than this)
                 if INCOMING.fetch_add(1, Ordering::SeqCst) >= MAX_INCOMING {
@@ -1229,7 +1277,17 @@ fn part(s: &mut TcpStream) {
 
 fn pinger(gen: u64) {
     while alive(gen) {
-        std::thread::sleep(PING_EVERY);
+        // (woken early only by a stop)
+        let until = Instant::now() + PING_EVERY;
+        while let Some(left) = until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
+            if !alive(gen) {
+                return;
+            }
+            std::thread::park_timeout(left);
+        }
+        if !alive(gen) {
+            return;
+        }
         let conns: Vec<Arc<Link>> = lock().conns.values().cloned().collect();
         for c in conns {
             if send_to(&c, &Msg::Ping).is_err() {
@@ -1588,7 +1646,7 @@ fn pair_answer(mut s: TcpStream) -> Result<(), String> {
             _ => return Err("joining is not open".into()),
         }
     };
-    ANNOUNCE_NOW.store(true, Ordering::SeqCst);
+    announce_now();
     let e = |x: std::io::Error| x.to_string();
     let deadline = Instant::now() + HANDSHAKE_FOR;
     let (state, out) = pake(&code);
@@ -1628,7 +1686,7 @@ pub fn join(code: &str) -> Result<String, String> {
     let t0 = Instant::now();
     let mut found = Vec::new();
     while t0.elapsed() < Duration::from_secs(8) {
-        ANNOUNCE_NOW.store(true, Ordering::SeqCst);
+        announce_now();
         found = lock().joinable.iter().filter(|(_, (_, at))| at.elapsed() < Duration::from_secs(15)).map(|(id, (a, _))| (*id, *a)).collect();
         if !found.is_empty() {
             break;
@@ -1699,7 +1757,7 @@ fn pair_ask(addr: SocketAddr, code: &str, joining: u64, group: u64) -> Result<St
     i.peers.insert(member, Peer { name: name.clone(), nick: String::new(), addr: Some(addr), connected: false, connecting: false, first_seen: None, pictures: false, pin: false });
     persist(&i);
     drop(i);
-    ANNOUNCE_NOW.store(true, Ordering::SeqCst);
+    announce_now();
     Ok(name)
 }
 
@@ -1932,6 +1990,56 @@ mod tests {
         let other: Id = [2; 16];
         heard_by(&mut i, &announce(&other, 9, false, Some(&g)), from, 0);
         assert!(i.peers.contains_key(&other));
+    }
+
+    /// A run's threads sleep until something comes (nothing wakes them while nothing
+    /// happens), and a stop wakes them to end at once: well within the time they used to look
+    /// up by themselves (the listener every 150 ms, the announcer every 400 ms).
+    #[test]
+    fn a_stop_ends_the_sleeping_threads_at_once() {
+        let _one = one();
+        let loopback = TEST_LOOPBACK.swap(true, Ordering::SeqCst);
+        let free = fixed_free_port();
+        let port = std::mem::replace(&mut lock().port, free);
+        assert!(start(), "{}", view().note);
+        std::thread::sleep(Duration::from_millis(600));
+        let t0 = Instant::now();
+        stop();
+        while HOLDING.load(Ordering::SeqCst) > 0 && t0.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let took = t0.elapsed();
+        lock().port = port;
+        TEST_LOOPBACK.store(loopback, Ordering::SeqCst);
+        assert!(took < Duration::from_millis(120), "the threads ended {took:?} after the stop");
+    }
+
+    /// (by hand, on Windows) How often sharing wakes this process while nothing happens: its
+    /// threads of a run that is announcing and listening, counted for 9 s. It was about 9 a
+    /// second (the listener every 150 ms, the announcer every 400 ms); now its rounds alone, one
+    /// announcement every 3 s. `cargo test --release sharing_at_rest -- --ignored --nocapture`
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn sharing_at_rest_wakes_only_for_its_rounds() {
+        use crate::win::weigh;
+        let _one = one();
+        let loopback = TEST_LOOPBACK.swap(true, Ordering::SeqCst);
+        let free = fixed_free_port();
+        let port = std::mem::replace(&mut lock().port, free);
+        let before: Vec<u32> = weigh::now().threads.iter().map(|t| t.id).collect();
+        assert!(start(), "{}", view().note);
+        std::thread::sleep(Duration::from_millis(500));
+        let a = weigh::now();
+        std::thread::sleep(Duration::from_secs(9));
+        let b = weigh::now();
+        stop();
+        lock().port = port;
+        TEST_LOOPBACK.store(loopback, Ordering::SeqCst);
+        let ours: Vec<(u32, f64)> = weigh::wakes(&a, &b, 9.0).into_iter().filter(|(id, _)| !before.contains(id)).collect();
+        let all: f64 = ours.iter().map(|w| w.1).sum();
+        eprintln!("sharing's threads at rest: {ours:?}, {all:.2} wakes a second in all");
+        assert!(all < 1.0, "{all:.2} wakes a second");
     }
 
     #[test]
