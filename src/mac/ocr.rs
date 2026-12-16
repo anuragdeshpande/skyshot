@@ -111,8 +111,123 @@ const QOS_BACKGROUND: u32 = 0x09;
 /// None when it could not be read. The same recognition as `read`, on a thread of its own that
 /// macOS runs only while nothing else wants the processor. What was read is told to nobody but
 /// the caller: not to a log, not to a file.
+///
+/// Read in a process of its own (`Skyshot --read-helper`, kept while pictures come and let go
+/// after `HELPER_IDLE` at rest): what Vision keeps after reading (about 20 MB of its models)
+/// goes with that process, and Skyshot itself stays light at rest, as Windows' OneOCR is let go
+/// after 30 s. When that process cannot be had, read here as before.
 #[cfg_attr(test, allow(dead_code))]
 pub fn read_quietly(png: &[u8]) -> Option<String> {
+    match helper_read(png) {
+        Some(got) => got,
+        None => read_quietly_here(png),
+    }
+}
+
+/// The argument that makes this program the reader of the history's pictures.
+pub const HELPER_ARG: &str = "--read-helper";
+
+/// How long the reader process stays at rest before it is let go (s), as Windows' OneOCR.
+const HELPER_IDLE: u64 = 30;
+
+/// The reader process: its pipes, and when it was last used.
+struct Helper {
+    child: std::process::Child,
+    to: std::process::ChildStdin,
+    from: std::io::BufReader<std::process::ChildStdout>,
+    used: std::time::Instant,
+}
+
+static HELPER: std::sync::Mutex<Option<Helper>> = std::sync::Mutex::new(None);
+
+/// A picture read by the reader process: Some(what `read_quietly` says), or None when the
+/// process could not be had or failed (then it is let go, and the next one is made anew).
+fn helper_read(png: &[u8]) -> Option<Option<String>> {
+    use std::io::{Read as _, Write as _};
+    let mut g = HELPER.lock().ok()?;
+    if g.is_none() {
+        let exe = std::env::current_exe().ok()?;
+        let mut child = std::process::Command::new(exe).arg(HELPER_ARG).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()?;
+        let to = child.stdin.take()?;
+        let from = std::io::BufReader::new(child.stdout.take()?);
+        *g = Some(Helper { child, to, from, used: std::time::Instant::now() });
+        // (let go after a rest, by a watcher of its own)
+        std::thread::spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            let Ok(mut g) = HELPER.lock() else { return };
+            match g.as_ref() {
+                None => return,
+                Some(h) if h.used.elapsed().as_secs() >= HELPER_IDLE => {
+                    if let Some(mut h) = g.take() {
+                        drop(h.to);
+                        let _ = h.child.wait();
+                    }
+                    return;
+                }
+                Some(_) => {}
+            }
+        });
+    }
+    let h = g.as_mut()?;
+    let asked = (|| -> std::io::Result<Option<String>> {
+        h.to.write_all(&(png.len() as u32).to_le_bytes())?;
+        h.to.write_all(png)?;
+        h.to.flush()?;
+        let mut head = [0u8; 5];
+        h.from.read_exact(&mut head)?;
+        let n = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        let mut text = vec![0u8; n];
+        h.from.read_exact(&mut text)?;
+        Ok((head[0] == 1).then(|| String::from_utf8_lossy(&text).into_owned()))
+    })();
+    match asked {
+        Ok(got) => {
+            h.used = std::time::Instant::now();
+            Some(got)
+        }
+        Err(_) => {
+            if let Some(mut h) = g.take() {
+                let _ = h.child.kill();
+                let _ = h.child.wait();
+            }
+            None
+        }
+    }
+}
+
+/// (in the reader process) Pictures in, what was read out, until Skyshot closes the pipe. Each
+/// as a length (4 bytes, little endian) and the PNG; each answer as 1 (read) or 0 (could not
+/// be read), a length and the words. Nothing goes anywhere else.
+pub fn helper_main() {
+    use std::io::{Read as _, Write as _};
+    let (mut input, mut output) = (std::io::stdin().lock(), std::io::stdout().lock());
+    loop {
+        let mut len = [0u8; 4];
+        if input.read_exact(&mut len).is_err() {
+            return;
+        }
+        let mut png = vec![0u8; u32::from_le_bytes(len) as usize];
+        if input.read_exact(&mut png).is_err() {
+            return;
+        }
+        let got = read_quietly_here(&png);
+        let text = got.as_deref().unwrap_or("").as_bytes();
+        let mut out = vec![got.is_some() as u8];
+        out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        out.extend_from_slice(text);
+        if output.write_all(&out).and_then(|_| output.flush()).is_err() {
+            return;
+        }
+    }
+}
+
+/// For the live test: whether the reader process is there now.
+pub fn helper_running() -> bool {
+    HELPER.lock().map(|g| g.is_some()).unwrap_or(false)
+}
+
+/// The same read, in this process.
+fn read_quietly_here(png: &[u8]) -> Option<String> {
     std::thread::scope(|s| {
         s.spawn(|| {
             // SAFETY: a quality of service macOS knows, for the calling thread itself.
@@ -133,6 +248,41 @@ pub fn read_quietly(png: &[u8]) -> Option<String> {
         .ok()
         .flatten()
     })
+}
+
+/// `SKYSHOT_VISION_TEST=1`: pictures with words read as the history reads them
+/// (`read_quietly`), one after the other, then the first again after a rest; the log says for
+/// each how long it took, how many words, and a fingerprint of what was read (never the words
+/// themselves). Skyshot stays at rest after, to be measured from outside; it quits after 90 s.
+pub fn vision_test() {
+    use std::hash::{Hash, Hasher};
+    let pics: Vec<Vec<u8>> = (0..4u32)
+        .filter_map(|i| {
+            let words = format!("Invoice {} Thursday budget meeting moved {}", 1000 + i, i * 7);
+            let mut img = Image { w: 1400, h: 220, px: [255u8, 255, 255, 255].repeat(1400 * 220) };
+            super::text::draw_px(&mut img.px, 1400, 220, 30, 60, &words, 48.0, 0x101010);
+            crate::output::encode_png(&img)
+        })
+        .collect();
+    let say = |s: String| super::log(&format!("vision test: {s}"));
+    say(format!("{} pictures made", pics.len()));
+    let read_all = move |when: &str, pics: &[Vec<u8>]| {
+        for (i, p) in pics.iter().enumerate() {
+            let t = std::time::Instant::now();
+            let got = read_quietly(p);
+            let ms = t.elapsed().as_millis();
+            let (n, fp) = got.as_deref().map(|w| {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                w.hash(&mut h);
+                (w.split_whitespace().count(), h.finish() & 0xffff_ffff)
+            }).unwrap_or((0, 0));
+            super::log(&format!("vision test: {when} picture {i}: {ms} ms, {n} words, fingerprint {fp:08x}; reader process there {}", helper_running()));
+        }
+    };
+    let pics2 = pics.clone();
+    super::later(1.0, move || read_all("first", &pics));
+    super::later(60.0, move || read_all("after 60 s", &pics2[..1]));
+    super::later(90.0, super::quit);
 }
 
 /// The words of a line (split at white space), with where each begins (in bytes).

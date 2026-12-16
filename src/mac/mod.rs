@@ -1118,6 +1118,11 @@ pub fn run() {
         welcome::access_probe();
         return;
     }
+    // (the reader of the history's pictures, in a process of its own: ocr.rs `helper_main`)
+    if std::env::args().nth(1).as_deref() == Some(ocr::HELPER_ARG) {
+        ocr::helper_main();
+        return;
+    }
     // (first of all: even a test render of the panel asks sharing for its view, and sharing
     // keeps the name it sees first)
     name_this_mac();
@@ -1535,6 +1540,10 @@ fn tests(args: &[String]) {
         // `SKYSHOT_TYPES_TEST=1`: where the history would paste (history.rs `types_test`).
         if test_env("SKYSHOT_TYPES_TEST").is_some() {
             later(0.5, history::types_test);
+        }
+        // `SKYSHOT_VISION_TEST=1`: pictures read as the history reads them (ocr.rs).
+        if test_env("SKYSHOT_VISION_TEST").is_some() {
+            later(0.5, ocr::vision_test);
         }
         // `SKYSHOT_WEIGHT_TEST=1`: the work of a day, briefly, then Skyshot stays at rest to be
         // measured from outside (threads, memory): a whole screen saved, an area's text read
