@@ -57,6 +57,10 @@ Bundle ID: `com.zoranmod.skyshot`, as today.
    - Check everything else and list it: hotkeys (Carbon), the overlay above full-screen apps,
      login item (SMAppService), Vision OCR, printing, the share sheet, drag and drop from the
      card.
+   - The history's reader process (`Skyshot --read-helper`, src/mac/ocr.rs, since 6ed1263):
+     check that the same binary, started by the sandboxed app, runs under its own app-sandbox
+     entitlement and reads (log "reader process there true" with `SKYSHOT_VISION_TEST=1`), and
+     that reading falls back to the app's own process when the reader cannot be started.
 3. Signing and packaging: an "Apple Distribution" certificate, a "Mac Installer Distribution"
    certificate and a Mac App Store provisioning profile. The `.app` is signed with the
    entitlements, `productbuild` makes a signed `.pkg`, and Transporter (or
