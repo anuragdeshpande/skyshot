@@ -1610,6 +1610,9 @@ fn tests(args: &[String]) {
         if test_env("SKYSHOT_SIGN_TEST").is_some() {
             later(0.3, signal::test_drive);
         }
+        if test_env("SKYSHOT_NOTICE_TEST").is_some() {
+            later(0.5, signal::notice_test);
+        }
         // `SKYSHOT_SIDE_DRAG_TEST=1`: Settings dragged with its preview out (setside.rs).
         if test_env("SKYSHOT_SIDE_DRAG_TEST").is_some() {
             later(0.5, setside::drag_test);

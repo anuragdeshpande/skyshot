@@ -180,6 +180,16 @@ pub fn test_chip() -> Option<(String, [f64; 4], usize)> {
 /// at once before the screen is taken (`hush`); (5) the chip near the corner for text from
 /// another computer, kept out of captures; (6) a picture from another computer: its card
 /// slides in, says where from, and pulses once in. Then Skyshot quits.
+/// `SKYSHOT_NOTICE_TEST=1`, for the live tests: the chip near the corner for text that came
+/// from another computer, looked at over its life (it holds about `NOTICE_S`), then quits.
+pub fn notice_test() {
+    chip_near_corner("Text from PC");
+    for at in [0.3, 1.0, 2.0, 2.4, 2.8, 3.2] {
+        super::later(at, move || super::log(&format!("notice test: after {at} s the chip {:?}", test_chip().map(|c| c.0))));
+    }
+    super::later(3.5, super::quit);
+}
+
 pub fn test_drive() {
     use super::{later, log};
     use crate::ui::thumb::Item;
