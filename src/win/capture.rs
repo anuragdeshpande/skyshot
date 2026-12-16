@@ -68,6 +68,7 @@ fn screen(with_cursor: bool) -> Option<Shot> {
     // (a made-up screen asked for but not readable, a wrong path or a broken file: nothing at
     // all, never the real screen in its place)
     if let Some(f) = crate::test_env("SKYSHOT_SELFTEST_SCREEN") {
+        crate::glass::wake_helpers();
         let img = std::fs::read(f).ok().and_then(|d| crate::output::decode_png(&d))?;
         let (x, y) = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)) };
         return Some(Shot { x, y, w: img.w as i32, h: img.h as i32, px: img.px });
@@ -87,6 +88,9 @@ pub fn capture_rect(x: i32, y: i32, w: i32, h: i32, with_cursor: bool) -> Option
     if w <= 0 || h <= 0 {
         return None;
     }
+    // (a window is about to be drawn over what is taken: the helpers that draw its rows start
+    // meanwhile, should they have ended at rest)
+    crate::glass::wake_helpers();
     // (a window still on its way out is never in it: not in a screenshot, nor in the glass
     // of the window that opens as it goes)
     // (nor the control of a page put together, fading as its card comes: scroll.rs)

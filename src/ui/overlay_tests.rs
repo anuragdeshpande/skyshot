@@ -9115,3 +9115,73 @@ fn the_store_build_offers_no_auto_whole_page() {
         assert_eq!(ring_ov(kind).key_down(Key::Letter(b'L'), true, false), Action::Scroll);
     }
 }
+
+/// How long each frame takes while the menu comes in after an area is chosen, as the window
+/// draws them (`update_frame`: only what changed), on a 4K screen at 100 and 200 %: the
+/// toolbar and both rings, a small area and the whole screen. For 120 frames a second each
+/// must be under 8.3 ms. (`cargo test --release menu_open_frame_time -- --ignored --nocapture`)
+#[test]
+#[ignore]
+fn menu_open_frame_time() {
+    let (w, h) = (3840, 2160);
+    for scale in [1.0f32, 2.0] {
+        for kind in [None, Some(radial::Kind::One), Some(radial::Kind::Two)] {
+            for area in [R { l: 600, t: 400, r: 2000, b: 1300 }, R { l: 0, t: 0, r: w, b: h }] {
+                let shot = Shot { x: 0, y: 0, w, h, px: (0..w * h).flat_map(|i| [(i % 251) as u8, (i / w % 241) as u8, ((i * 7) % 239) as u8, 255]).collect() };
+                let mut o = Overlay::new(shot, scale, false, None, Vec::new(), vec![R { l: 0, t: 0, r: w, b: h }], COLORS[0], 5.0);
+                o.ring_kind = kind;
+                o.animate = true;
+                let mut frame = vec![0u8; (w * h * 4) as usize];
+                o.compose(&mut frame, o.bounds());
+                o.prev_ext = o.extent();
+                select(&mut o, area);
+                let t = std::time::Instant::now();
+                let mut times = Vec::new();
+                while t.elapsed().as_secs_f32() < 0.6 {
+                    o.tick();
+                    let t0 = std::time::Instant::now();
+                    o.update_frame(&mut frame);
+                    times.push(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+                let first = times[0];
+                times.sort_by(|a, b| a.total_cmp(b));
+                eprintln!(
+                    "{kind:?} at {scale}, {}: {} frames, first {first:.1} ms, median {:.1} ms, 90th {:.1} ms, worst {:.1} ms",
+                    if area.l == 0 { "whole screen" } else { "an area" },
+                    times.len(),
+                    times[times.len() / 2],
+                    times[times.len() * 9 / 10],
+                    times[times.len() - 1]
+                );
+            }
+        }
+    }
+}
+
+/// How long the first frame takes after Skyshot rested (the helpers that draw rows end after
+/// 30 s without work, glass.rs, and the next frame starts them again): the whole 4K screen at
+/// 200 %, a frame, 31 s of rest, the screen taken (the helpers woken meanwhile), then frames again.
+/// (`cargo test --release a_frame_after_rest -- --ignored --nocapture`)
+#[test]
+#[ignore]
+fn a_frame_after_rest() {
+    let (w, h) = (3840, 2160);
+    let shot = Shot { x: 0, y: 0, w, h, px: (0..w * h).flat_map(|i| [(i % 251) as u8, (i / w % 241) as u8, ((i * 7) % 239) as u8, 255]).collect() };
+    let mut o = Overlay::new(shot, 2.0, false, None, Vec::new(), vec![R { l: 0, t: 0, r: w, b: h }], COLORS[0], 5.0);
+    let mut frame = vec![0u8; (w * h * 4) as usize];
+    let whole = |o: &Overlay, frame: &mut Vec<u8>| {
+        let t0 = std::time::Instant::now();
+        o.compose(frame, o.bounds());
+        t0.elapsed().as_secs_f64() * 1000.0
+    };
+    let warm: Vec<f64> = (0..5).map(|_| whole(&o, &mut frame)).collect();
+    std::thread::sleep(std::time::Duration::from_secs(31));
+    // (as the overlay opens: the screen is taken first, 20 ms or so, and the helpers start
+    // meanwhile)
+    crate::glass::wake_helpers();
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    let after = whole(&o, &mut frame);
+    let again = whole(&o, &mut frame);
+    select(&mut o, R { l: 600, t: 400, r: 2000, b: 1300 });
+    eprintln!("the whole 4K frame: warm {:.1} ms, the first after 31 s of rest {after:.1} ms, the next {again:.1} ms", warm[4]);
+}
