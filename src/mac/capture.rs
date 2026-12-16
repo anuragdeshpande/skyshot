@@ -137,7 +137,12 @@ fn windows_of(content: &AnyObject, ids: &[u32]) -> Retained<NSArray<AnyObject>> 
 
 /// Takes a picture through a filter and a configuration (waits up to three seconds).
 fn shoot(filter: &AnyObject, cfg: &AnyObject) -> Option<(i32, i32, Vec<u8>)> {
-    to_bgra(shoot_image(filter, cfg)?)
+    let t = std::time::Instant::now();
+    let img = shoot_image(filter, cfg)?;
+    let t_shot = t.elapsed();
+    let got = to_bgra(img);
+    bench(&format!("capture points: shot {:.1} ms, pixels {:.1} ms", t_shot.as_secs_f64() * 1000.0, (t.elapsed() - t_shot).as_secs_f64() * 1000.0));
+    got
 }
 
 /// The same, as the system's image.
@@ -167,7 +172,7 @@ fn capture_points_without(x: f64, y: f64, w: f64, h: f64, out: &[u32]) -> Option
 /// (see `Lens`); None where this macOS has none.
 fn filter_without(x: f64, y: f64, w: f64, h: f64, out: &[u32], deep: bool) -> Option<(Retained<AnyObject>, Retained<AnyObject>, bool)> {
     let screen = screen_at(x + w / 2.0, y + h / 2.0)?;
-    let content = shareable()?;
+    let content = content_for(out, Some(screen.id))?;
     unsafe {
         let displays: Retained<NSArray<AnyObject>> = msg_send![&*content, displays];
         let display = displays.iter().find(|d| {
@@ -185,7 +190,12 @@ fn filter_without(x: f64, y: f64, w: f64, h: f64, out: &[u32], deep: bool) -> Op
             }
             msg_send![class!(SCStreamConfiguration), streamConfigurationWithPreset: 2isize]
         } else {
-            msg_send![class!(SCStreamConfiguration), new]
+            let cfg: Retained<AnyObject> = msg_send![class!(SCStreamConfiguration), new];
+            // (in sRGB, as the plain rectangle comes: without it the picture is in the
+            // display's own colours, and comes out other than the same screen taken plainly)
+            let _: () = msg_send![&*cfg, setPixelFormat: u32::from_be_bytes(*b"BGRA")];
+            let _: () = msg_send![&*cfg, setColorSpaceName: kCGColorSpaceSRGB as *const CFString];
+            cfg
         };
         let _: () = msg_send![&*cfg, setSourceRect: NSRect::new(NSPoint::new(x - screen.x, y - screen.y), NSSize::new(w, h))];
         let _: () = msg_send![&*cfg, setWidth: (w * screen.scale).round() as usize];
@@ -447,6 +457,7 @@ pub fn capture_points_behind(x: f64, y: f64, w: f64, h: f64, own: u32) -> Option
 pub fn capture_points(x: f64, y: f64, w: f64, h: f64) -> Option<(i32, i32, Vec<u8>)> {
     // (a window on its way out is never in the glass of the one that opens next)
     if super::fade::end_all() {
+        bench("capture points: waited 34 ms for a window fading out");
         std::thread::sleep(std::time::Duration::from_millis(34));
     }
     if w <= 0.0 || h <= 0.0 {
@@ -466,6 +477,16 @@ pub fn capture_points(x: f64, y: f64, w: f64, h: f64) -> Option<(i32, i32, Vec<u
 
 /// A rectangle of the screen as it is, with whatever lies on it.
 fn capture_points_plain(x: f64, y: f64, w: f64, h: f64) -> Option<(i32, i32, Vec<u8>)> {
+    let t = std::time::Instant::now();
+    let held = plain_image(x, y, w, h)?;
+    let t_shot = t.elapsed();
+    let got = to_bgra(held);
+    bench(&format!("capture points plain: shot {:.1} ms, pixels {:.1} ms", t_shot.as_secs_f64() * 1000.0, (t.elapsed() - t_shot).as_secs_f64() * 1000.0));
+    got
+}
+
+/// The same, as the system's image.
+fn plain_image(x: f64, y: f64, w: f64, h: f64) -> Option<Owned> {
     let (tx, rx) = mpsc::channel::<Option<Owned>>();
     let done = RcBlock::new(move |image: *mut c_void, _err: *mut AnyObject| {
         // (the picture is only lent for the length of this call: keep it; when nobody waits
@@ -476,8 +497,7 @@ fn capture_points_plain(x: f64, y: f64, w: f64, h: f64) -> Option<(i32, i32, Vec
     unsafe {
         let _: () = msg_send![class!(SCScreenshotManager), captureImageInRect: rect, completionHandler: &*done];
     }
-    let held = rx.recv_timeout(Duration::from_secs(3)).ok()??;
-    to_bgra(held)
+    rx.recv_timeout(Duration::from_secs(3)).ok()?
 }
 
 /// A whole screen for a screenshot, with the pointer in it when `cursor` (the "Capture the
@@ -486,16 +506,41 @@ fn capture_points_plain(x: f64, y: f64, w: f64, h: f64) -> Option<(i32, i32, Vec
 pub fn capture_screen(screen: &Screen, cursor: bool) -> Option<(i32, i32, Vec<u8>)> {
     // (no sign that something was done is ever in a capture: signal.rs)
     super::signal::hush();
+    let t0 = std::time::Instant::now();
     let out = kept_out();
-    if out.is_empty() {
-        return screen_through(screen, cursor, NSArray::new());
-    }
-    match shareable() {
-        Some(c) => screen_through(screen, cursor, windows_of(&c, &out)),
-        // (Skyshot's own windows could not be named to the filter: made invisible instead)
-        None => hidden(&out, || screen_through(screen, cursor, NSArray::new())),
+    let got = if out.is_empty() {
+        screen_through(screen, cursor, NSArray::new(), None)
+    } else {
+        match content_for(&out, Some(screen.id)) {
+            Some(c) => screen_through(screen, cursor, windows_of(&c, &out), Some(&c)),
+            // (Skyshot's own windows could not be named to the filter: made invisible instead)
+            None => hidden(&out, || screen_through(screen, cursor, NSArray::new(), None)),
+        }
+    };
+    bench(&format!("screen capture: {:.1} ms in all", t0.elapsed().as_secs_f64() * 1000.0));
+    got
+}
+
+/// `SKYSHOT_BENCH=file`: a line of timings appended to it.
+fn bench(line: &str) {
+    if let Some(f) = std::env::var_os("SKYSHOT_BENCH") {
+        use std::io::Write;
+        if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
+            let _ = writeln!(out, "{line}");
+        }
     }
 }
+
+/// What can be captured now (the displays and the windows on screen), asked once for a
+/// capture (`ids` and `display` are what it is asked for, said only for the timings).
+fn content_for(_ids: &[u32], _display: Option<u32>) -> Option<Retained<AnyObject>> {
+    let t = std::time::Instant::now();
+    let c = shareable()?;
+    bench(&format!("screen capture: content asked, {:.1} ms", t.elapsed().as_secs_f64() * 1000.0));
+    Some(c)
+}
+
+
 
 /// Skyshot's own windows that are never in a capture (`out`), made invisible for the length
 /// of `f` and shown again after it. Only on the main thread, where windows can be touched:
@@ -529,8 +574,16 @@ fn hidden<T>(out: &[u32], f: impl FnOnce() -> Option<T>) -> Option<T> {
 }
 
 /// A whole screen through a filter for its display that leaves `skip` out.
-fn screen_through(screen: &Screen, cursor: bool, skip: Retained<NSArray<AnyObject>>) -> Option<(i32, i32, Vec<u8>)> {
-    let display = display_of(screen)?;
+fn screen_through(screen: &Screen, cursor: bool, skip: Retained<NSArray<AnyObject>>, content: Option<&AnyObject>) -> Option<(i32, i32, Vec<u8>)> {
+    let t = std::time::Instant::now();
+    let display = match content {
+        Some(c) => display_in(c, screen),
+        None => match content_for(&[], Some(screen.id)) {
+            Some(c) => display_in(&c, screen),
+            None => display_of(screen),
+        },
+    }?;
+    let t_display = t.elapsed();
     let (pw, ph) = ((screen.w * screen.scale).round() as usize, (screen.h * screen.scale).round() as usize);
     let (tx, rx) = mpsc::channel::<Option<Owned>>();
     let done = RcBlock::new(move |image: *mut c_void, _err: *mut AnyObject| {
@@ -548,7 +601,21 @@ fn screen_through(screen: &Screen, cursor: bool, skip: Retained<NSArray<AnyObjec
         let _: () = msg_send![class!(SCScreenshotManager), captureImageWithFilter: &*filter, configuration: &*cfg, completionHandler: &*done];
     }
     let held = rx.recv_timeout(Duration::from_secs(3)).ok()??;
-    to_bgra(held)
+    let t_shot = t.elapsed();
+    let got = to_bgra(held);
+    bench(&format!("screen capture: display {:.1}, shot {:.1}, pixels {:.1} ms (running)", t_display.as_secs_f64() * 1000.0, t_shot.as_secs_f64() * 1000.0, t.elapsed().as_secs_f64() * 1000.0));
+    got
+}
+
+/// The display of a screen in what ScreenCaptureKit said can be captured.
+fn display_in(content: &AnyObject, screen: &Screen) -> Option<Retained<AnyObject>> {
+    unsafe {
+        let displays: Retained<NSArray<AnyObject>> = msg_send![content, displays];
+        displays.iter().find(|d| {
+            let id: u32 = msg_send![&**d, displayID];
+            id == screen.id
+        })
+    }
 }
 
 /// The display of a screen, as ScreenCaptureKit knows it.
@@ -574,24 +641,146 @@ fn display_of(screen: &Screen) -> Option<Retained<AnyObject>> {
 struct SendObj(Retained<AnyObject>);
 unsafe impl Send for SendObj {}
 
+unsafe extern "C" {
+    fn CGImageCreateWithImageInRect(i: Ref, r: NSRect) -> Ref;
+}
+
+/// `SKYSHOT_SC_COMPARE=rounds` (default 20), for the live tests: the screen under the pointer
+/// captured as the overlay captures it, its colours turned on one core (as before) and in
+/// bands, in turns. The log says the times (median, p90) and how many pixels differ between
+/// the two, against two captures the same way (what changed on the screen meanwhile);
+/// `SKYSHOT_SC_DUMP=folder` keeps the first two pictures there.
+pub fn compare_test() {
+    use std::time::Instant;
+    let rounds: usize = super::test_env("SKYSHOT_SC_COMPARE").and_then(|v| v.parse().ok()).unwrap_or(20).max(2);
+    let (mx, my) = mouse();
+    let Some(screen) = screen_at(mx, my) else { return super::log("sc compare: no screen") };
+    let serial = |on: bool| unsafe {
+        if on {
+            std::env::set_var("SKYSHOT_SC_SERIAL", "1");
+        } else {
+            std::env::remove_var("SKYSHOT_SC_SERIAL");
+        }
+    };
+    let shoot = || capture_points(screen.x, screen.y, screen.w, screen.h);
+    let differ = |x: &Option<(i32, i32, Vec<u8>)>, y: &Option<(i32, i32, Vec<u8>)>| -> Option<usize> {
+        let (x, y) = (x.as_ref()?, y.as_ref()?);
+        (x.0 == y.0 && x.1 == y.1).then(|| x.2.chunks_exact(4).zip(y.2.chunks_exact(4)).filter(|(p, q)| p != q).count())
+    };
+    let (mut one, mut bands) = (Vec::new(), Vec::new());
+    let (mut prev_a, mut prev_b) = (None, None);
+    let (mut between, mut same_one, mut same_bands) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 0..rounds {
+        serial(true);
+        let t = Instant::now();
+        let a = shoot();
+        one.push(t.elapsed().as_secs_f64() * 1000.0);
+        serial(false);
+        let t = Instant::now();
+        let b = shoot();
+        bands.push(t.elapsed().as_secs_f64() * 1000.0);
+        between.extend(differ(&a, &b));
+        if i > 0 {
+            same_one.extend(differ(&prev_a, &a));
+            same_bands.extend(differ(&prev_b, &b));
+        }
+        if i == 0 {
+            if let Some(dir) = super::test_env("SKYSHOT_SC_DUMP") {
+                for (name, got) in [("one", &a), ("bands", &b)] {
+                    if let Some((w, h, px)) = got {
+                        let img = crate::output::Image { w: *w as u32, h: *h as u32, px: px.clone() };
+                        if let Some(png) = crate::output::encode_png(&img) {
+                            let _ = std::fs::write(format!("{dir}/{name}.png"), png);
+                        }
+                    }
+                }
+            }
+        }
+        (prev_a, prev_b) = (a, b);
+    }
+    let stat = |v: &mut Vec<f64>| {
+        v.sort_by(|a, b| a.total_cmp(b));
+        (v[v.len() / 2], v[(v.len() * 9) / 10])
+    };
+    let (om, op) = stat(&mut one);
+    let (bm, bp) = stat(&mut bands);
+    super::log(&format!("sc compare: {rounds} rounds of {}x{} pt; one core: median {om:.1} ms, p90 {op:.1}; in bands: median {bm:.1} ms, p90 {bp:.1}", screen.w, screen.h));
+    super::log(&format!("sc compare: pixels differing, one core against bands: {between:?}; one against one: {same_one:?}; bands against bands: {same_bands:?}"));
+    // (the same picture turned both ways: nothing may differ)
+    let mut same = Vec::new();
+    for _ in 0..5 {
+        let Some(held) = plain_image(screen.x, screen.y, screen.w, screen.h) else { continue };
+        let again = Owned::retain(held.0);
+        serial(true);
+        let a = to_bgra(held);
+        serial(false);
+        let b = again.and_then(to_bgra);
+        same.extend(differ(&a, &b));
+    }
+    super::log(&format!("sc compare: the same picture, one core against bands: pixels differing {same:?}"));
+    super::quit();
+}
+
 /// A captured picture as BGRA pixels in sRGB.
 pub fn to_bgra(held: Owned) -> Option<(i32, i32, Vec<u8>)> {
     let image = held.0;
-    unsafe {
-        let (pw, ph) = (CGImageGetWidth(image), CGImageGetHeight(image));
-        let mut px = vec![0u8; pw * ph * 4];
-        let ctx = CGBitmapContextCreate(px.as_mut_ptr() as *mut c_void, pw, ph, 8, pw * 4, srgb(), BGRX);
-        if ctx.is_null() {
-            return None;
+    let (pw, ph) = unsafe { (CGImageGetWidth(image), CGImageGetHeight(image)) };
+    let mut px = vec![0u8; pw * ph * 4];
+    // The colours are brought into sRGB in bands, side by side on the processor's cores: each
+    // pixel is turned the same way as when the whole picture is drawn at once (the same
+    // conversion, at the same size, pixel for pixel), in a fraction of the time (a whole
+    // Retina screen took about 40 ms on one core). `SKYSHOT_SC_SERIAL=1`, for the tests: in one.
+    let bands = if super::test_env("SKYSHOT_SC_SERIAL").is_some() || ph < 256 {
+        1
+    } else {
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8)
+    };
+    let rows = ph.div_ceil(bands);
+    /// The picture, lent to the threads that draw its bands (Core Graphics' images do not
+    /// change once made, and may be read from any thread).
+    struct Lent(Ref);
+    unsafe impl Send for Lent {}
+    unsafe impl Sync for Lent {}
+    impl Lent {
+        fn get(&self) -> Ref {
+            self.0
         }
-        CGContextSetBlendMode(ctx, 17 /* copy */);
-        CGContextDrawImage(ctx, NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(pw as f64, ph as f64)), image);
-        CGContextRelease(ctx);
-        drop(held);
+    }
+    let lent = Lent(image);
+    let ok = std::sync::atomic::AtomicBool::new(true);
+    let draw = |band: &mut [u8], y0: usize| unsafe {
+        let h = band.len() / (pw * 4);
+        let part = if bands == 1 { lent.get() } else { CGImageCreateWithImageInRect(lent.get(), NSRect::new(NSPoint::new(0.0, y0 as f64), NSSize::new(pw as f64, h as f64))) };
+        if part.is_null() {
+            ok.store(false, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        let ctx = CGBitmapContextCreate(band.as_mut_ptr() as *mut c_void, pw, h, 8, pw * 4, srgb(), BGRX);
+        if ctx.is_null() {
+            ok.store(false, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            CGContextSetBlendMode(ctx, 17 /* copy */);
+            CGContextDrawImage(ctx, NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(pw as f64, h as f64)), part);
+            CGContextRelease(ctx);
+        }
+        if bands > 1 {
+            CGImageRelease(part);
+        }
         // (the spare byte is the alpha channel of the buffers this goes into)
-        for p in px.chunks_exact_mut(4) {
+        for p in band.chunks_exact_mut(4) {
             p[3] = 255;
         }
-        Some((pw as i32, ph as i32, px))
+    };
+    if bands == 1 {
+        draw(&mut px, 0);
+    } else {
+        std::thread::scope(|sc| {
+            for (i, band) in px.chunks_mut(rows * pw * 4).enumerate() {
+                let draw = &draw;
+                sc.spawn(move || draw(band, i * rows));
+            }
+        });
     }
+    drop(held);
+    ok.into_inner().then_some((pw as i32, ph as i32, px))
 }

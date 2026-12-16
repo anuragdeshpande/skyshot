@@ -1554,6 +1554,9 @@ fn tests(args: &[String]) {
         if test_env("SKYSHOT_IDLE_TEST").is_some() {
             later(0.5, perf::idle);
         }
+        if test_env("SKYSHOT_SC_COMPARE").is_some() {
+            later(1.5, capture::compare_test);
+        }
         // `SKYSHOT_VISION_TEST=1`: pictures read as the history reads them (ocr.rs).
         if test_env("SKYSHOT_VISION_TEST").is_some() {
             later(0.5, ocr::vision_test);
