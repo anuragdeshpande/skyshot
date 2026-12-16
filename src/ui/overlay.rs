@@ -99,25 +99,42 @@ impl Tool {
     pub fn var(self, v: u8) -> (Icon, &'static str) {
         match (self, v) {
             (Tool::Arrow, 1) => (Icon::Double, "Two-way"),
-            (Tool::Arrow, 2) => (Icon::Line, "Line"),
-            (Tool::Arrow, _) | (Tool::None, _) => (Icon::Arrow, "Arrow"),
-            (Tool::Shape, 1) => (Icon::Ellipse, "Ellipse"),
+            (Tool::Arrow, 2) => (Icon::Line, "Line (L)"),
+            (Tool::Arrow, _) | (Tool::None, _) => (Icon::Arrow, "Arrow (A)"),
+            (Tool::Shape, 1) => (Icon::Ellipse, "Ellipse (O)"),
             (Tool::Shape, 2) => (Icon::Filled, "Filled box"),
             (Tool::Shape, 3) => (Icon::Triangle, "Triangle"),
             (Tool::Shape, 4) => (Icon::Star, "Star"),
             (Tool::Shape, 5) => (Icon::Check, "Check mark"),
-            (Tool::Shape, _) => (Icon::Rect, "Rectangle"),
-            (Tool::Pen, 1) => (Icon::Marker, "Highlighter"),
-            (Tool::Pen, _) => (Icon::Pen, "Pen"),
-            (Tool::Text, 1) => (Icon::Callout, "Callout (click, then type)"),
-            (Tool::Text, 2) => (Icon::Label, "Text label (click, then type)"),
-            (Tool::Text, _) => (Icon::Text, "Text (click, then type)"),
-            (Tool::Step, _) => (Icon::Step, "Step: click to place 1, 2, 3..."),
-            (Tool::Hide, 1) => (Icon::Pixel, "Pixelate an area"),
-            (Tool::Hide, 2) => (Icon::Lasso, "Blur a shape you draw"),
-            (Tool::Hide, _) => (Icon::Blur, "Blur an area"),
+            (Tool::Shape, _) => (Icon::Rect, "Rectangle (R)"),
+            (Tool::Pen, 1) => (Icon::Marker, "Highlighter (M)"),
+            (Tool::Pen, _) => (Icon::Pen, "Pen (P)"),
+            (Tool::Text, 1) => (Icon::Callout, "Callout (T): click, then type"),
+            (Tool::Text, 2) => (Icon::Label, "Text label (T): click, then type"),
+            (Tool::Text, _) => (Icon::Text, "Text (T): click, then type"),
+            (Tool::Step, _) => (Icon::Step, "Step (N): click to place 1, 2, 3..."),
+            (Tool::Hide, 1) => (Icon::Pixel, "Pixelate an area (B)"),
+            (Tool::Hide, 2) => (Icon::Lasso, "Blur a shape you draw (B)"),
+            (Tool::Hide, _) => (Icon::Blur, "Blur an area (B)"),
             (Tool::Focus, 1) => (Icon::Lens, "Magnifier: drag over a detail to show it larger"),
-            (Tool::Focus, _) => (Icon::Spot, "Spotlight: dims everything else"),
+            (Tool::Focus, _) => (Icon::Spot, "Spotlight (H): dims everything else"),
+        }
+    }
+
+    /// Single-key shortcut letter for this tool variant, matching `macshot` defaults.
+    pub fn shortcut(self, v: u8) -> Option<&'static str> {
+        match (self, v) {
+            (Tool::Arrow, 2) => Some("L"),
+            (Tool::Arrow, 0) => Some("A"),
+            (Tool::Shape, 1) => Some("O"),
+            (Tool::Shape, 0) => Some("R"),
+            (Tool::Pen, 1) => Some("M"),
+            (Tool::Pen, 0) => Some("P"),
+            (Tool::Text, _) => Some("T"),
+            (Tool::Step, _) => Some("N"),
+            (Tool::Hide, _) => Some("B"),
+            (Tool::Focus, 0) => Some("H"),
+            _ => None,
         }
     }
 
@@ -1254,9 +1271,34 @@ pub enum Key {
     Up,
     Down,
     Delete,
+    Space,
     /// A letter key, in upper case (for the shortcuts with Ctrl, or Cmd on a Mac).
     Letter(u8),
     Other,
+}
+
+enum ToolShortcut {
+    Select(Tool, Option<u8>),
+    Dropper,
+    Deselect,
+}
+
+fn tool_shortcut(k: Key) -> Option<ToolShortcut> {
+    match k {
+        Key::Letter(b'A') => Some(ToolShortcut::Select(Tool::Arrow, Some(0))),
+        Key::Letter(b'L') => Some(ToolShortcut::Select(Tool::Arrow, Some(2))),
+        Key::Letter(b'R') => Some(ToolShortcut::Select(Tool::Shape, Some(0))),
+        Key::Letter(b'O') => Some(ToolShortcut::Select(Tool::Shape, Some(1))),
+        Key::Letter(b'P') => Some(ToolShortcut::Select(Tool::Pen, Some(0))),
+        Key::Letter(b'M') => Some(ToolShortcut::Select(Tool::Pen, Some(1))),
+        Key::Letter(b'T') => Some(ToolShortcut::Select(Tool::Text, None)),
+        Key::Letter(b'N') => Some(ToolShortcut::Select(Tool::Step, Some(0))),
+        Key::Letter(b'B') => Some(ToolShortcut::Select(Tool::Hide, None)),
+        Key::Letter(b'H') => Some(ToolShortcut::Select(Tool::Focus, Some(0))),
+        Key::Letter(b'I') => Some(ToolShortcut::Dropper),
+        Key::Letter(b'V') | Key::Space => Some(ToolShortcut::Deselect),
+        _ => None,
+    }
 }
 
 
@@ -2165,11 +2207,28 @@ impl Overlay {
             self.commit_text();
             self.refresh();
         }
-        // (the open palette and the eyedropper take the arrows, Enter and Esc first)
+        // (the open palette and the eyedropper take the arrows, Enter and Esc first; I toggles dropper off)
+        if !cmd && self.dropper && k == Key::Letter(b'I') {
+            self.dropper = false;
+            self.refresh();
+            return Action::None;
+        }
         if !cmd && (self.palette || self.dropper) {
             if let Some(a) = self.palette_key(k, shift) {
                 return a;
             }
+        }
+        // Unmodified single-key shortcuts for annotation tools when an area is selected.
+        if !cmd
+            && self.typing.is_none()
+            && self.sel.is_some()
+            && !self.video
+            && !self.text
+            && self.words.is_none()
+            && self.menu.is_none()
+            && self.apply_tool_shortcut(k)
+        {
+            return Action::None;
         }
         // (the choices of a command open in the toolbar's row take the arrows, Enter and Esc)
         if !cmd {
@@ -2318,6 +2377,48 @@ impl Overlay {
         } else {
             Action::None
         }
+    }
+
+    /// Selects, switches variant, or toggles off an annotation tool from a single-key shortcut.
+    fn apply_tool_shortcut(&mut self, k: Key) -> bool {
+        let Some(picked) = tool_shortcut(k) else {
+            return false;
+        };
+        match picked {
+            ToolShortcut::Dropper => {
+                self.dropper = !self.dropper;
+                self.palette = false;
+                self.ring = None;
+            }
+            ToolShortcut::Deselect => {
+                self.tool = Tool::None;
+                self.dropper = false;
+                self.row_peek = None;
+                self.ring = None;
+            }
+            ToolShortcut::Select(t, var) => {
+                let same_variant = var.map(|v| self.vars[t.idx()] == v).unwrap_or(true);
+                if self.tool == t && same_variant {
+                    self.tool = Tool::None;
+                } else {
+                    self.tool = t;
+                    if let Some(v) = var.filter(|&v| v < t.count()) {
+                        self.vars[t.idx()] = v;
+                        if crate::config::get().vars != self.vars {
+                            let vars = self.vars;
+                            crate::config::update(|c| c.vars = vars);
+                        }
+                    }
+                }
+                self.selected = None;
+                self.row_peek = None;
+                self.palette = false;
+                self.dropper = false;
+                self.ring = None;
+            }
+        }
+        self.refresh();
+        true
     }
 
     /// A typed character for the text tool (8 is backspace).
