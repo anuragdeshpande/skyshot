@@ -1017,6 +1017,8 @@ fn perform(act: Action) {
             // (the overlay stays, with the selection and its marks, until the copy is done)
             // (see-through pixels are kept: a PNG with alpha on the pasteboard)
             let Some(Made { img, clear, k, from, .. }) = made() else { return not_made() };
+            // (one picture, shared by the pasteboard's history and the card: not copied)
+            let img = std::sync::Arc::new(img);
             let keep = config::get().toasts.then(|| img.clone());
             let copied = if clear { copy_clear(&img, k) } else { copy_out(img, k) };
             if !copied {
@@ -1380,7 +1382,11 @@ fn round_picked() {
 
 /// Puts a picture on the pasteboard as a PNG, and into the clipboard history (and to the other
 /// computers when sharing is on). False when the pasteboard did not take it.
-pub fn copy_out(img: output::Image, k: f64) -> bool {
+///
+/// The picture is shared, not copied (`Arc`): the card in the corner shows the same one, as on
+/// Windows.
+pub fn copy_out(img: impl Into<std::sync::Arc<output::Image>>, k: f64) -> bool {
+    let img = img.into();
     // (the PNG says the density this picture was taken at, whatever was captured since)
     let Some(png) = output::encode_png_at(&img, (k * 100.0).round() as u32) else { return false };
     if !output::copy_png(&png) {

@@ -18,12 +18,14 @@ use crate::ui::note;
 use crate::ui::thumb::{self, Item, Kind as Card, View, EDGE, H, M, W};
 use std::path::{Path, PathBuf};
 use std::cell::RefCell;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tiny_skia::Pixmap;
 
 struct Thumb {
     surface: Surface,
-    img: Image,
+    /// (shared with whatever else holds this picture: the pasteboard's history, a pin)
+    img: Arc<Image>,
     /// A freeform area: its outside is see-through, on the card and wherever it goes from it.
     clear: bool,
     /// Pixels to the point of the screen the picture was taken on.
@@ -86,17 +88,17 @@ thread_local! {
 
 /// Shows the card for a picture taken at `k` pixels to the point; `label` says what was done
 /// with it ("Copied", "Saved"). A card already there gives way.
-pub fn show(img: Image, k: f64, label: &str) {
+pub fn show(img: impl Into<Arc<Image>>, k: f64, label: &str) {
     show_of(img, k, label, Card::Shot, None, false);
 }
 
 /// The same for a freeform area, whose outside stays see-through.
-pub fn show_clear(img: Image, k: f64, label: &str) {
+pub fn show_clear(img: impl Into<Arc<Image>>, k: f64, label: &str) {
     show_of(img, k, label, Card::Shot, None, true);
 }
 
 /// The card of a screenshot saved as a PDF at `path`.
-pub fn show_pdf(img: Image, k: f64, path: &Path) {
+pub fn show_pdf(img: impl Into<Arc<Image>>, k: f64, path: &Path) {
     show_of(img, k, "Saved as PDF", Card::Pdf, Some(path.to_path_buf()), false);
 }
 
@@ -113,7 +115,8 @@ pub fn show_film(label: &str, path: &Path) {
     }
 }
 
-fn show_of(img: Image, k: f64, label: &str, card: Card, file: Option<PathBuf>, clear: bool) {
+fn show_of(img: impl Into<Arc<Image>>, k: f64, label: &str, card: Card, file: Option<PathBuf>, clear: bool) {
+    let img: Arc<Image> = img.into();
     let made = Instant::now();
     super::settings::sync_motion();
     close();
@@ -171,7 +174,7 @@ fn show_of(img: Image, k: f64, label: &str, card: Card, file: Option<PathBuf>, c
 /// The card of a screenshot that came from another computer of the group and is on the
 /// pasteboard now: it slides in from the screen's right edge, says where it is from, and
 /// pulses once it is in. (With less motion it is simply there.) As on Windows.
-pub fn show_from(img: Image, from: &str) {
+pub fn show_from(img: impl Into<Arc<Image>>, from: &str) {
     // (it flies from nowhere: a capture made a moment ago is not where it comes from)
     let _ = fly::take_from();
     show(img, 2.0, "Received");
@@ -587,8 +590,10 @@ fn perform(item: Item) {
         Item::MarkUp => {}
         Item::Print => {
             // (the card goes; Skyshot's print window opens on the picture)
-            let Some(img) = THUMB.with(|c| c.borrow().as_ref().map(|t| if t.clear { output::on_white(&t.img) } else { t.img.clone() })) else { return };
+            let Some((img, clear)) = THUMB.with(|c| c.borrow().as_ref().map(|t| (t.img.clone(), t.clear))) else { return };
             close();
+            // (the card is gone: its picture is taken as it is, copied only if still shared)
+            let img = if clear { output::on_white(&img) } else { Arc::unwrap_or_clone(img) };
             if !super::print::open(img) {
                 crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "The print window could not be opened.");
@@ -617,7 +622,7 @@ fn perform(item: Item) {
             if super::pin::count() >= crate::ui::pin::MAX {
                 crate::sound::play(crate::sound::Sound::Error);
                 crate::notify("Skyshot", "Pin limit reached. Close a pinned picture and try again.");
-            } else if super::pin::open_with(img, x, y, k, clear) {
+            } else if super::pin::open_with(Arc::unwrap_or_clone(img), x, y, k, clear) {
                 // (the card is gone: the picture it became says so)
                 super::pin::sign_newest("Pinned", true, true);
             } else {
@@ -687,7 +692,7 @@ fn mark_up() -> Result<(), super::markup::Refused> {
         // (a picture still flying in goes; the card is all there for when it is back)
         t.arrived();
         t.hidden = true;
-        Some(std::mem::replace(&mut t.img, Image { w: 0, h: 0, px: Vec::new() }))
+        Some(Arc::unwrap_or_clone(std::mem::replace(&mut t.img, Arc::new(Image { w: 0, h: 0, px: Vec::new() }))))
     });
     let Some(img) = img else { return Err(Refused::Empty) };
     let began = Instant::now();
@@ -702,7 +707,7 @@ fn mark_up() -> Result<(), super::markup::Refused> {
         THUMB.with(|c| {
             if let Some(t) = c.borrow_mut().as_mut() {
                 if img.w > 0 && img.h > 0 {
-                    t.img = img;
+                    t.img = Arc::new(img);
                 }
                 t.hidden = false;
                 // (the time it was away is not counted from what it had left)
@@ -837,5 +842,5 @@ pub fn test_arrival() -> Option<(bool, bool, f32, f64)> {
 
 /// For the tests: the picture the card shows.
 pub fn test_image() -> Option<Image> {
-    THUMB.with(|c| c.borrow().as_ref().map(|t| t.img.clone()))
+    THUMB.with(|c| c.borrow().as_ref().map(|t| (*t.img).clone()))
 }

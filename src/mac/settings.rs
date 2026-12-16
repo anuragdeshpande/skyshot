@@ -187,6 +187,7 @@ pub fn open(tab: Option<usize>) {
         return;
     }
     anim::set_reduced(reduce_motion());
+    let t0 = Instant::now();
     let (mx, my) = capture::mouse();
     let Some(screen) = capture::screen_at(mx, my) else { return };
     let (vx, vy, vw, vh) = screen.visible;
@@ -197,6 +198,7 @@ pub fn open(tab: Option<usize>) {
         .then(|| capture::capture_points(x, y, W as f64, H as f64))
         .flatten()
         .and_then(|(bw, bh, px)| glass::backdrop(&px, bw as usize, bh as usize, 0, 0, pw, ph));
+    let t_glass = t0.elapsed();
     let m = M as f64;
     let Some(surface) = Surface::new(Kind::Settings, x - m, y - m, W as f64 + 2.0 * m, H as f64 + 2.0 * m, screen.scale, LEVEL_FLOAT, true, false) else { return };
     let tab = tab.unwrap_or_else(|| LAST_TAB.with(|t| t.get())).min(TABS.len() - 1);
@@ -205,9 +207,17 @@ pub fn open(tab: Option<usize>) {
     let mut w = Win { surface, bd, s, view, last: Instant::now(), shown, risen: 0.0, old: None, cross: 1.0, ticking: false, own_moving: false, side_moving: false, side: None, drag: None, sliding: false };
     w.render();
     w.surface.show(true);
+    let t_shown = t0.elapsed();
     // (the live preview, when it opens on Appearance: put beside it now that it is on screen)
     w.render_side();
     WIN.with(|c| *c.borrow_mut() = Some(w));
+    // `SKYSHOT_BENCH=file` appends how long opening took.
+    if let Some(f) = std::env::var_os("SKYSHOT_BENCH") {
+        use std::io::Write;
+        if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
+            let _ = writeln!(out, "settings tab {tab}: glass {:.1} ms, shown {:.1} ms, with the preview {:.1} ms", t_glass.as_secs_f64() * 1000.0, t_shown.as_secs_f64() * 1000.0, t0.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
     // (a slow look at what may change outside: the devices, the switches)
     super::start_timer(super::Timer::Settings, 0.5);
 }

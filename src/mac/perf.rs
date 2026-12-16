@@ -224,7 +224,7 @@ pub fn idle() {
         let a = held();
         super::later(secs, move || {
             let b = held();
-            super::log(&format!("idle: {secs} s at rest: {:.1} wakeups a second, {} ms of processor; {}", (b.wakeups - a.wakeups) as f64 / secs, b.cpu_ms - a.cpu_ms, b.line()));
+            super::log(&format!("idle: {secs} s at rest: {:.1} wakeups a second, {} ms of processor; {}; timers running {:?}", (b.wakeups - a.wakeups) as f64 / secs, b.cpu_ms - a.cpu_ms, b.line(), super::timers_running()));
             super::quit();
         });
     });

@@ -101,7 +101,7 @@ pub fn test_env(name: &str) -> Option<String> {
 }
 
 /// The timers Skyshot runs: the fade of a note, the clock of a recording.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Timer {
     Note,
     Rec,
@@ -675,6 +675,11 @@ pub fn test_frame_rate(secs: f64) {
 }
 
 /// For the tests: whether that timer runs.
+/// For the idle test: the timers running now.
+pub fn timers_running() -> Vec<String> {
+    TIMERS.with(|m| m.borrow().keys().map(|t| format!("{t:?}")).collect())
+}
+
 pub fn timer_on(which: Timer) -> bool {
     TIMERS.with(|m| m.borrow().contains_key(&which))
 }

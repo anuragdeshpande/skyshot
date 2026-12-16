@@ -116,6 +116,8 @@ fn whole_screen(screen: &capture::Screen, cursor: bool) -> Option<(i32, i32, Vec
 /// Copies the picture and shows its thumbnail (nothing else shows that it was taken), flying
 /// in from `from`, where it lies on the screen (points).
 fn deliver(img: output::Image, k: f64, from: [f64; 4]) {
+    // (one picture, shared by the pasteboard's history and the card: not copied)
+    let img = std::sync::Arc::new(img);
     let keep = img.clone();
     if !super::overlay::copy_out(img, k) {
         crate::sound::play(crate::sound::Sound::Error);
