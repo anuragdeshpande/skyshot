@@ -121,21 +121,28 @@ impl Tool {
         }
     }
 
-    /// Single-key shortcut letter for this tool variant, matching `macshot` defaults.
-    pub fn shortcut(self, v: u8) -> Option<&'static str> {
-        match (self, v) {
-            (Tool::Arrow, 2) => Some("L"),
-            (Tool::Arrow, 0) => Some("A"),
-            (Tool::Shape, 1) => Some("O"),
-            (Tool::Shape, 0) => Some("R"),
-            (Tool::Pen, 1) => Some("M"),
-            (Tool::Pen, 0) => Some("P"),
-            (Tool::Text, _) => Some("T"),
-            (Tool::Step, _) => Some("N"),
-            (Tool::Hide, _) => Some("B"),
-            (Tool::Focus, 0) => Some("H"),
-            _ => None,
-        }
+    /// Index into `config::tool_shortcuts()` for this tool variant, if bindable.
+    pub fn shortcut_slot(self, v: u8) -> Option<usize> {
+        Some(match (self, v) {
+            (Tool::Arrow, 0) => 0,
+            (Tool::Arrow, 2) => 1,
+            (Tool::Shape, 0) => 2,
+            (Tool::Shape, 1) => 3,
+            (Tool::Pen, 0) => 4,
+            (Tool::Pen, 1) => 5,
+            (Tool::Text, _) => 6,
+            (Tool::Step, _) => 7,
+            (Tool::Hide, _) => 8,
+            (Tool::Focus, 0) => 9,
+            _ => return None,
+        })
+    }
+
+    /// Configured single-key shortcut label for this tool variant.
+    pub fn shortcut(self, v: u8) -> Option<String> {
+        let idx = self.shortcut_slot(v)?;
+        let key = crate::config::tool_shortcuts()[idx];
+        (key != 0).then(|| crate::config::tool_shortcut_label(key))
     }
 
     /// What of its row applies to what it draws: 1 the colours, 2 the size (for hiding: how
@@ -1231,21 +1238,37 @@ enum ToolShortcut {
 }
 
 fn tool_shortcut(k: Key) -> Option<ToolShortcut> {
-    match k {
-        Key::Letter(b'A') => Some(ToolShortcut::Select(Tool::Arrow, Some(0))),
-        Key::Letter(b'L') => Some(ToolShortcut::Select(Tool::Arrow, Some(2))),
-        Key::Letter(b'R') => Some(ToolShortcut::Select(Tool::Shape, Some(0))),
-        Key::Letter(b'O') => Some(ToolShortcut::Select(Tool::Shape, Some(1))),
-        Key::Letter(b'P') => Some(ToolShortcut::Select(Tool::Pen, Some(0))),
-        Key::Letter(b'M') => Some(ToolShortcut::Select(Tool::Pen, Some(1))),
-        Key::Letter(b'T') => Some(ToolShortcut::Select(Tool::Text, None)),
-        Key::Letter(b'N') => Some(ToolShortcut::Select(Tool::Step, Some(0))),
-        Key::Letter(b'B') => Some(ToolShortcut::Select(Tool::Hide, None)),
-        Key::Letter(b'H') => Some(ToolShortcut::Select(Tool::Focus, Some(0))),
-        Key::Letter(b'I') => Some(ToolShortcut::Dropper),
-        Key::Letter(b'V') | Key::Space => Some(ToolShortcut::Deselect),
-        _ => None,
-    }
+    let ch = match k {
+        Key::Letter(b) => b.to_ascii_uppercase(),
+        Key::Space => b' ',
+        _ => return None,
+    };
+    let idx = crate::config::tool_shortcuts().iter().position(|&b| b == ch)?;
+    Some(match idx {
+        0 => ToolShortcut::Select(Tool::Arrow, Some(0)),
+        1 => ToolShortcut::Select(Tool::Arrow, Some(2)),
+        2 => ToolShortcut::Select(Tool::Shape, Some(0)),
+        3 => ToolShortcut::Select(Tool::Shape, Some(1)),
+        4 => ToolShortcut::Select(Tool::Pen, Some(0)),
+        5 => ToolShortcut::Select(Tool::Pen, Some(1)),
+        6 => ToolShortcut::Select(Tool::Text, None),
+        7 => ToolShortcut::Select(Tool::Step, Some(0)),
+        8 => ToolShortcut::Select(Tool::Hide, None),
+        9 => ToolShortcut::Select(Tool::Focus, Some(0)),
+        10 => ToolShortcut::Dropper,
+        11 | 12 => ToolShortcut::Deselect,
+        _ => return None,
+    })
+}
+
+fn format_tool_tip(tool: Tool, v: u8, base: &str) -> String {
+    let Some(slot) = tool.shortcut_slot(v) else { return base.into() };
+    let def = format!(" ({})", crate::config::tool_shortcut_label(crate::config::DEFAULT_TOOL_SHORTCUTS[slot]));
+    let repl = match tool.shortcut(v) {
+        Some(k) => format!(" ({k})"),
+        None => String::new(),
+    };
+    base.replacen(&def, &repl, 1)
 }
 
 
@@ -4859,7 +4882,12 @@ impl Overlay {
         } else if sliding {
             format!("Size {}", self.width as i32)
         } else {
-            crate::ui::keys(self.tip(b))
+            let txt = crate::ui::keys(self.tip(b));
+            match b {
+                Btn::Tool(t) => format_tool_tip(t, self.vars[t.idx()], &txt),
+                Btn::Var(v) => format_tool_tip(self.row_shown, v, &txt),
+                _ => txt,
+            }
         };
         if txt.is_empty() {
             return None;

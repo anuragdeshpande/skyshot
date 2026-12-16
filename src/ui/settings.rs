@@ -134,6 +134,12 @@ pub enum Item {
     Guides,
     /// "Reset to defaults" under the shortcuts.
     ResetKeys,
+    /// Sub-tab selector under Shortcuts (0 Global, 1 Annotation).
+    KeysSub(u8),
+    /// An editable single-key annotation tool shortcut chip (`0..config::TOOL_SHORTCUTS`).
+    ToolKey(usize),
+    /// "Reset to defaults" under the annotation tool shortcuts.
+    ResetToolKeys,
     /// Opens the Devices window.
     OpenDevices,
     /// One of `LINKS`.
@@ -408,6 +414,10 @@ thread_local! {
     static LAST: std::cell::RefCell<Option<Last>> = const { std::cell::RefCell::new(None) };
     /// How many rows of the window the last `draw` drew again (all of them: its height).
     static DREW: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+    /// Active sub-tab on `KEYS_TAB`: 0 = Global, 1 = Annotation.
+    static KEYS_SUB: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// Which annotation tool shortcut chip (`0..config::TOOL_SHORTCUTS`) is currently waiting for a key.
+    static CAPTURING_TOOL: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// `warm` has more to make.
     static WARM_LEFT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether frames that draw nothing make things ahead (`warm`): in the tests only those
@@ -463,6 +473,7 @@ pub fn animating() -> bool {
 
 /// The settings window was closed: nothing plays, and nothing is remembered for the next one.
 pub fn closed() {
+    CAPTURING_TOOL.with(|c| c.set(None));
     REVEAL.with(|r| *r.borrow_mut() = None);
     GLASS.with(|g| *g.borrow_mut() = Vec::new());
     WARMED.with(|w| w.borrow_mut().clear());
@@ -505,8 +516,72 @@ static SLIDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 /// How far the slider's knob stays from the ends of its track (design units).
 const SLIDER_PAD: f32 = 9.0;
 /// A row of the Shortcuts tab's list, and a row of the fixed keys under it.
-const KEY_ROW: f32 = 40.0;
-const FIXED_ROW: f32 = 22.0;
+const KEY_ROW: f32 = 36.0;
+const FIXED_ROW: f32 = 21.0;
+const KEYS_SUB_H: f32 = 28.0;
+const KEYS_BODY: f32 = TOP + KEYS_SUB_H + 6.0;
+const TOOL_KEY_ROW: f32 = 42.0;
+const KEYS_SUBS: [&str; 2] = ["Global", "Annotation"];
+
+/// Annotation tools shown in Settings > Shortcuts > Annotation (order matches `config::tool_shortcuts`).
+pub const TOOL_SHORTCUT_ROWS: [(&str, Icon); crate::config::TOOL_SHORTCUTS] = [
+    ("Arrow", Icon::Arrow),
+    ("Line", Icon::Line),
+    ("Rectangle", Icon::Rect),
+    ("Ellipse", Icon::Ellipse),
+    ("Pen", Icon::Pen),
+    ("Highlighter", Icon::Marker),
+    ("Text", Icon::Text),
+    ("Step", Icon::Step),
+    ("Blur / Pixelate", Icon::Blur),
+    ("Spotlight", Icon::Spot),
+    ("Eyedropper", Icon::Dropper),
+    ("Select / Move", Icon::Move),
+    ("Deselect tool", Icon::Close),
+];
+
+/// Active sub-tab on Shortcuts (`0` = Global, `1` = Annotation).
+pub fn keys_sub() -> u8 {
+    KEYS_SUB.with(|s| s.get())
+}
+
+/// Switches the Shortcuts sub-tab (`0` = Global, `1` = Annotation) and cancels tool key capture.
+pub fn set_keys_sub(sub: u8) {
+    CAPTURING_TOOL.with(|c| c.set(None));
+    KEYS_SUB.with(|s| s.set(sub.min(1)));
+}
+
+/// Annotation tool shortcut index waiting for a key, if any.
+pub fn capturing_tool() -> Option<usize> {
+    CAPTURING_TOOL.with(|c| c.get())
+}
+
+/// Starts or toggles key capture for annotation tool shortcut `i`.
+pub fn start_tool_capture(i: usize) {
+    if i >= crate::config::TOOL_SHORTCUTS {
+        return;
+    }
+    CAPTURING_TOOL.with(|c| {
+        if c.get() == Some(i) {
+            c.set(None);
+        } else {
+            c.set(Some(i));
+        }
+    });
+}
+
+/// Cancels any active annotation tool key capture.
+pub fn end_tool_capture() {
+    CAPTURING_TOOL.with(|c| c.set(None));
+}
+
+/// Saves a captured annotation tool key (`0` clears, `' '` or `A..=Z` binds) for the waiting slot.
+pub fn set_captured_tool_key(key: u8) -> bool {
+    let Some(i) = capturing_tool() else { return false };
+    crate::config::set_tool_shortcut(i, key);
+    CAPTURING_TOOL.with(|c| c.set(None));
+    true
+}
 
 /// The About tab: how high its head and its three cards are, and where the cards begin.
 const ABOUT_HEAD: f32 = 96.0;
@@ -541,7 +616,7 @@ pub fn stats_tiles(st: &crate::config::Stats) -> Vec<(String, &'static str)> {
 fn fixed_keys() -> [f32; 2] {
     let n = panel::shortcut_acts().count() as f32;
     let rows = crate::ui::overlay::capture_keys().len().div_ceil(3) as f32;
-    [TOP + n * KEY_ROW + GAP + 28.0 + 30.0, rows * FIXED_ROW + 16.0]
+    [KEYS_BODY + n * KEY_ROW + GAP + 28.0 + 22.0, rows * FIXED_ROW + 14.0]
 }
 
 /// The column of the `i`th of `n` keys of an open capture, in a card `cw` wide: how wide it is
@@ -1015,17 +1090,38 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             it = parts.into_iter().filter(|(i, _)| group_of(*i).map(|g| groups[g].open > 0.5).unwrap_or(true)).collect();
         }
         KEYS_TAB => {
-            let n = panel::shortcut_acts().count() as f32;
-            cards.push([TOP, n * KEY_ROW]);
-            for (i, k) in panel::key_labels().iter().enumerate() {
-                let c = chip(k) + 4.0;
-                it.push((Item::P(PItem::Key(i)), [cx + cw - 12.0 - c, TOP + i as f32 * KEY_ROW + (KEY_ROW - 24.0) / 2.0, c, 24.0]));
+            it.push((Item::KeysSub(0), [cx + 2.0, TOP + 2.0, 102.0, KEYS_SUB_H - 4.0]));
+            it.push((Item::KeysSub(1), [cx + 104.0, TOP + 2.0, 102.0, KEYS_SUB_H - 4.0]));
+            if keys_sub() == 0 {
+                let n = panel::shortcut_acts().count() as f32;
+                cards.push([KEYS_BODY, n * KEY_ROW]);
+                for (i, k) in panel::key_labels().iter().enumerate() {
+                    let c = chip(k) + 4.0;
+                    it.push((Item::P(PItem::Key(i)), [cx + cw - 12.0 - c, KEYS_BODY + i as f32 * KEY_ROW + (KEY_ROW - 24.0) / 2.0, c, 24.0]));
+                }
+                let c = chip("Reset to defaults") + 8.0;
+                it.push((Item::ResetKeys, [cx + cw - c, KEYS_BODY + n * KEY_ROW + GAP, c, 28.0]));
+                // (under them: the keys that work while a capture is open, which do not change)
+                let [y, h] = fixed_keys();
+                cards.push([y, h]);
+            } else {
+                let rows = crate::config::TOOL_SHORTCUTS.div_ceil(2) as f32;
+                let col_w = cw / 2.0;
+                cards.push([KEYS_BODY, rows * TOOL_KEY_ROW]);
+                let tool_keys = crate::config::tool_shortcuts();
+                let waiting = capturing_tool();
+                for i in 0..crate::config::TOOL_SHORTCUTS {
+                    let col = (i % 2) as f32;
+                    let row = (i / 2) as f32;
+                    let cell_x = cx + col * col_w;
+                    let cell_y = KEYS_BODY + row * TOOL_KEY_ROW;
+                    let lbl = if waiting == Some(i) { "Press key…".to_string() } else { crate::config::tool_shortcut_label(tool_keys[i]) };
+                    let c = (chip(&lbl) + 4.0).max(40.0);
+                    it.push((Item::ToolKey(i), [cell_x + col_w - 10.0 - c, cell_y + (TOOL_KEY_ROW - 24.0) / 2.0, c, 24.0]));
+                }
+                let c = chip("Reset to defaults") + 8.0;
+                it.push((Item::ResetToolKeys, [cx + cw - c, KEYS_BODY + rows * TOOL_KEY_ROW + GAP, c, 28.0]));
             }
-            let c = chip("Reset to defaults") + 8.0;
-            it.push((Item::ResetKeys, [cx + cw - c, TOP + n * KEY_ROW + GAP, c, 28.0]));
-            // (under them: the keys that work while a capture is open, which do not change)
-            let [y, h] = fixed_keys();
-            cards.push([y, h]);
         }
         DEVICES_TAB => {
             let n = crate::sync::view();
@@ -1861,29 +1957,48 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
             }
         }
         if v.tab == KEYS_TAB && chrome {
-            for (i, (title, sub, icon, tint)) in panel::shortcut_acts().enumerate() {
-                let y = TOP + i as f32 * KEY_ROW;
-                line(&mut pm, y);
-                // (the pastels are for dark glass: on the light theme, the same hues darker)
-                let tint = tinted(*tint);
-                fill_rrect(&mut pm, u(cx + dx + 12.0), u(y + (KEY_ROW - 28.0) / 2.0), 28.0 * s, 28.0 * s, 7.0 * s, tint, 46);
-                draw_icon(&mut pm, *icon, u(cx + dx + 26.0), u(y + KEY_ROW / 2.0), 16.0 * s, tint);
-                labels.push(((*title).into(), cx + dx + 50.0, y + 3.0, Font::Body, soft()));
-                labels.push(((*sub).into(), cx + dx + 50.0, y + 21.0, Font::Small, muted()));
-            }
-            let y = TOP + panel::shortcut_acts().count() as f32 * KEY_ROW + GAP;
-            labels.push(("Click a shortcut, then press the new keys".into(), cx + dx + 2.0, y + (28.0 - th(Font::Small)) / 2.0, Font::Small, faint()));
-            // The keys of an open capture: what each does, then its keys, three across.
-            let [fy, _] = fixed_keys();
-            labels.push(("In a capture".into(), cx + dx + 2.0, fy - 20.0, Font::Small, faint()));
-            let all = crate::ui::overlay::capture_keys();
-            for (i, (name, k)) in all.iter().copied().enumerate() {
-                let (col, x) = fixed_col(i, all.len(), cw);
-                let (x, y) = (cx + dx + 12.0 + x, fy + 8.0 + (i / 3) as f32 * FIXED_ROW);
-                let k = crate::ui::keys(k);
-                let kw = tw(&k, Font::Small);
-                labels.push((crate::ui::panel::fit_end(name, col - kw - 22.0, Font::Small, s), x, y + (FIXED_ROW - th(Font::Small)) / 2.0, Font::Small, muted()));
-                labels.push((k, x + col - 14.0 - kw, y + (FIXED_ROW - th(Font::Small)) / 2.0, Font::Small, soft()));
+            fill_rrect(&mut pm, u(cx + dx), u(TOP), 208.0 * s, KEYS_SUB_H * s, 8.0 * s, layer(), la(18));
+            stroke_rrect(&mut pm, u(cx + dx), u(TOP), 208.0 * s, KEYS_SUB_H * s, 8.0 * s, 1.0, layer(), la(20));
+            if keys_sub() == 0 {
+                for (i, (title, sub, icon, tint)) in panel::shortcut_acts().enumerate() {
+                    let y = KEYS_BODY + i as f32 * KEY_ROW;
+                    line(&mut pm, y);
+                    // (the pastels are for dark glass: on the light theme, the same hues darker)
+                    let tint = tinted(*tint);
+                    fill_rrect(&mut pm, u(cx + dx + 12.0), u(y + (KEY_ROW - 26.0) / 2.0), 26.0 * s, 26.0 * s, 6.0 * s, tint, 46);
+                    draw_icon(&mut pm, *icon, u(cx + dx + 25.0), u(y + KEY_ROW / 2.0), 15.0 * s, tint);
+                    labels.push(((*title).into(), cx + dx + 48.0, y + 2.0, Font::Body, soft()));
+                    labels.push(((*sub).into(), cx + dx + 48.0, y + 19.0, Font::Small, muted()));
+                }
+                let y = KEYS_BODY + panel::shortcut_acts().count() as f32 * KEY_ROW + GAP;
+                labels.push(("Click a shortcut, then press the new keys".into(), cx + dx + 2.0, y + (28.0 - th(Font::Small)) / 2.0, Font::Small, faint()));
+                // The keys of an open capture: what each does, then its keys, three across.
+                let [fy, _] = fixed_keys();
+                labels.push(("In a capture".into(), cx + dx + 2.0, fy - 16.0, Font::Small, faint()));
+                let all = crate::ui::overlay::capture_keys();
+                for (i, (name, k)) in all.iter().copied().enumerate() {
+                    let (col, x) = fixed_col(i, all.len(), cw);
+                    let (x, y) = (cx + dx + 12.0 + x, fy + 7.0 + (i / 3) as f32 * FIXED_ROW);
+                    let k = crate::ui::keys(k);
+                    let kw = tw(&k, Font::Small);
+                    labels.push((crate::ui::panel::fit_end(name, col - kw - 22.0, Font::Small, s), x, y + (FIXED_ROW - th(Font::Small)) / 2.0, Font::Small, muted()));
+                    labels.push((k, x + col - 14.0 - kw, y + (FIXED_ROW - th(Font::Small)) / 2.0, Font::Small, soft()));
+                }
+            } else {
+                let rows = crate::config::TOOL_SHORTCUTS.div_ceil(2);
+                let col_w = cw / 2.0;
+                for r in 1..rows {
+                    line(&mut pm, KEYS_BODY + r as f32 * TOOL_KEY_ROW);
+                }
+                fill_rect(&mut pm, u(cx + dx + col_w).round(), u(KEYS_BODY + 8.0), 1.0, (rows as f32 * TOOL_KEY_ROW - 16.0) * s, layer(), la(16));
+                for (i, (name, icon)) in TOOL_SHORTCUT_ROWS.iter().enumerate() {
+                    let cell_x = cx + dx + (i % 2) as f32 * col_w;
+                    let cell_y = KEYS_BODY + (i / 2) as f32 * TOOL_KEY_ROW;
+                    draw_icon(&mut pm, *icon, u(cell_x + 22.0), u(cell_y + TOOL_KEY_ROW / 2.0), 15.0 * s, muted());
+                    labels.push(((*name).into(), cell_x + 38.0, cell_y + (TOOL_KEY_ROW - th(Font::Body)) / 2.0, Font::Body, soft()));
+                }
+                let y = KEYS_BODY + rows as f32 * TOOL_KEY_ROW + GAP;
+                labels.push(("Click a tool, press A–Z, Space, or Backspace".into(), cx + dx + 2.0, y + (28.0 - th(Font::Small)) / 2.0, Font::Small, faint()));
             }
         }
         if v.tab == DEVICES_TAB && chrome {
@@ -2185,6 +2300,23 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                     button(&mut pm, x, y, w, h, hot);
                     labels.push(("Change".into(), x + (w - tw("Change", Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, ink()));
                 }
+                Item::KeysSub(sub) => {
+                    let chosen = keys_sub() == *sub;
+                    if chosen {
+                        fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, ACCENT_FILL, 255);
+                    } else {
+                        hover_tile(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, hot, false, true, s);
+                    }
+                    let name = KEYS_SUBS[(*sub as usize).min(1)];
+                    labels.push((name.into(), x + (w - tw(name, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if chosen { 0xffffff } else { soft() }));
+                }
+                Item::ToolKey(i) => {
+                    let waiting = capturing_tool() == Some(*i);
+                    fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, if waiting { ACCENT_FILL } else { layer() }, if waiting { 255 } else { la(18) + ((la(40) - la(18)) as f32 * hot) as u8 });
+                    stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, 1.0, layer(), la(24));
+                    let lbl = if waiting { "Press key…".to_string() } else { crate::config::tool_shortcut_label(crate::config::tool_shortcuts()[*i]) };
+                    labels.push((lbl.clone(), x + (w - tw(&lbl, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if waiting { 0xffffff } else { ink() }));
+                }
                 Item::P(PItem::Key(i)) => {
                     let waiting = panel::capturing() == Some(*i);
                     fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, if waiting { ACCENT_FILL } else { layer() }, if waiting { 255 } else { la(18) + ((la(40) - la(18)) as f32 * hot) as u8 });
@@ -2201,10 +2333,10 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                     labels.push((FEEDBACK_SUB.into(), x + 44.0, y + 24.0, Font::Small, muted()));
                     draw_icon_turned(&mut pm, Icon::Arrow, u(x + w - 24.0), u(y + h / 2.0), 14.0 * s, if hot > 0.5 { ink() } else { muted() }, 0.0);
                 }
-                Item::ResetKeys | Item::Link(_) | Item::Welcome | Item::P(PItem::Install) | Item::P(PItem::Uninstall) => {
+                Item::ResetKeys | Item::ResetToolKeys | Item::Link(_) | Item::Welcome | Item::P(PItem::Install) | Item::P(PItem::Uninstall) => {
                     button(&mut pm, x, y, w, h, hot);
                     let label = match item {
-                        Item::ResetKeys => "Reset to defaults",
+                        Item::ResetKeys | Item::ResetToolKeys => "Reset to defaults",
                         Item::Link(i) => LINKS[*i].0,
                         Item::Welcome => "Show welcome",
                         Item::P(PItem::Install) => "Install",
@@ -3061,6 +3193,7 @@ mod tests {
 
     #[test]
     fn the_shortcuts_tab_lists_every_shortcut_inside_the_window() {
+        set_keys_sub(0);
         let v = View { tab: KEYS_TAB, hover: None, hover_a: 1.0, knobs: [0.0; SWITCHES], slide: 0.0, height: 0.0, focus: None };
         let its = items(&v, 1.0);
         let keys: Vec<[f32; 4]> = its.iter().filter(|(i, _)| matches!(i, Item::P(PItem::Key(_)))).map(|(_, r)| *r).collect();
@@ -3072,6 +3205,20 @@ mod tests {
         }
         // (the reset button is under the last row)
         assert!(keys.iter().all(|r| r[1] + r[3] <= reset[1]));
+
+        // Switch to Annotation sub-tab and verify all 13 tool shortcut chips fit inside the window.
+        set_keys_sub(1);
+        assert!(tab_height(&v, 1.0) <= H);
+        let a_its = items(&v, 1.0);
+        assert!(a_its.iter().any(|(i, _)| *i == Item::KeysSub(0)) && a_its.iter().any(|(i, _)| *i == Item::KeysSub(1)));
+        let tool_keys: Vec<[f32; 4]> = a_its.iter().filter(|(i, _)| matches!(i, Item::ToolKey(_))).map(|(_, r)| *r).collect();
+        assert_eq!(tool_keys.len(), crate::config::TOOL_SHORTCUTS);
+        let a_reset = a_its.iter().find(|(i, _)| *i == Item::ResetToolKeys).expect("annotation reset button").1;
+        for r in tool_keys.iter().chain(std::iter::once(&a_reset)) {
+            assert!(r[1] >= TOP - 0.5 && r[1] + r[3] <= H - 8.0, "{r:?}");
+        }
+        assert!(tool_keys.iter().all(|r| r[1] + r[3] <= a_reset[1]));
+        set_keys_sub(0);
     }
 
     /// Tab reaches the two sliders, and Left, Right, Home and End move the one reached: the

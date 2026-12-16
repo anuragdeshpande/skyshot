@@ -2747,7 +2747,7 @@ impl Overlay {
                 let (n, s) = tool_words(tool);
                 if r.look.keys {
                     if let Some(key) = tool.shortcut(self.vars[tool.idx()]) {
-                        return (n.into(), key.into());
+                        return (n.into(), key);
                     }
                 }
                 (n.into(), s.into())
@@ -2767,9 +2767,9 @@ impl Overlay {
                     Some(seg) => {
                         let (n, mut s) = opt_words(o.tool, o.style, seg.0, self.width);
                         if r.look.keys {
-                            if let Btn::Var(v) = seg.0 {
+                            if let Some(Btn::Var(v)) = Some(seg.0) {
                                 if let Some(key) = o.tool.shortcut(v) {
-                                    s = key.into();
+                                    s = key;
                                 }
                             }
                         }

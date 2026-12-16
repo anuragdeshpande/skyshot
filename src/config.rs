@@ -83,6 +83,12 @@ pub struct Config {
     pub repeat_hotkey: Hotkey,
     /// "Active window": the window in front is taken at once, and copied.
     pub window_hotkey: Hotkey,
+    /// Single-key annotation shortcuts in fixed order:
+    /// Arrow, Line, Rectangle, Ellipse, Pen, Highlighter, Text, Step, Blur, Spotlight,
+    /// Eyedropper, Select, Deselect. Stored as ASCII uppercase `A..=Z`, `' '` (Space), or `0`
+    /// when unassigned.
+    #[serde(default = "default_tool_shortcuts")]
+    pub tool_shortcuts: [u8; TOOL_SHORTCUTS],
     /// The look: 0 dark, 1 light, 2 OLED.
     pub theme: u8,
     /// The side of the selection the toolbar was last put on by hand: 0 its own choice, 1 below,
@@ -356,6 +362,66 @@ pub const DEFAULT_WINDOW_HOTKEY: Hotkey = Hotkey { mods: 0x0A00, vk: 13 };
 /// How many shortcuts there are.
 pub const HOTKEYS: usize = 8;
 
+/// How many single-key annotation tool shortcuts there are (Arrow, Line, Rectangle, Ellipse, Pen,
+/// Highlighter, Text, Step, Blur, Spotlight, Eyedropper, Select, Deselect).
+pub const TOOL_SHORTCUTS: usize = 13;
+
+/// Default single-key annotation tool shortcuts (`0` means unassigned).
+pub const DEFAULT_TOOL_SHORTCUTS: [u8; TOOL_SHORTCUTS] = [b'A', b'L', b'R', b'O', b'P', b'M', b'T', b'N', b'B', b'H', b'I', b'V', b' '];
+
+fn default_tool_shortcuts() -> [u8; TOOL_SHORTCUTS] {
+    DEFAULT_TOOL_SHORTCUTS
+}
+
+/// Normalizes a candidate single-key annotation shortcut to `0`, `' '`, or `A..=Z`.
+pub fn normalize_tool_shortcut(key: u8) -> Option<u8> {
+    if key == 0 || key == b' ' {
+        Some(key)
+    } else if key.is_ascii_alphabetic() {
+        Some(key.to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+/// Configured single-key annotation tool shortcuts (`A..=Z`, `' '`, or `0` for unassigned).
+pub fn tool_shortcuts() -> [u8; TOOL_SHORTCUTS] {
+    get().tool_shortcuts
+}
+
+/// Sets annotation tool shortcut `i`, clearing any duplicate assignment on another tool.
+pub fn set_tool_shortcut(i: usize, key: u8) {
+    if i >= TOOL_SHORTCUTS {
+        return;
+    }
+    let Some(key) = normalize_tool_shortcut(key) else { return };
+    update(|c| {
+        if key != 0 {
+            for (idx, slot) in c.tool_shortcuts.iter_mut().enumerate() {
+                if idx != i && *slot == key {
+                    *slot = 0;
+                }
+            }
+        }
+        c.tool_shortcuts[i] = key;
+    });
+}
+
+/// Restores all single-key annotation tool shortcuts to their defaults.
+pub fn reset_tool_shortcuts() {
+    update(|c| c.tool_shortcuts = DEFAULT_TOOL_SHORTCUTS);
+}
+
+/// Human-readable chip label for a single-key annotation tool shortcut byte.
+pub fn tool_shortcut_label(key: u8) -> String {
+    match key {
+        0 => "—".into(),
+        b' ' => "Space".into(),
+        b'A'..=b'Z' => (key as char).to_string(),
+        _ => "—".into(),
+    }
+}
+
 /// All the shortcuts: first those of the panel's actions, in their order (capture area, full
 /// screen, freeform area, record video, copy text, clipboard history: `ui::panel::ACT_*`),
 /// then repeat last area and active window. (The settings keep each under its own name, so
@@ -421,6 +487,7 @@ impl Default for Config {
             free_hotkey: DEFAULT_FREE_HOTKEY,
             repeat_hotkey: DEFAULT_REPEAT_HOTKEY,
             window_hotkey: DEFAULT_WINDOW_HOTKEY,
+            tool_shortcuts: DEFAULT_TOOL_SHORTCUTS,
             theme: 0,
             bar_side: 0,
             vars: [0; 7],
@@ -1409,6 +1476,29 @@ mod hotkey_tests {
             for j in i + 1..all.len() {
                 assert!(all[i] != all[j], "{i} and {j}");
             }
+        }
+    }
+
+    #[test]
+    fn tool_shortcuts_default_dedup_clear_and_reset() {
+        let before = tool_shortcuts();
+        assert_eq!(Config::default().tool_shortcuts, DEFAULT_TOOL_SHORTCUTS);
+        let legacy: Config = serde_json::from_str("{\"toasts\":false}").expect("legacy config");
+        assert_eq!(legacy.tool_shortcuts, DEFAULT_TOOL_SHORTCUTS);
+
+        // Assigning 'R' to Arrow clears Rectangle (slot 2) to prevent duplicates.
+        set_tool_shortcut(0, b'r');
+        let now = tool_shortcuts();
+        assert_eq!(now[0], b'R');
+        assert_eq!(now[2], 0);
+        assert_eq!(tool_shortcut_label(now[0]), "R");
+        assert_eq!(tool_shortcut_label(now[2]), "—");
+        assert_eq!(tool_shortcut_label(b' '), "Space");
+
+        reset_tool_shortcuts();
+        assert_eq!(tool_shortcuts(), DEFAULT_TOOL_SHORTCUTS);
+        for (i, k) in before.into_iter().enumerate() {
+            set_tool_shortcut(i, k);
         }
     }
 }
