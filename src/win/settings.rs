@@ -483,6 +483,7 @@ impl Win {
         if tab == self.view.tab {
             return;
         }
+        crate::ui::settings::end_tool_capture();
         // (what Tab had reached belongs to the tab that goes)
         self.view.focus = None;
         // (the picture as it is now stays under the new tab while that comes in)
@@ -618,12 +619,17 @@ enum Act {
     Do(Item),
     SetKey(config::Hotkey),
     CancelKey,
+    SetToolKey(u8),
+    CancelToolKey,
 }
 
 fn perform(act: Act) {
     match act {
         Act::None => {}
-        Act::Close => close(),
+        Act::Close => {
+            crate::ui::settings::end_tool_capture();
+            close();
+        }
         Act::Tab(t) => WIN.with(|c| {
             if let Some(w) = c.borrow_mut().as_mut() {
                 w.go(t);
@@ -635,6 +641,14 @@ fn perform(act: Act) {
         }
         Act::CancelKey => {
             flyout::end_capture();
+            refresh();
+        }
+        Act::SetToolKey(k) => {
+            crate::ui::settings::set_captured_tool_key(k);
+            refresh();
+        }
+        Act::CancelToolKey => {
+            crate::ui::settings::end_tool_capture();
             refresh();
         }
         Act::Do(item) => {
@@ -658,6 +672,19 @@ fn perform(act: Act) {
                 Item::HistoryKeep => crate::ui::settings::toggle_history_keep(),
                 Item::Menu(_) | Item::Look(_) | Item::Focus(_) | Item::Far(_) | Item::Count(_) | Item::Grad | Item::Preset(_) => crate::ui::settings::pick_menu(item),
                 Item::MenuSw(i) => crate::ui::settings::toggle_menu_switch(i),
+                Item::KeysSub(sub) => {
+                    flyout::end_capture();
+                    crate::ui::settings::set_keys_sub(sub);
+                }
+                Item::ToolKey(i) => {
+                    flyout::end_capture();
+                    crate::ui::settings::start_tool_capture(i);
+                }
+                Item::ResetToolKeys => {
+                    flyout::end_capture();
+                    crate::ui::settings::end_tool_capture();
+                    config::reset_tool_shortcuts();
+                }
                 Item::ResetKeys => {
                     flyout::end_capture();
                     // (all together: if another app holds one of the defaults, the shortcuts
@@ -777,6 +804,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 Some(i) => Act::Do(i),
                 None => Act::None,
             }),
+            // Waiting for an annotation tool shortcut: Esc cancels, Backspace/Delete clears,
+            // unmodified A-Z or Space sets the shortcut.
+            WM_KEYDOWN if crate::ui::settings::capturing_tool().is_some() => {
+                let vk = wp as u16;
+                let mods = GetKeyState(VK_CONTROL as i32) < 0 || GetKeyState(VK_MENU as i32) < 0 || GetKeyState(VK_LWIN as i32) < 0 || GetKeyState(VK_RWIN as i32) < 0;
+                if vk == VK_ESCAPE {
+                    Some(Act::CancelToolKey)
+                } else if vk == VK_BACK || vk == VK_DELETE {
+                    Some(Act::SetToolKey(0))
+                } else if vk == VK_SPACE && !mods {
+                    Some(Act::SetToolKey(b' '))
+                } else if (0x41..=0x5A).contains(&vk) && !mods {
+                    Some(Act::SetToolKey(vk as u8))
+                } else {
+                    Some(Act::None)
+                }
+            }
             // Waiting for a shortcut: the first key that is not a modifier, with the modifiers
             // held. Print Screen only ever sends a key-up.
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP if capturing().is_some() => {

@@ -9288,6 +9288,31 @@ fn single_key_tool_shortcuts_select_and_toggle_tools_like_macshot() {
 }
 
 #[test]
+fn custom_tool_shortcuts_remap_and_clear_bindings() {
+    let _one = crate::config::PRESET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let before = crate::config::tool_shortcuts();
+    // Remap Rectangle (slot 2) to Q, and clear Arrow (slot 0) to 0.
+    crate::config::set_tool_shortcut(2, b'Q');
+    crate::config::set_tool_shortcut(0, 0);
+
+    let mut o = ov();
+    assert_eq!(o.key_down(Key::Letter(b'R'), false, false), Action::None);
+    assert_eq!(o.tool, Tool::None);
+    assert_eq!(o.key_down(Key::Letter(b'A'), false, false), Action::None);
+    assert_eq!(o.tool, Tool::None);
+    assert_eq!(o.key_down(Key::Letter(b'Q'), false, false), Action::None);
+    assert_eq!(o.tool, Tool::Shape);
+    assert_eq!(o.vars[Tool::Shape.idx()], 0);
+    assert_eq!(Tool::Shape.shortcut(0).as_deref(), Some("Q"));
+    assert_eq!(Tool::Arrow.shortcut(0), None);
+
+    crate::config::reset_tool_shortcuts();
+    for (i, k) in before.into_iter().enumerate() {
+        crate::config::set_tool_shortcut(i, k);
+    }
+}
+
+#[test]
 fn tool_shortcuts_do_not_hijack_typing_or_preselection_guides() {
     // Before selection: guides color-copy C still works and tool shortcuts do not activate.
     let mut o = overlay_at(1.0);
