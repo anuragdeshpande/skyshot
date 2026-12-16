@@ -43,13 +43,22 @@ pub fn crop(shot: &Shot, l: i32, t: i32, r: i32, b: i32, arrows: &[Mark]) -> Opt
     let (w, h) = ((r - l) as usize, (b - t) as usize);
     let mut px = vec![0u8; w * h * 4];
     let sw = shot.w as usize;
-    // The marks are drawn where the overlay draws them: on the whole picture, at the screen's
-    // own coordinates, kept to the selection; the rectangle is cut out of that. Drawn on the
-    // cut-out piece instead, a smooth edge came out a shade different in a pixel or two.
-    let mut marked: Vec<u8> = Vec::new();
+    // The marks are drawn where the overlay draws them: at the screen's own coordinates, kept
+    // to the selection; the rectangle is cut out of that. Drawn on the cut-out piece instead, a
+    // smooth edge came out a shade different in a pixel or two. They are drawn on the top left
+    // part of the picture that holds the selection and every mark whole, with room to spare
+    // (`marked_part`): the same coordinates, nothing cut off that the whole picture keeps, so
+    // the same pixels, without a copy of the whole screen (all of a 4K screen for a small
+    // area with one arrow; three screens of it with three monitors).
+    let (mut marked, mut mw): (Vec<u8>, usize) = (Vec::new(), sw);
     if !arrows.is_empty() {
-        marked = shot.px.clone();
-        if let Some(mut pm) = tiny_skia::PixmapMut::from_bytes(&mut marked, shot.w as u32, shot.h as u32) {
+        let (gw, gh) = marked_part(shot.w, shot.h, r, b, arrows);
+        marked = Vec::with_capacity(gw * gh * 4);
+        for row in shot.px.chunks_exact(sw * 4).take(gh) {
+            marked.extend_from_slice(&row[..gw * 4]);
+        }
+        mw = gw;
+        if let Some(mut pm) = tiny_skia::PixmapMut::from_bytes(&mut marked, gw as u32, gh as u32) {
             // (the spotlights dim the rest of the picture, under everything else drawn on it)
             crate::draw::draw_spots(&mut pm, arrows, (l as f32, t as f32, r as f32, b as f32), 0.0, 0.0, 1.0);
             for a in arrows {
@@ -59,10 +68,45 @@ pub fn crop(shot: &Shot, l: i32, t: i32, r: i32, b: i32, arrows: &[Mark]) -> Opt
     }
     let from: &[u8] = if marked.is_empty() { &shot.px } else { &marked };
     for row in 0..h {
-        let s = ((t as usize + row) * sw + l as usize) * 4;
+        let s = ((t as usize + row) * mw + l as usize) * 4;
         px[row * w * 4..(row + 1) * w * 4].copy_from_slice(&from[s..s + w * 4]);
     }
     Some(Image { w: w as u32, h: h as u32, px })
+}
+
+/// The width and height of the top left part of a picture of `sw` x `sh` that marks are drawn
+/// on for `crop`: past the selection's right and bottom edges (`r`, `b`) and past all that
+/// each mark can reach, with room to spare; the whole picture where that is further than its
+/// edge, or a mark's place cannot be told.
+fn marked_part(sw: i32, sh: i32, r: i32, b: i32, marks: &[Mark]) -> (usize, usize) {
+    let (mut right, mut bottom) = (r as f32, b as f32);
+    for m in marks {
+        let (_, _, mut mr, mut mb) = m.bbox();
+        // (how far a stroke, a head, a shadow or text can stand out from its box, and more)
+        let size = match m {
+            Mark::Arrow(a) => {
+                let (cx, cy) = a.ctrl();
+                (mr, mb) = (mr.max(cx), mb.max(cy));
+                a.width
+            }
+            Mark::Rect { width, .. } | Mark::Shape { width, .. } => *width,
+            Mark::Pen { width, marker, .. } => crate::draw::pen_width(*width, *marker),
+            Mark::Text { px, .. } | Mark::Callout { px, .. } | Mark::Label { px, .. } => *px,
+            Mark::Step { r, .. } => *r,
+            Mark::Lens { l, t, r, b, sx, sy } => {
+                (mr, mb) = (mr.max(*sx + (r - l).abs() + (b - t).abs()), mb.max(*sy + (r - l).abs() + (b - t).abs()));
+                0.0
+            }
+            Mark::Blur { .. } | Mark::BlurShape { .. } | Mark::Pixel { .. } | Mark::Spot { .. } => 0.0,
+        };
+        let reach = 64.0 + 8.0 * size;
+        let (mr, mb) = (mr + reach, mb + reach);
+        if !(mr.is_finite() && mb.is_finite()) {
+            return (sw as usize, sh as usize);
+        }
+        (right, bottom) = (right.max(mr), bottom.max(mb));
+    }
+    ((right.ceil() as i64).clamp(r as i64, sw as i64) as usize, (bottom.ceil() as i64).clamp(b as i64, sh as i64) as usize)
 }
 
 /// Makes everything outside the freeform outline `pts` (in the picture's own pixels)
@@ -819,5 +863,77 @@ mod tests {
             times.sort_by(|a, b| a.total_cmp(b));
             eprintln!("4K PNG {name}: median {:.1} ms, best {:.1} ms, {:.2} MB", times[4], times[0], size as f64 / 1048576.0);
         }
+    }
+
+    /// The picture with its marks as `crop` made it before `marked_part`: drawn on a copy of the
+    /// whole screen.
+    fn crop_on_whole(shot: &Shot, l: i32, t: i32, r: i32, b: i32, marks: &[Mark]) -> Image {
+        let mut marked = shot.px.clone();
+        {
+            let mut pm = tiny_skia::PixmapMut::from_bytes(&mut marked, shot.w as u32, shot.h as u32).unwrap();
+            crate::draw::draw_spots(&mut pm, marks, (l as f32, t as f32, r as f32, b as f32), 0.0, 0.0, 1.0);
+            for a in marks {
+                crate::draw::draw_mark_in(&mut pm, a, 0.0, 0.0, 1.0, Some((l, t, r, b)));
+            }
+        }
+        let whole = Shot { x: 0, y: 0, w: shot.w, h: shot.h, px: marked };
+        crop(&whole, l, t, r, b, &[]).unwrap()
+    }
+
+    /// Marks of every kind drawn for a picture are the same pixels, to the last one, as when
+    /// they were drawn on a copy of the whole screen: in an area in the middle, at the
+    /// screen's edges, with marks that run out of the area, past the screen's edge, bent,
+    /// very wide, a lens that shows a place far from it.
+    #[test]
+    fn the_marks_are_drawn_as_on_the_whole_screen() {
+        use crate::draw::{Arrow, ShapeKind};
+        let (sw, sh) = (900, 600);
+        let shot = Shot { x: 0, y: 0, w: sw, h: sh, px: screen_like(sw as u32, sh as u32).px };
+        let c = crate::ui::overlay::COLORS[0];
+        let marks_at = |x: f32, y: f32| -> Vec<Mark> {
+            let mut bent = Arrow::new(x, y, x + 260.0, y + 40.0, c, 6.0);
+            (bent.bx, bent.by) = (30.0, 120.0);
+            let mut two = Arrow::new(x + 300.0, y + 200.0, x - 40.0, y + 10.0, c, 22.0);
+            two.heads = 2;
+            vec![
+                Mark::Arrow(bent),
+                Mark::Arrow(two),
+                Mark::Arrow(Arrow::new(x + 10.5, y + 300.3, x + 700.0, y + 520.7, c, 40.0)),
+                Mark::Rect { l: x - 20.3, t: y + 5.0, r: x + 140.7, b: y + 90.2, color: c, width: 9.0 },
+                Mark::Shape { l: x + 40.0, t: y + 60.0, r: x + 200.5, b: y + 180.0, color: c, width: 7.0, kind: ShapeKind::Star },
+                Mark::Shape { l: x + 100.0, t: y - 30.0, r: x + 260.0, b: y + 70.0, color: c, width: 5.0, kind: ShapeKind::Ellipse },
+                Mark::Shape { l: x + 150.0, t: y + 150.0, r: x + 230.0, b: y + 240.0, color: c, width: 5.0, kind: ShapeKind::Triangle },
+                Mark::Pen { pts: vec![(x, y + 100.0), (x + 50.3, y + 140.0), (x + 90.0, y + 90.6), (x + 400.0, y + 330.0)], color: c, width: 6.0, marker: false },
+                Mark::Pen { pts: vec![(x + 20.0, y + 200.0), (x + 300.0, y + 210.0)], color: c, width: 10.0, marker: true },
+                Mark::Text { x: x + 30.4, y: y + 250.6, text: "Marks at the edge".into(), color: c, px: 28.0 },
+                Mark::Callout { x: x + 220.0, y: y + 20.0, text: "Callout".into(), color: c, px: 20.0, dx: 60.0, dy: -40.0 },
+                Mark::Label { x: x + 260.0, y: y + 280.0, text: "Label".into(), color: c, px: 18.0 },
+                Mark::Step { x: x + 10.0, y: y + 10.0, n: 3, color: c, r: 16.0 },
+                Mark::Blur { l: x + 60.0, t: y + 20.0, r: x + 200.0, b: y + 120.0, k: 1.0 },
+                Mark::BlurShape { l: x + 220.0, t: y + 100.0, r: x + 320.0, b: y + 220.0, k: 1.0, pts: vec![(0.0, 0.0), (1.0, 0.2), (0.6, 1.0)] },
+                Mark::Pixel { l: x + 120.0, t: y + 200.0, r: x + 260.0, b: y + 300.0, k: 1.0 },
+                Mark::Spot { l: x + 30.0, t: y + 30.0, r: x + 160.0, b: y + 130.0 },
+                Mark::Lens { l: x + 150.0, t: y + 40.0, r: x + 250.0, b: y + 140.0, sx: x + 500.0, sy: y + 380.0 },
+            ]
+        };
+        let mut checked = 0;
+        for (l, t, r, b) in [(200, 150, 520, 400), (0, 0, 300, 200), (600, 380, 900, 600), (10, 300, 890, 590), (0, 0, 900, 600)] {
+            for (x, y) in [(l as f32 + 20.0, t as f32 + 15.0), (r as f32 - 60.0, b as f32 - 50.0), (l as f32 - 100.0, t as f32 - 80.0)] {
+                let marks = marks_at(x, y);
+                // (each kind alone, and all of them together)
+                for (k, one) in (0..marks.len()).map(|k| vec![marks[k].clone()]).chain(std::iter::once(marks.clone())).enumerate() {
+                    let ours = crop(&shot, l, t, r, b, &one).unwrap();
+                    let whole = crop_on_whole(&shot, l, t, r, b, &one);
+                    assert!(ours.px == whole.px, "area {:?}, marks at {:?}: mark {k} (all of them: {})", (l, t, r, b), (x, y), marks.len());
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 5 * 3 * 19);
+        // (only the part that holds them is copied: here much less than the whole screen)
+        let (gw, gh) = marked_part(sw, sh, 300, 200, &[Mark::Rect { l: 20.0, t: 20.0, r: 100.0, b: 100.0, color: c, width: 4.0 }]);
+        assert!(gw * gh < (sw * sh / 2) as usize, "{gw} x {gh}");
+        // (and the whole picture where a mark reaches past every bound)
+        assert_eq!(marked_part(sw, sh, 300, 200, &[Mark::Rect { l: 20.0, t: 20.0, r: f32::INFINITY, b: 100.0, color: c, width: 4.0 }]), (900, 600));
     }
 }
