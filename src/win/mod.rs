@@ -20,6 +20,8 @@ pub mod print;
 pub mod printers;
 pub mod quick;
 pub mod rec;
+#[cfg(feature = "measure")]
+pub mod repeat;
 pub mod scroll;
 pub mod secret;
 pub mod settings;
@@ -32,6 +34,8 @@ pub mod thumb;
 pub mod toast;
 pub mod trim;
 pub mod update;
+#[cfg(any(test, feature = "measure"))]
+pub mod weigh;
 pub mod welcome;
 
 use crate::{config, draw, icon, output};
@@ -289,7 +293,7 @@ fn menu_capture_msg() -> u32 {
 const MENU_CAPTURE_TAKEN: usize = 0x5C5;
 
 /// How long ago this process was started, ms (None: Windows would not say).
-fn since_started() -> Option<u64> {
+pub(crate) fn since_started() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
     unsafe {
@@ -1134,6 +1138,15 @@ pub fn run() {
             return;
         }
 
+        // `--selftest-repeat report.txt` (test mode): every action repeated many times, then
+        // Skyshot at rest, measured (repeat.rs); in a window station of its own.
+        // (only in a measuring build: `--features measure`)
+        let repeating = cfg!(feature = "measure") && args.len() == 3 && args[1] == "--selftest-repeat" && test_mode();
+        #[cfg(feature = "measure")]
+        if repeating && !repeat::inside() {
+            std::process::exit(repeat::launch());
+        }
+
         // `skyshot --shot`: one capture and exit, without the tray icon or hotkeys.
         // `skyshot --check-update`: one look for a newer version, by hand, and exit (for tests).
         let checking = args.len() == 2 && args[1] == "--check-update";
@@ -1168,7 +1181,7 @@ pub fn run() {
         let oneshot = checking || text_shot || capture || (args.len() == 2 && args[1] == "--shot");
         ONESHOT.with(|o| o.set(oneshot));
 
-        if !oneshot {
+        if !oneshot && !repeating {
             let m = CreateMutexW(std::ptr::null(), 0, wide("Skyshot_SingleInstance").as_ptr());
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 // Another Skyshot runs: this one goes. But a copy that hangs (one run from
@@ -1218,6 +1231,16 @@ End skyshot.exe in Task Manager, then start Skyshot again.").as_ptr(), wide("Sky
             if !overlay::is_open() {
                 return;
             }
+        } else if repeating {
+            // (as an ordinary start has it, without the tray icon, the shortcuts, the
+            // right-click entries, updates and sharing)
+            crate::ui::settings::warm_text();
+            crate::history::start();
+            clip::start(hwnd);
+            history::warm();
+            #[cfg(feature = "measure")]
+            repeat::run(&args[2]);
+            return;
         } else {
             // Earlier versions asked for autostart with a Run entry that Windows ignored: turn
             // (the right-click entries, of the desktop and of folders, follow this program,

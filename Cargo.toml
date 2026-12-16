@@ -11,6 +11,10 @@ repository = "https://github.com/zoranmod/skyshot"
 # the updater, Whole page's Auto and the history's click to paste. Never on for Windows nor
 # for the GitHub build.
 appstore = []
+# The measuring test of Windows (`--selftest-repeat`, src/win/repeat.rs): every action repeated
+# many times, then Skyshot at rest, weighed. Only for measuring builds
+# (`cargo build --release --features measure`): an ordinary Skyshot does not carry it.
+measure = []
 
 [dependencies]
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }

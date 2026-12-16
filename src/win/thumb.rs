@@ -553,6 +553,13 @@ impl Thumb {
     }
 }
 
+/// For the measuring test (repeat.rs): the frames of the last way in, how many, and how long
+/// they took to draw and show in all and at most (ms).
+#[cfg(feature = "measure")]
+pub fn test_frames() -> (u32, f32, f32) {
+    FRAMES.with(|f| f.get())
+}
+
 pub fn is_open() -> bool {
     THUMB.with(|t| t.try_borrow().map(|g| g.is_some()).unwrap_or(true))
 }

@@ -1411,6 +1411,40 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
+/// For the measuring test (`--selftest-repeat`, repeat.rs): the window of the overlay that is
+/// open.
+#[cfg(feature = "measure")]
+pub fn test_window() -> Option<HWND> {
+    OV.with(|o| o.try_borrow().ok().and_then(|g| g.as_ref().map(|h| h.hwnd)))
+}
+
+/// For the same: one of the overlay's commands done on the area chosen, as its button does it.
+#[cfg(feature = "measure")]
+pub fn test_perform(act: Action) {
+    if let Some(hwnd) = test_window() {
+        perform(hwnd, act);
+    }
+}
+
+/// For the same: the overlay closed at once, whatever it is doing.
+#[cfg(feature = "measure")]
+pub fn test_close() {
+    if let Some(hwnd) = test_window() {
+        close(hwnd);
+    }
+}
+
+/// For the same: a countdown of Delay capture begun on the area chosen, as its button begins it.
+#[cfg(feature = "measure")]
+pub fn test_count(secs: u8) -> bool {
+    let Some(hwnd) = test_window() else { return false };
+    let begun = OV.with(|o| o.borrow_mut().as_mut().is_some_and(|h| h.ov.count_start(crate::ui::overlay::Btn::Delay, secs)));
+    if begun {
+        perform(hwnd, Action::Count);
+    }
+    begun
+}
+
 /// Closes the overlay: what the next capture starts from is kept (`keep`), and the window goes.
 fn close(hwnd: HWND) {
     keep();
