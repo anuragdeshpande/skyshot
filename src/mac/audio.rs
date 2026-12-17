@@ -18,6 +18,25 @@ pub const CHANNELS: usize = 2;
 /// written out (a microphone's packets come a little later than the computer's).
 pub const OPEN_S: f64 = 0.3;
 
+/// How far (samples) a packet's own moment may be from the end of the one before from the same
+/// source and still be joined straight on to it: 20 ms. As on Windows (win/audio.rs `JOIN`):
+/// the moments jitter a little, and packets each placed by its own overlap or leave gaps of a
+/// few samples, heard as crackling. Further off (a silence, a drift that far), the packet goes
+/// by its own moment again.
+pub const JOIN: i64 = RATE as i64 / 50;
+
+/// Where a packet of `len` samples goes whose own moment falls on `at`: straight after the one
+/// before (`next`, where that one ended) when it is within `JOIN` of it, else at `at`. `next`
+/// becomes where this one ends.
+pub fn join(next: &mut Option<i64>, at: i64, len: i64) -> i64 {
+    let at = match *next {
+        Some(n) if (at - n).abs() <= JOIN => n,
+        _ => at,
+    };
+    *next = Some(at + len);
+    at
+}
+
 /// The sound of a film still being made: two channels interleaved, from `start` (in samples
 /// on the film's timeline: what is before it is written) on.
 #[derive(Default)]
@@ -358,6 +377,22 @@ mod tests {
         m.place(31, &tone(2, 0.8));
         assert_eq!(m.take(33).unwrap().1[0], 1.0);
         assert!(m.take(33).is_none());
+    }
+
+    #[test]
+    fn packets_whose_moments_jitter_join_without_gaps_or_overlaps() {
+        let mut next = None;
+        let mut m = Mix::default();
+        let jitter = [0i64, 37, -41, 12, -48, 29, 0, -5, 44, -30];
+        for (k, j) in jitter.iter().enumerate() {
+            let at = join(&mut next, k as i64 * 480 + j, 480);
+            assert_eq!(at, k as i64 * 480, "packet {k}");
+            m.place(at, &tone(480, 0.25));
+        }
+        assert!(m.take(4800).unwrap().1.iter().all(|v| (*v - 0.25).abs() < 1e-6), "a gap or an overlap");
+        // (far from where the last ended, after a silence: its own moment)
+        assert_eq!(join(&mut next, 4800 + 9600, 480), 4800 + 9600);
+        assert_eq!(join(&mut next, 4800 + 9600 + 480 + 10, 480), 4800 + 9600 + 480);
     }
 
     #[test]

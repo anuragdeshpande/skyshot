@@ -18,13 +18,15 @@ thread_local! {
     static BEEP: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
 }
 
-/// A beep: 1 kHz, 80 ms, as a WAV file.
+/// A beep: 1 kHz, 80 ms, as a WAV file (`SKYSHOT_SOUND_SYNC_TEST=tone`: a steady 440 Hz tone
+/// of 3 s instead, whose film must have no click in it).
 fn beep_wav() -> Vec<u8> {
     let rate = 48_000u32;
-    let n = rate as usize * 80 / 1000;
+    let (ms, hz) = if tone() { (3000, 440.0) } else { (80, 1000.0) };
+    let n = rate as usize * ms / 1000;
     let mut data = Vec::with_capacity(n * 2);
     for i in 0..n {
-        let v = ((i as f32 / rate as f32) * 1000.0 * std::f32::consts::TAU).sin() * 0.8;
+        let v = ((i as f32 / rate as f32) * hz * std::f32::consts::TAU).sin() * 0.8;
         data.extend_from_slice(&((v * 32767.0) as i16).to_le_bytes());
     }
     let mut w = Vec::new();
@@ -81,6 +83,10 @@ pub fn draw(dirty: objc2_foundation::NSRect) {
     });
 }
 
+fn tone() -> bool {
+    super::test_env("SKYSHOT_SOUND_SYNC_TEST").as_deref() == Some("tone")
+}
+
 pub fn run() {
     let Some(s) = super::capture::screens().first().cloned() else { return super::log("sound test: no screen") };
     let (w, h) = (240.0, 160.0);
@@ -109,7 +115,7 @@ pub fn run() {
         super::rec::start(x + 20.0, y + 20.0, w - 40.0, h - 40.0, scale, false);
         super::log(&format!("sound test: recording {}", super::rec::active()));
     });
-    for t in [1.8, 2.8, 3.8] {
+    for t in if tone() { vec![1.5] } else { vec![1.8, 2.8, 3.8] } {
         later(t, flash);
     }
     later(1.9, move || {
@@ -126,7 +132,9 @@ pub fn run() {
     });
     later(4.4, super::rec::toggle_pause);
     later(5.6, super::rec::toggle_pause);
-    later(6.2, flash);
+    if !tone() {
+        later(6.2, flash);
+    }
     later(7.2, super::rec::stop);
     later(10.0, || {
         let file = super::thumb::test_card().and_then(|(_, f)| f);
@@ -215,6 +223,9 @@ fn read_back(path: &std::path::Path) {
         let _: () = msg_send![&*aset, setObject: &*no, forKey: &*NSString::from_str("AVLinearPCMIsBigEndianKey")];
         let mut beeps = Vec::new();
         let (mut samples, mut quiet, mut loudest) = (0usize, 1_000_000usize, 0f32);
+        let (mut prev, mut clicks, mut biggest): (Option<f32>, Vec<f64>, f32) = (None, Vec::new(), 0.0);
+        let mut env: Vec<f32> = Vec::new();
+        let mut steps: Vec<(f64, f32)> = Vec::new();
         let has_sound = match reader(&asset, "soun", &aset) {
             Some((_r, out)) => {
                 loop {
@@ -229,6 +240,24 @@ fn read_back(path: &std::path::Path) {
                     if let Some(s) = super::audio::samples_of(sb) {
                         for (i, f) in s.chunks_exact(2).enumerate() {
                             let v = f[0].abs().max(f[1].abs());
+                            // (a jump between two samples far beyond what a 440 Hz tone makes:
+                            // a click, where packets met badly)
+                            if let Some(p) = prev {
+                                let d: f32 = (f[0] - p).abs();
+                                if d > 0.15 && v > 0.01 {
+                                    clicks.push(t0 + i as f64 / super::audio::RATE as f64);
+                                }
+                                if v > 0.01 && d > biggest {
+                                    steps.push((t0 + i as f64 / super::audio::RATE as f64, d));
+                                }
+                                biggest = biggest.max(if v > 0.01 { d } else { 0.0 });
+                            }
+                            prev = Some(f[0]);
+                            let k = ((t0 + i as f64 / super::audio::RATE as f64) * 10.0) as usize;
+                            if env.len() <= k {
+                                env.resize(k + 1, 0.0);
+                            }
+                            env[k] = env[k].max(v);
                             loudest = loudest.max(v);
                             if v > 0.05 {
                                 if quiet > 2400 {
@@ -250,6 +279,9 @@ fn read_back(path: &std::path::Path) {
         let ms = |v: &[f64]| v.iter().map(|t| (t * 1000.0).round() as i64).collect::<Vec<_>>();
         super::log(&format!("sound test: {frames} frames, the picture turns white at {:?} ms", ms(&flashes)));
         super::log(&format!("sound test: a sound track {has_sound}, {:.2} s of it, loudest {loudest:.2}; beeps begin at {:?} ms", samples as f64 / super::audio::RATE as f64, ms(&beeps)));
+        super::log(&format!("sound test: the biggest step between two samples where there is sound {biggest:.3}; clicks at {:?} ms", ms(&clicks)));
+        super::log(&format!("sound test: loudest in each tenth of a second {:?}", env.iter().map(|v| (v * 100.0).round() as i32).collect::<Vec<_>>()));
+        super::log(&format!("sound test: where the step grew {:?}", steps.iter().rev().take(4).map(|(t, d)| ((t * 1000.0).round() as i64, (d * 1000.0).round() as i32)).collect::<Vec<_>>()));
         let gaps: Vec<i64> = flashes.iter().zip(&beeps).map(|(f, b)| ((b - f) * 1000.0).round() as i64).collect();
         super::log(&format!("sound test: each beep after its flash by {gaps:?} ms"));
     }

@@ -117,6 +117,9 @@ struct Shared {
 struct Sound {
     input: Obj,
     mix: audio::Mix,
+    /// Where the last packet of each source ended (the computer's, the microphone's): the
+    /// next is joined on to it (`audio::join`).
+    next: [Option<i64>; 2],
 }
 
 impl Shared {
@@ -155,14 +158,24 @@ impl Shared {
 
     /// One packet of sound (the computer's or the microphone's), put on the film where it was
     /// heard; what is old enough is written.
-    unsafe fn sound(&mut self, buf: *mut CMSampleBuffer) {
+    unsafe fn sound(&mut self, buf: *mut CMSampleBuffer, source: usize) {
         if self.done || self.failed || self.sound.is_none() {
             return;
         }
-        let Some(at) = audio::heard_at(buf).and_then(|h| self.film_at(h)) else { return };
-        let Some(samples) = audio::samples_of(buf) else { return };
+        let heard = audio::heard_at(buf);
+        let film = heard.and_then(|h| self.film_at(h));
+        let samples = audio::samples_of(buf);
+        // (`SKYSHOT_SOUND_LOG`, for the tests: each packet as it comes)
+        if super::test_env("SKYSHOT_SOUND_LOG").is_some() {
+            let loud = samples.as_ref().map(|s| s.iter().fold(0f32, |m, v| m.max(v.abs()))).unwrap_or(-1.0);
+            super::log(&format!("sound packet {source}: heard {:?} (now {:.3}), film {film:?}, {} frames, loudest {loud:.2}; t0 {:?}, pauses {:?} {:?}", heard.map(|h| (h * 1000.0).round() / 1000.0), audio::host_now(), samples.as_ref().map(|s| s.len() / 2).unwrap_or(0), self.t0_host, self.pauses, self.pause_host));
+        }
+        let Some(at) = film else { return };
+        let Some(samples) = samples else { return };
         let Some(snd) = self.sound.as_mut() else { return };
-        snd.mix.place((at * audio::RATE as f64).round() as i64, &samples);
+        let len = (samples.len() / audio::CHANNELS) as i64;
+        let pos = audio::join(&mut snd.next[source.min(1)], (at * audio::RATE as f64).round() as i64, len);
+        snd.mix.place(pos, &samples);
         let upto = snd.mix.latest - (audio::OPEN_S * audio::RATE as f64) as i64;
         self.write_sound(upto, false);
     }
@@ -292,7 +305,7 @@ define_class!(
             unsafe {
                 if kind == 1 || kind == 2 {
                     if let Ok(mut s) = self.ivars().shared.lock() {
-                        s.sound(buf);
+                        s.sound(buf, kind as usize - 1);
                     }
                     return;
                 }
@@ -547,7 +560,7 @@ pub fn start_from(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool, from: 
         shared.writer = Some(writer);
         shared.input = Some(input);
         shared.adaptor = Some(adaptor);
-        shared.sound = snd.map(|input| Sound { input, mix: audio::Mix::default() });
+        shared.sound = snd.map(|input| Sound { input, mix: audio::Mix::default(), next: [None; 2] });
     }
     let shared = Arc::new(Mutex::new(shared));
 

@@ -948,7 +948,8 @@ mod mf {
     /// The sound of a recording on its way into the film: each source's packets placed on the
     /// film's timeline, and how many frames are written.
     struct Ear {
-        pieces: Vec<(usize, std::collections::VecDeque<super::super::audio::Piece>)>,
+        /// Each source's pieces, and where its last packet ended (`audio::join`).
+        pieces: Vec<(usize, std::collections::VecDeque<super::super::audio::Piece>, Option<i64>)>,
         written: i64,
     }
 
@@ -958,26 +959,26 @@ mod mf {
             for src in &cap.sources {
                 src.take();
             }
-            for (_, q) in &mut self.pieces {
+            for (_, q, next) in &mut self.pieces {
                 q.clear();
+                *next = None;
             }
         }
 
         /// Writes the sound from where it is up to frame `upto` (silence where nothing was
         /// heard, a muted source left out).
         unsafe fn write_to(&mut self, writer: &IMFSinkWriter, stream: u32, cap: &super::super::audio::Capture, t0q: u64, held: &Duration, upto: i64) -> Result<()> {
-            use super::super::audio::{frame_of, place, to_i16, Piece, CHANNELS, LIVE, RATE};
+            use super::super::audio::{frame_of, join, place, to_i16, Piece, CHANNELS, LIVE, RATE};
             let held = (held.as_nanos() / 100) as u64;
             for src in &cap.sources {
-                let pieces = match self.pieces.iter_mut().find(|(w, _)| *w == src.which) {
-                    Some((_, q)) => q,
-                    None => {
-                        self.pieces.push((src.which, Default::default()));
-                        &mut self.pieces.last_mut().unwrap().1
-                    }
-                };
+                if !self.pieces.iter().any(|(w, _, _)| *w == src.which) {
+                    self.pieces.push((src.which, Default::default(), None));
+                }
+                let (_, pieces, next) = self.pieces.iter_mut().find(|(w, _, _)| *w == src.which).unwrap();
                 for p in src.take() {
-                    pieces.push_back(Piece { at: frame_of(p.at, t0q, held), samples: p.samples });
+                    let len = (p.samples.len() / CHANNELS) as i64;
+                    let at = join(next, frame_of(p.at, t0q, held), len);
+                    pieces.push_back(Piece { at, samples: p.samples });
                 }
             }
             if upto <= self.written {
@@ -985,7 +986,7 @@ mod mf {
             }
             let frames = (upto - self.written) as usize;
             let mut mix = vec![0.0f32; frames * CHANNELS];
-            for (which, q) in &mut self.pieces {
+            for (which, q, _) in &mut self.pieces {
                 let gain = if LIVE.muted[*which].load(Ordering::SeqCst) { 0.0 } else { 1.0 };
                 place(q, self.written, &mut mix, gain);
             }
@@ -1170,6 +1171,39 @@ mod mf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A recording of a steady made-up tone that comes in packets of uneven length whose moments
+    /// jitter as a real device's do (`SKYSHOT_REC_FAKE=tone`): the film's sound is the tone
+    /// without a click, no sample doubled and none missing (placed each by its own moment, the
+    /// packets overlapped and left gaps, heard as crackling, 17 Dec 2026). Run by hand,
+    /// `cargo test --release -- --ignored a_steady_tone`.
+    #[test]
+    #[ignore]
+    fn a_steady_tone_comes_out_without_a_click() {
+        std::env::set_var("SKYSHOT_TESTS", "1");
+        std::env::set_var("SKYSHOT_REC_FAKE", "tone");
+        let path = std::env::temp_dir().join(format!("skyshot-tone-{}.mp4", std::process::id()));
+        let (stop, paused, first) = (Arc::new(AtomicBool::new(false)), AtomicBool::new(false), AtomicBool::new(false));
+        let s2 = stop.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(3000));
+            s2.store(true, Ordering::SeqCst);
+        });
+        mf::record(0, 0, 320, 240, &path, &stop, &paused, &first).expect("recorded");
+        t.join().unwrap();
+        let (s, rate) = super::super::film::sound_samples(&path).expect("read back");
+        let _ = std::fs::remove_file(&path);
+        // (the part where the tone plays throughout: from 0.5 s to 0.3 s before the end)
+        let (a, b) = (rate as usize / 2, s.len().saturating_sub(rate as usize * 3 / 10));
+        assert!(b > a + rate as usize, "{} samples", s.len());
+        let part = &s[a..b];
+        let peak = part.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        // (a 440 Hz tone of 0.4 moves at most 0.023 from one sample to the next)
+        let (i, jump) = part.windows(2).map(|w| (w[1] - w[0]).abs()).enumerate().fold((0, 0.0f32), |m, (i, d)| if d > m.1 { (i, d) } else { m });
+        eprintln!("peak {peak:.3}, the largest step {jump:.4} at {:.3} s", (a + i) as f32 / rate as f32);
+        assert!((0.3..0.5).contains(&peak), "the tone is {peak}");
+        assert!(jump < 0.06, "a click of {jump} at {:.3} s", (a + i) as f32 / rate as f32);
+    }
 
     /// A recording with sound, of a made-up screen and sound that flash together once a second
     /// (`SKYSHOT_REC_FAKE`), paused for 0.8 s in the middle: in the film each flash of the

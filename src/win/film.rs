@@ -309,6 +309,41 @@ pub fn cut(from: &Path, to: &Path, start_ms: u64, end_ms: u64) -> bool {
     good
 }
 
+/// Tests: the film's sound, its first channel, decoded (-1 to 1), and its rate.
+#[cfg(test)]
+pub fn sound_samples(path: &Path) -> Option<(Vec<f32>, u32)> {
+    with_mf(|| unsafe {
+        let url = HSTRING::from(path.as_os_str());
+        let a = MFCreateSourceReaderFromURL(&url, None::<&IMFAttributes>)?;
+        a.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+        a.SetStreamSelection(AUDIO, true)?;
+        let pcm = MFCreateMediaType()?;
+        pcm.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+        pcm.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+        pcm.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+        a.SetCurrentMediaType(AUDIO, None, &pcm)?;
+        let got = a.GetCurrentMediaType(AUDIO)?;
+        let (rate, ch) = (got.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?, got.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)? as usize);
+        let mut out = Vec::new();
+        loop {
+            let (mut flags, mut sample) = (0u32, None);
+            a.ReadSample(AUDIO, 0, None, Some(&mut flags), None, Some(&mut sample))?;
+            let Some(s) = sample else {
+                if flags & END != 0 {
+                    break;
+                }
+                continue;
+            };
+            let buf = s.ConvertToContiguousBuffer()?;
+            let (mut p, mut n) = (std::ptr::null_mut(), 0u32);
+            buf.Lock(&mut p, None, Some(&mut n))?;
+            out.extend(std::slice::from_raw_parts(p as *const i16, n as usize / 2).chunks(ch).map(|f| f[0] as f32 / 32767.0));
+            buf.Unlock()?;
+        }
+        Ok((out, rate))
+    })
+}
+
 /// Tests: when the picture turns white (ms from the film's start, the centre pixel's change)
 /// and when the sound begins after a silence (ms, louder than 0.1 after 50 ms below it), for
 /// checking that a recording's sound stays with its picture (see audio::fake_flash).
