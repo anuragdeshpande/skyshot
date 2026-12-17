@@ -215,6 +215,12 @@ pub fn toggle() {
 /// Opens the window: pinned, where it was left; otherwise in the middle of the screen the
 /// pointer is on.
 pub fn open() {
+    // (the history is off and holds nothing: there is nothing to show, and a note says why, as
+    // on Windows)
+    if !crate::history::on() && crate::history::summary().is_empty() && !is_open() {
+        crate::notify("Clipboard history is off", "Turn it on in Settings > General.");
+        return;
+    }
     open_at(None);
 }
 

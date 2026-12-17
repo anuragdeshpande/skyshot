@@ -53,6 +53,10 @@ use surface::{Ev, Kind};
 /// "⌥⇧4": a shortcut as the Mac writes it. (`mods` holds Carbon's modifier flags, `vk` a
 /// virtual key code.)
 pub fn hotkey_name(h: config::Hotkey) -> String {
+    // (a cleared shortcut: no key)
+    if h.is_none() {
+        return crate::ui::panel::NO_KEY.to_string();
+    }
     let mut s = String::new();
     for (bit, name) in [(0x1000, "⌃"), (0x0800, "⌥"), (0x0200, "⇧"), (0x0100, "⌘")] {
         if h.mods & bit != 0 {
@@ -783,7 +787,8 @@ extern "C" fn hotkey_handler(_next: Ref, event: Ref, _user: *mut c_void) -> i32 
 pub fn register_hotkeys() -> bool {
     unregister_hotkeys();
     let mut ok = true;
-    for (i, h) in config::hotkeys().iter().enumerate() {
+    // (a cleared shortcut takes no key, and is no failure)
+    for (i, h) in config::hotkeys().iter().enumerate().filter(|(_, h)| !h.is_none()) {
         let mut out: Ref = std::ptr::null();
         let id = EventHotKeyID { signature: u32::from_be_bytes(*b"Skys"), id: i as u32 + 1 };
         let err = unsafe { RegisterEventHotKey(h.vk, h.mods, id, GetApplicationEventTarget(), 0, &mut out) };
@@ -2228,6 +2233,44 @@ fn tests(args: &[String]) {
                 settings::test_click(crate::ui::settings::Item::Tab(0));
                 later(0.6, || log(&format!("settings glide: back on General {:?}", settings::test_height())));
             });
+        }
+        // `SKYSHOT_ISSUE6_TEST=folder`: a shortcut cleared with Backspace (it says "None" and
+        // takes no key), the history turned off in Settings > General, and the history asked
+        // for while off and empty (a note, no window); pictures of both tabs into the folder.
+        if let Some(dir) = test_env("SKYSHOT_ISSUE6_TEST") {
+            use crate::ui::panel::Item as PItem;
+            use crate::ui::settings::Item as SItem;
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            later(1.0, || settings::open(Some(crate::ui::settings::KEYS_TAB)));
+            later(2.0, || {
+                settings::test_click(SItem::P(PItem::Key(1)));
+                log(&format!("issue 6: waiting for keys: {:?}", crate::ui::panel::capturing()));
+            });
+            let d = dir.clone();
+            later(2.6, move || {
+                settings::test_key(51, false, false);
+                let h = config::hotkeys()[1];
+                log(&format!("issue 6: after Backspace: none {}, named {:?}, still waiting {:?}, others {:?}", h.is_none(), hotkey_name(h), crate::ui::panel::capturing(), config::hotkeys().iter().map(|h| hotkey_name(*h)).collect::<Vec<_>>()));
+                log(&format!("issue 6: registering all again: {}", register_hotkeys()));
+            });
+            later(3.2, move || snap_to(&d, "keys.png"));
+            let d = dir.clone();
+            later(3.6, move || {
+                settings::test_click(SItem::Tab(0));
+            });
+            later(4.6, move || {
+                let before = config::get().history_on;
+                settings::test_click(SItem::HistoryOn);
+                log(&format!("issue 6: keep a clipboard history {before} -> {}", config::get().history_on));
+            });
+            later(5.3, move || snap_to(&d, "general.png"));
+            later(5.6, || {
+                settings::test_click(SItem::Close);
+                history::open();
+                log(&format!("issue 6: history asked for while off and empty: window open {}", history::is_open()));
+            });
+            later(6.7, quit);
         }
         // `SKYSHOT_SETTINGS_TEST=1`: opens the panel, its Settings button, goes to Capture,
         // turns the guide lines over, and closes (pictures are taken from outside).
