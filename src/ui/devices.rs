@@ -550,7 +550,7 @@ fn draw_frame(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pi
                 let (rows, shown) = rows(v);
                 let more = rows.len() - shown;
                 // The tile under the row or switch the pointer is on, gliding between them.
-                let lit = items(v).into_iter().find(|(it, _)| v.hover == Some(*it) && matches!(it, Item::Name(_) | Item::ShareClip | Item::SharePictures)).map(|(it, r)| if matches!(it, Item::Name(_)) { [r[1] + 3.0, r[3] - 6.0] } else { [r[1] + 4.0, r[3] - 8.0] });
+                let lit = items(v).into_iter().find(|(it, _)| v.hover == Some(*it) && matches!(it, Item::Name(_) | Item::ShareClip | Item::SharePictures)).map(|(it, r)| if matches!(it, Item::Name(_)) { [r[1] + 3.0, r[3] - 6.0] } else { [r[1] + crate::ui::settings::ROW_PAD, r[3] - 2.0 * crate::ui::settings::ROW_PAD] });
                 // (not while a row is being renamed or asked about)
                 let lit = lit.filter(|_| v.editing.is_none() && v.removing.is_none());
                 if let Some((ty, th_, on)) = glide_tile(lit) {
@@ -644,8 +644,11 @@ fn draw_frame(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pi
                 for (k, (_item, title, (sub, sub_rgb), _on)) in rows.into_iter().enumerate() {
                     let y = SWITCH_Y + k as f32 * SWITCH_H;
                     line(&mut pm, y);
-                    labels.push((title.into(), P + 12.0, y + 5.0, Font::Body, soft()));
-                    labels.push((sub, P + 12.0, y + 24.0, Font::Small, sub_rgb));
+                    // (the two lines as in Settings, in the middle of this taller row: both inside
+                    // the hover highlight)
+                    let mid = (SWITCH_H - 42.0) / 2.0;
+                    labels.push((title.into(), P + 12.0, y + mid + crate::ui::settings::TITLE_Y, Font::Body, soft()));
+                    labels.push((sub, P + 12.0, y + mid + crate::ui::settings::SUB_Y, Font::Small, sub_rgb));
                     let (sw, sh) = (36.0, 20.0);
                     let (sx, sy) = (W - P - 12.0 - sw, y + (SWITCH_H - sh) / 2.0);
                     // (its knob travels and its track fills as the Settings window's do)

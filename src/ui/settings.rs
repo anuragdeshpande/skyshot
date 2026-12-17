@@ -31,6 +31,12 @@ const P: f32 = 20.0;
 const SIDE: f32 = 172.0;
 const TOP: f32 = 64.0;
 const ROW: f32 = 42.0;
+/// How far a row's hover highlight stays from the row's top and bottom (design units).
+pub(crate) const ROW_PAD: f32 = 2.0;
+/// Where the two lines of a row with a title and a line under it begin, from the row's top:
+/// both lie inside the hover highlight at every scale (`two_line_rows_fit_their_highlight`).
+pub(crate) const TITLE_Y: f32 = 4.0;
+pub(crate) const SUB_Y: f32 = 22.0;
 const FOLD: f32 = 50.0;
 const GAP: f32 = 12.0;
 
@@ -244,6 +250,10 @@ pub const DESKTOP_SUB: [&str; 2] = ["Desktop and folder backgrounds", "Show more
 /// The second line of the desktop switch as it is written at scaling `s`: both halves on one
 /// line when they fit beside the switch (12 units before it), else one under the other; and
 /// the height the row takes for it.
+/// How much each further line under the desktop entry's title adds to its row (and lies under
+/// the line before).
+const DESKTOP_LINE: f32 = 18.0;
+
 pub fn desktop_lines(s: f32) -> (Vec<String>, f32) {
     let one = format!("{} · {}", DESKTOP_SUB[0], DESKTOP_SUB[1]);
     // (the row's own 12 at the left, the switch with 12 on both its sides at the right)
@@ -253,7 +263,7 @@ pub fn desktop_lines(s: f32) -> (Vec<String>, f32) {
     if crate::config::portable().is_some() {
         lines.insert(0, THIS_PC.to_string());
     }
-    let h = ROW + 18.0 * (lines.len() - 1) as f32;
+    let h = ROW + DESKTOP_LINE * (lines.len() - 1) as f32;
     (lines, h)
 }
 
@@ -2019,20 +2029,20 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
             let (x, y, w, h) = (*x + dx, *y, *w, *h);
             let hot = hot_of(v, *item);
             let row_light = |pm: &mut Rec| {
-                hover_tile(pm, u(x + 4.0), u(y + 4.0), (w - 8.0) * s, (h - 8.0) * s, 7.0 * s, hot, false, false, s);
+                hover_tile(pm, u(x + 4.0), u(y + ROW_PAD), (w - 8.0) * s, (h - 2.0 * ROW_PAD) * s, 7.0 * s, hot, false, false, s);
             };
             match item {
                 Item::P(PItem::Toggle(i)) => {
                     line(&mut pm, y);
                     row_light(&mut pm);
                     if *i == UPDATES {
-                        labels.push((TOGGLES[*i].into(), x + 12.0, y + 6.0, Font::Body, soft()));
+                        labels.push((TOGGLES[*i].into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
                         let room = its.iter().find(|(it, _)| *it == Item::P(PItem::CheckNow)).map(|(_, r)| r[0] + dx - 8.0 - (x + 12.0)).unwrap_or(w);
-                        labels.push((fit_end(&crate::update::status(), room, Font::Small, s), x + 12.0, y + 25.0, Font::Small, if crate::update::checking() { tool_ink() } else { muted() }));
+                        labels.push((fit_end(&crate::update::status(), room, Font::Small, s), x + 12.0, y + SUB_Y, Font::Small, if crate::update::checking() { tool_ink() } else { muted() }));
                     } else if *i == AUTOSTART && crate::config::portable().is_some() {
                         // (a portable copy: the one thing here that is not kept in its folder)
-                        labels.push((TOGGLES[*i].into(), x + 12.0, y + 5.0, Font::Body, soft()));
-                        labels.push((THIS_PC.into(), x + 12.0, y + 24.0, Font::Small, muted()));
+                        labels.push((TOGGLES[*i].into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
+                        labels.push((THIS_PC.into(), x + 12.0, y + SUB_Y, Font::Small, muted()));
                     } else {
                         labels.push((TOGGLES[*i].into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
                     }
@@ -2093,8 +2103,8 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                         Item::SharePictures => ("Share copied screenshots", "Screenshots you copy go to the others too", v.knobs[SHARE_PICTURES]),
                         _ => ("Show pictures pinned from my other computers", "They can pin a picture on this screen", v.knobs[SHARE_PINS]),
                     };
-                    labels.push((title.into(), x + 12.0, y + 5.0, Font::Body, soft()));
-                    labels.push((sub.into(), x + 12.0, y + 24.0, Font::Small, muted()));
+                    labels.push((title.into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
+                    labels.push((sub.into(), x + 12.0, y + SUB_Y, Font::Small, muted()));
                     switch(&mut pm, x, y, w, h, k);
                 }
                 Item::Guides => {
@@ -2106,8 +2116,8 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                 Item::WinShadow => {
                     line(&mut pm, y);
                     row_light(&mut pm);
-                    labels.push((WIN_SHADOW.0.into(), x + 12.0, y + 5.0, Font::Body, soft()));
-                    labels.push((WIN_SHADOW.1.into(), x + 12.0, y + 24.0, Font::Small, muted()));
+                    labels.push((WIN_SHADOW.0.into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
+                    labels.push((WIN_SHADOW.1.into(), x + 12.0, y + SUB_Y, Font::Small, muted()));
                     switch(&mut pm, x, y, w, h, v.knobs[WIN_SHADOW_SW]);
                 }
                 Item::Sharper => {
@@ -2119,31 +2129,31 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                     let missing = v.knobs[SHARPER_SW] > 0.5 && !crate::win::oneocr::found();
                     #[cfg(any(not(windows), test))]
                     let missing = false;
-                    labels.push((SHARPER_TEXT.0.into(), x + 12.0, y + 5.0, Font::Body, soft()));
-                    labels.push((if missing { SHARPER_TEXT.2 } else { SHARPER_TEXT.1 }.into(), x + 12.0, y + 24.0, Font::Small, muted()));
+                    labels.push((SHARPER_TEXT.0.into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
+                    labels.push((if missing { SHARPER_TEXT.2 } else { SHARPER_TEXT.1 }.into(), x + 12.0, y + SUB_Y, Font::Small, muted()));
                     switch(&mut pm, x, y, w, h, v.knobs[SHARPER_SW]);
                 }
                 Item::Sounds => {
                     line(&mut pm, y);
                     row_light(&mut pm);
-                    labels.push((SOUNDS.0.into(), x + 12.0, y + 5.0, Font::Body, soft()));
-                    labels.push((SOUNDS.1.into(), x + 12.0, y + 24.0, Font::Small, muted()));
+                    labels.push((SOUNDS.0.into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
+                    labels.push((SOUNDS.1.into(), x + 12.0, y + SUB_Y, Font::Small, muted()));
                     switch(&mut pm, x, y, w, h, v.knobs[SOUNDS_SW]);
                 }
                 Item::DesktopMenu => {
                     line(&mut pm, y);
                     row_light(&mut pm);
-                    labels.push((DESKTOP_TITLE.into(), x + 12.0, y + 5.0, Font::Body, soft()));
+                    labels.push((DESKTOP_TITLE.into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
                     for (k, l) in desktop_lines(s).0.into_iter().enumerate() {
-                        labels.push((l, x + 12.0, y + 24.0 + k as f32 * 16.0, Font::Small, muted()));
+                        labels.push((l, x + 12.0, y + SUB_Y + k as f32 * DESKTOP_LINE, Font::Small, muted()));
                     }
                     switch(&mut pm, x, y, w, h, v.knobs[DESKTOP_SW]);
                 }
                 Item::Grad => {
                     line(&mut pm, y);
                     row_light(&mut pm);
-                    labels.push((GRAD.0.into(), x + 12.0, y + 4.0, Font::Body, soft()));
-                    labels.push((GRAD.1.into(), x + 12.0, y + 22.0, Font::Small, muted()));
+                    labels.push((GRAD.0.into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
+                    labels.push((GRAD.1.into(), x + 12.0, y + SUB_Y, Font::Small, muted()));
                     switch(&mut pm, x, y, w, h, v.knobs[GRAD_SW]);
                 }
                 Item::Preset(i) => {
@@ -2213,8 +2223,8 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                     let (title, sub) = MENU_SWITCHES[*i as usize];
                     // (the favourite: what it does with the menu chosen)
                     let sub = if *i == 2 { FAV_SUBS[(crate::config::get().capture_menu != 0) as usize] } else { sub };
-                    labels.push((title.into(), x + 12.0, y + 4.0, Font::Body, soft()));
-                    labels.push((sub.into(), x + 12.0, y + 22.0, Font::Small, muted()));
+                    labels.push((title.into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
+                    labels.push((sub.into(), x + 12.0, y + SUB_Y, Font::Small, muted()));
                     switch(&mut pm, x, y, w, h, v.knobs[MENU_SW + *i as usize]);
                 }
                 Item::P(PItem::Theme(i)) => {
@@ -2263,8 +2273,8 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                     // of a link that opens in the browser)
                     row_light(&mut pm);
                     draw_icon(&mut pm, Icon::Callout, u(x + 24.0), u(y + h / 2.0), 16.0 * s, muted());
-                    labels.push((LINKS[FEEDBACK].0.into(), x + 44.0, y + 5.0, Font::Body, soft()));
-                    labels.push((FEEDBACK_SUB.into(), x + 44.0, y + 24.0, Font::Small, muted()));
+                    labels.push((LINKS[FEEDBACK].0.into(), x + 44.0, y + TITLE_Y, Font::Body, soft()));
+                    labels.push((FEEDBACK_SUB.into(), x + 44.0, y + SUB_Y, Font::Small, muted()));
                     draw_icon_turned(&mut pm, Icon::Arrow, u(x + w - 24.0), u(y + h / 2.0), 14.0 * s, if hot > 0.5 { ink() } else { muted() }, 0.0);
                 }
                 Item::ResetKeys | Item::Link(_) | Item::Welcome | Item::P(PItem::Install) | Item::P(PItem::Uninstall) => {
@@ -3040,6 +3050,24 @@ mod tests {
         toggle_sharper();
         assert!(!crate::config::get().sharper_ocr && !switches()[SHARPER_SW]);
         crate::config::update(|c| c.sharper_ocr = before);
+    }
+
+    /// A row with a title and a line under it: both lines, with the tails of p and g and the
+    /// commas, inside the row's hover highlight at every scale (the highlight cut through the
+    /// line under "Sounds", 17 Dec 2026); the title clear of the line under it.
+    #[test]
+    fn two_line_rows_fit_their_highlight() {
+        for s in [1.0f32, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0] {
+            let th = |f: Font| text::measure("Agp,", f, s).1 as f32 / s;
+            assert!(TITLE_Y >= ROW_PAD, "{s}");
+            assert!(SUB_Y + th(Font::Small) <= ROW - ROW_PAD, "scale {s}: the second line ends at {} in a highlight that ends at {}", SUB_Y + th(Font::Small), ROW - ROW_PAD);
+            assert!(TITLE_Y + th(Font::Body) <= SUB_Y + 1.0, "scale {s}: the title runs into the line under it");
+            // (the desktop entry's row grows a line at a time, and its last line still fits)
+            for n in 1..=3 {
+                let h = ROW + DESKTOP_LINE * (n - 1) as f32;
+                assert!(SUB_Y + DESKTOP_LINE * (n - 1) as f32 + th(Font::Small) <= h - ROW_PAD, "scale {s}, {n} lines");
+            }
+        }
     }
 
     #[test]
@@ -3861,3 +3889,4 @@ mod tests {
     }
 
 }
+

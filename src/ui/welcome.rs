@@ -28,6 +28,7 @@ pub const M: f32 = 24.0;
 pub const HEAD: f32 = 28.0;
 const P: f32 = 24.0;
 const ROW: f32 = 42.0;
+use crate::ui::settings::{ROW_PAD, SUB_Y, TITLE_Y};
 /// The footer's buttons.
 const FOOT_Y: f32 = H - 54.0;
 const BTN_H: f32 = 32.0;
@@ -561,12 +562,12 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 card(&mut pm, 92.0, ROW);
                 if let Some([x, y, w, h]) = rect_of(Item::P(PItem::Toggle(5))) {
                     let hot = hot_of(Item::P(PItem::Toggle(5)));
-                    hover_tile(&mut pm, u(x + 4.0), u(y + 4.0), (w - 8.0) * s, (h - 8.0) * s, 7.0 * s, hot, false, false, s);
+                    hover_tile(&mut pm, u(x + 4.0), u(y + ROW_PAD), (w - 8.0) * s, (h - 2.0 * ROW_PAD) * s, 7.0 * s, hot, false, false, s);
                     if crate::config::portable().is_some() {
                         // (a portable copy: off until it is switched on, and it says that this
                         // is kept on this PC, not in its folder)
-                        labels.push((TOGGLES[5].into(), x + 12.0, y + 5.0, Font::Body, soft(), 255));
-                        labels.push((crate::ui::settings::THIS_PC.into(), x + 12.0, y + 24.0, Font::Small, muted(), 255));
+                        labels.push((TOGGLES[5].into(), x + 12.0, y + TITLE_Y, Font::Body, soft(), 255));
+                        labels.push((crate::ui::settings::THIS_PC.into(), x + 12.0, y + SUB_Y, Font::Small, muted(), 255));
                     } else {
                         labels.push((TOGGLES[5].into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft(), 255));
                     }
@@ -688,10 +689,10 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                 }
                 if let Some([x, y, w, h]) = rect_of(Item::Fav) {
                     line(&mut pm, y);
-                    hover_tile(&mut pm, u(x + 4.0), u(y + 4.0), (w - 8.0) * s, (h - 8.0) * s, 7.0 * s, hot_of(Item::Fav), false, false, s);
+                    hover_tile(&mut pm, u(x + 4.0), u(y + ROW_PAD), (w - 8.0) * s, (h - 2.0 * ROW_PAD) * s, 7.0 * s, hot_of(Item::Fav), false, false, s);
                     let (title, sub) = MENU_SWITCHES[2];
-                    labels.push((title.into(), x + 12.0, y + 5.0, Font::Body, soft(), 255));
-                    labels.push((sub.into(), x + 12.0, y + 24.0, Font::Small, muted(), 255));
+                    labels.push((title.into(), x + 12.0, y + TITLE_Y, Font::Body, soft(), 255));
+                    labels.push((sub.into(), x + 12.0, y + SUB_Y, Font::Small, muted(), 255));
                     switch(&mut pm, x, y, w, h, v.knobs[3]);
                 }
             }
@@ -720,12 +721,12 @@ pub fn draw(buf: &mut [u8], lw: i32, lh: i32, s: f32, v: &View, bd: Option<&Pixm
                     let Some([x, y, w, h]) = rect_of(item) else { continue };
                     line(&mut pm, y);
                     let hot = hot_of(item);
-                    hover_tile(&mut pm, u(x + 4.0), u(y + 4.0), (w - 8.0) * s, (h - 8.0) * s, 7.0 * s, hot, false, false, s);
+                    hover_tile(&mut pm, u(x + 4.0), u(y + ROW_PAD), (w - 8.0) * s, (h - 2.0 * ROW_PAD) * s, 7.0 * s, hot, false, false, s);
                     if sub.is_empty() {
                         labels.push((title.into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft(), 255));
                     } else {
-                        labels.push((title.into(), x + 12.0, y + 6.0, Font::Body, soft(), 255));
-                        labels.push((sub.into(), x + 12.0, y + 25.0, Font::Small, muted(), 255));
+                        labels.push((title.into(), x + 12.0, y + TITLE_Y, Font::Body, soft(), 255));
+                        labels.push((sub.into(), x + 12.0, y + SUB_Y, Font::Small, muted(), 255));
                     }
                     switch(&mut pm, x, y, w, h, k);
                 }
