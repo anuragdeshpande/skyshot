@@ -336,7 +336,14 @@ fn perform(act: Act) {
                 Item::P(p) => flyout::click(p),
                 Item::Guides => config::update(|c| c.guides = !c.guides),
                 Item::WinShadow => crate::ui::settings::toggle_win_shadow(),
-                Item::RecSound(i) => crate::ui::settings::toggle_rec_sound(i),
+                Item::RecSound(i) => {
+                    crate::ui::settings::toggle_rec_sound(i);
+                    // (the microphone just turned on: macOS asks for it now, not in the middle of
+                    // the first recording)
+                    if i == 1 && config::get().rec_mic {
+                        super::audio::ask_microphone();
+                    }
+                }
                 Item::Sharper => crate::ui::settings::toggle_sharper(),
                 Item::Sounds => crate::ui::settings::toggle_sounds(),
                 // (Windows only: never offered on a Mac)

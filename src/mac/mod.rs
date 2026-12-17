@@ -1,5 +1,6 @@
 //! Skyshot on a Mac: the menu bar icon, the global hotkeys, and what they start.
 
+pub mod audio;
 pub mod backdrop;
 pub mod byhand;
 pub mod capture;
@@ -28,6 +29,7 @@ pub mod setside;
 pub mod fade;
 pub mod perf;
 pub mod signal;
+pub mod soundtest;
 pub mod welcome;
 pub mod wholetest;
 pub mod selftest;
@@ -1614,6 +1616,10 @@ fn tests(args: &[String]) {
         // `SKYSHOT_SIGN_TEST=1`: the sign that something was done, at each place (signal.rs).
         if test_env("SKYSHOT_SIGN_TEST").is_some() {
             later(0.3, signal::test_drive);
+        }
+        // `SKYSHOT_SOUND_SYNC_TEST=1`: the sound of a recording against its picture (soundtest.rs).
+        if test_env("SKYSHOT_SOUND_SYNC_TEST").is_some() {
+            later(0.5, soundtest::run);
         }
         if test_env("SKYSHOT_NOTICE_TEST").is_some() {
             later(0.5, signal::notice_test);

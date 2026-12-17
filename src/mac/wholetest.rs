@@ -390,6 +390,8 @@ pub fn event(ev: super::surface::Ev) {
                 }
             }
         });
+        // (the sound test's window is a test page too)
+        super::soundtest::draw(dirty);
     }
 }
 

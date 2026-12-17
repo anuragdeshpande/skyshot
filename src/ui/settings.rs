@@ -97,8 +97,8 @@ pub const SWITCHES: usize = 23;
 /// "Computer sound" and "Microphone" for recordings, on the Capture tab.
 pub const REC_SOUND_SW: usize = 21;
 pub const REC_MIC_SW: usize = 22;
-/// Whether this system records sound (the Mac's comes with its own host).
-pub const REC_SOUND: bool = cfg!(windows);
+/// Whether this system records sound (Windows: win/audio.rs; the Mac: mac/audio.rs).
+pub const REC_SOUND: bool = cfg!(any(windows, target_os = "macos"));
 /// The two rows of sound in recordings: what they say.
 pub const REC_SOUND_TEXT: [(&str, &str); 2] = [
     ("Computer sound in recordings", "What this computer plays: videos, calls, music. GIFs have no sound"),

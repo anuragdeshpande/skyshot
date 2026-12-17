@@ -35,6 +35,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSLocalNetworkUsageDescription</key><string>Skyshot finds your other computers on this network to share the clipboard and screenshots with them, when you turn sharing on.</string>
+    <key>NSMicrophoneUsageDescription</key><string>Skyshot records your voice into a recording when you turn on Microphone in recordings in Settings.</string>
     <key>NSHumanReadableCopyright</key><string>GPL-3.0-or-later</string>
 </dict>
 </plist>
