@@ -8,7 +8,7 @@ use super::ffi::*;
 use super::surface::{Ev, Kind, Surface, LEVEL_FLOAT};
 use crate::output;
 use crate::ui::overlay::count::{self, Handoff};
-use crate::ui::recpill::{self, button_at_xy, Button, PH, PM, PW};
+use crate::ui::recpill::{self, button_at_xy, Button, PH, PM, SOUNDS};
 use block2::RcBlock;
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyObject, AnyProtocol};
@@ -174,8 +174,13 @@ impl Shared {
         let Some(samples) = samples else { return };
         let Some(snd) = self.sound.as_mut() else { return };
         let len = (samples.len() / audio::CHANNELS) as i64;
-        let pos = audio::join(&mut snd.next[source.min(1)], (at * audio::RATE as f64).round() as i64, len);
-        snd.mix.place(pos, &samples);
+        let source = source.min(1);
+        // (the control's bars hear it, muted or not; a muted sound leaves silence in the film)
+        SOUNDS.heard(source, samples.iter().fold(0f32, |m, v| m.max(v.abs())));
+        let pos = audio::join(&mut snd.next[source], (at * audio::RATE as f64).round() as i64, len);
+        if !SOUNDS.is_muted(source) {
+            snd.mix.place(pos, &samples);
+        }
         let upto = snd.mix.latest - (audio::OPEN_S * audio::RATE as f64) as i64;
         self.write_sound(upto, false);
     }
@@ -346,7 +351,9 @@ struct Rec {
     /// button held down (firmer until let go), how far the Pause/Play glyphs have crossed over
     /// after a pause or a resume (`recpill::GLYPH_S`), and when the look was last eased. As on
     /// Windows (win/rec.rs `ease`).
-    hot: [f32; 2],
+    hot: [f32; 4],
+    /// The level bars of each sound, eased: up at once, down gently (as a level meter's).
+    bars: [f32; 2],
     press: crate::ui::anim::Press<Button>,
     swap: f32,
     eased: Instant,
@@ -543,6 +550,9 @@ pub fn start_from(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool, from: 
     if with_mic {
         super::audio::ask_microphone();
     }
+    // (the control shows a button for each sound the film has; a GIF has none)
+    let mic_ok = with_mic && unsafe { msg_send![class!(SCStreamConfiguration), instancesRespondToSelector: objc2::sel!(setCaptureMicrophone:)] };
+    SOUNDS.reset([with_system, mic_ok]);
     let mut shared = Shared { writer: None, input: None, adaptor: None, gif: None, t0: None, held: Duration::ZERO, pause_at: None, last_gif: None, frames: 0, failed: false, done: false, t0_host: None, pauses: Vec::new(), pause_host: None, last_at: -1.0, sound: None };
     if gif {
         let enc = std::fs::File::create(&path).ok().and_then(|f| gif::Encoder::new(std::io::BufWriter::new(f), fw as u16, fh as u16, &[]).ok());
@@ -658,7 +668,8 @@ pub fn start_from(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool, from: 
     });
 
     // The stop control: under the area, or above it, or inside it at the bottom.
-    let (ww, wh) = ((PW + 2.0 * PM) as f64, (PH + 2.0 * PM) as f64);
+    // (longer by a button for each sound the film has: `SOUNDS.reset` at its start)
+    let (ww, wh) = ((recpill::pill_w() + 2.0 * PM) as f64, (PH + 2.0 * PM) as f64);
     let px = (x + w / 2.0 - ww / 2.0).min(screen.x + screen.w - ww).max(screen.x);
     let mut py = y + h;
     if py + wh > screen.y + screen.h {
@@ -687,7 +698,7 @@ pub fn start_from(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool, from: 
         pill.hide_from_capture();
     }
     let intro = from.map(|(from, at)| Intro { t0: Instant::now(), from, at, start: count::box_near(x as f32, y as f32, w as f32, h as f32, at.0 as f32, at.1 as f32) });
-    let mut rec = Rec { shared, stream, _sink: sink, path, frame, pill, started: Instant::now(), scale: s, hover: None, hot: [0.0; 2], press: crate::ui::anim::Press::new(), swap: 1.0, eased: Instant::now(), easing: false, stopping: false, again: None, area: [x, y, w, h], pos: (px, py), intro, _busy: busy };
+    let mut rec = Rec { shared, stream, _sink: sink, path, frame, pill, started: Instant::now(), scale: s, hover: None, hot: [0.0; 4], bars: [0.0; 2], press: crate::ui::anim::Press::new(), swap: 1.0, eased: Instant::now(), easing: false, stopping: false, again: None, area: [x, y, w, h], pos: (px, py), intro, _busy: busy };
     if arriving {
         rec.intro_frame();
     } else {
@@ -884,6 +895,23 @@ pub fn finished(ok: bool) {
     }
 }
 
+/// For the live tests: as if sound `i`'s button on the control was clicked.
+pub fn test_click_sound(i: u8) {
+    crate::ui::recpill::SOUNDS.toggle_mute(i as usize);
+    REC.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            if let Some(r) = g.as_mut() {
+                r.render();
+            }
+        }
+    });
+}
+
+/// For the live tests: the control's window (points: x, y, w, h) and its bars now.
+pub fn test_pill() -> Option<([f64; 4], [f32; 2])> {
+    REC.with(|c| c.borrow().as_ref().map(|r| (super::fly::frame_of(&r.pill), r.bars)))
+}
+
 /// Pauses the recording, or carries on with it. The paused time is left out of the file.
 pub fn toggle_pause() {
     REC.with(|c| {
@@ -996,8 +1024,8 @@ pub fn event(kind: Kind, ev: Ev) {
     match clicked {
         Some(Button::Stop) => stop(),
         Some(Button::Pause) => toggle_pause(),
-        // (a sound muted for this recording, or back: the control shows sounds only once this
-        // host sets `recpill::SOUNDS`)
+        // (a sound muted for this recording, or back: silence in the film meanwhile, its bars
+        // still moving)
         Some(Button::Sound(i)) => crate::ui::recpill::SOUNDS.toggle_mute(i as usize),
         None => {}
     }
@@ -1084,16 +1112,26 @@ impl Rec {
         let dt = self.eased.elapsed().as_secs_f32().min(0.05);
         self.eased = Instant::now();
         let mut moving = anim::approach(&mut self.swap, 1.0, dt, recpill::GLYPH_S);
-        for (i, b) in [Button::Pause, Button::Stop].into_iter().enumerate() {
+        for (i, b) in [Button::Pause, Button::Stop, Button::Sound(0), Button::Sound(1)].into_iter().enumerate() {
             let want = if self.hover == Some(b) { 1.0 } else { 0.0 };
             moving |= anim::approach(&mut self.hot[i], want, dt, if want > 0.0 { anim::HOVER_IN } else { anim::HOVER_OUT });
         }
         moving |= self.press.busy();
+        // The bars of each sound: up at once with what is heard, down gently. As on Windows
+        // (win/rec.rs `ease`).
+        for i in 0..2 {
+            let heard = SOUNDS.level(i);
+            self.bars[i] = if heard > self.bars[i] { self.bars[i] + (heard - self.bars[i]) * (dt * 30.0).min(1.0) } else { (self.bars[i] - dt * 1.8).max(heard) };
+        }
+        // (while it records sound and runs, the bars move: frames come; with less motion asked
+        // for, they stand still at their level, drawn with the clock)
+        let paused = self.shared.lock().map(|s| s.pause_at.is_some()).unwrap_or(false);
+        moving |= !SOUNDS.shown().is_empty() && !paused && !self.stopping && !anim::reduced();
         if moving && !self.easing {
             super::start_timer(super::Timer::RecFrame, 1.0 / 60.0);
         }
         self.easing = moving;
         let lit = |i: usize, b: Button| anim::lit(self.hot[i], self.press.of(b));
-        recpill::Look { swap: self.swap, lit: [lit(0, Button::Pause), lit(1, Button::Stop)], ..recpill::Look::at_rest(None) }
+        recpill::Look { swap: self.swap, lit: [lit(0, Button::Pause), lit(1, Button::Stop)], sound_lit: [lit(2, Button::Sound(0)), lit(3, Button::Sound(1))], bars: self.bars, t: self.started.elapsed().as_secs_f32() }
     }
 }

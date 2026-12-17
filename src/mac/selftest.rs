@@ -458,10 +458,29 @@ fn a_note(path: &str, s: f32) {
 
 /// The control that shows while a recording runs.
 fn pill(path: &str, s: f32) {
-    let (ww, wh) = (((recpill::PW + 2.0 * recpill::PM) * s).round() as i32, ((recpill::PH + 2.0 * recpill::PM) * s).round() as i32);
+    // (`SKYSHOT_PILL_SOUNDS="sys mic"`: the sounds the film has, each with how loud it is and
+    // `m` after the level if it is muted, e.g. "0.7 0.2m"; the pointer on the first sound's
+    // button with `SKYSHOT_PILL_HOVER=sound`)
+    let spec = std::env::var("SKYSHOT_PILL_SOUNDS").unwrap_or_default();
+    let parts: Vec<&str> = spec.split_whitespace().collect();
+    let on = [!parts.is_empty(), parts.len() > 1];
+    recpill::SOUNDS.reset(on);
+    let mut bars = [0.0f32; 2];
+    for (i, p) in parts.iter().take(2).enumerate() {
+        bars[i] = p.trim_end_matches('m').parse().unwrap_or(0.0);
+        if p.ends_with('m') {
+            recpill::SOUNDS.toggle_mute(i);
+        }
+    }
+    let hover = match std::env::var("SKYSHOT_PILL_HOVER").as_deref() {
+        Ok("sound") => Some(recpill::Button::Sound(0)),
+        _ => Some(recpill::Button::Pause),
+    };
+    let (ww, wh) = (((recpill::pill_w() + 2.0 * recpill::PM) * s).round() as i32, ((recpill::PH + 2.0 * recpill::PM) * s).round() as i32);
     let mut base = desktop(ww, wh, s);
     let mut layer = vec![0u8; (ww * wh * 4) as usize];
-    recpill::render(&mut layer, ww, wh, s, 83, false, true, false, Some(recpill::Button::Pause));
+    let look = recpill::Look { bars, t: 0.4, ..recpill::Look::at_rest(hover) };
+    recpill::render_with(&mut layer, ww, wh, s, 83, false, true, false, look);
     over(&mut base, &layer);
     save(path, ww, wh, base);
 }

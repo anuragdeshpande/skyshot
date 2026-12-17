@@ -130,6 +130,20 @@ pub fn run() {
         let shown: bool = WIN.with(|c| c.borrow().as_ref().map(|s| unsafe { msg_send![&*s.win, isVisible] }).unwrap_or(false));
         super::log(&format!("sound test: during the first flash the screen there is {px:?}; the window shown {shown}"));
     });
+    // (`mute`: the computer's sound muted from its button just before the third beep, and
+    // back before the fourth: that one beep is not in the film; the control's width and the
+    // bars' level are in the log)
+    if super::test_env("SKYSHOT_SOUND_SYNC_TEST").as_deref() == Some("mute") {
+        later(3.6, || {
+            super::rec::test_click_sound(0);
+            super::log(&format!("sound test: muted: {}; the control {:?}", crate::ui::recpill::SOUNDS.is_muted(0), super::rec::test_pill()));
+        });
+        later(4.2, || {
+            super::rec::test_click_sound(0);
+            super::log(&format!("sound test: muted again: {}", crate::ui::recpill::SOUNDS.is_muted(0)));
+        });
+        later(2.0, || super::log(&format!("sound test: during the first beep the level {:.2}; the control {:?}", crate::ui::recpill::SOUNDS.level(0), super::rec::test_pill())));
+    }
     later(4.4, super::rec::toggle_pause);
     later(5.6, super::rec::toggle_pause);
     if !tone() {
