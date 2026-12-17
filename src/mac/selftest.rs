@@ -268,6 +268,28 @@ fn overlay(path: &str, sc: f32) {
                         }
                     }
                 }
+                // (`brec`: the mouse on the toolbar's Record, `wait ms`: time passes (its
+                // choices open after a moment), `bsound i`: the mouse on Record's sound chip `i`)
+                Some("brec") => {
+                    let r = ov.layout().and_then(|bar| bar.items.iter().find(|(b, _)| *b == crate::ui::overlay::Btn::Record).map(|i| i.1));
+                    if let Some(r) = r {
+                        ov.mouse_move((r.l + r.r) / 2, (r.t + r.b) / 2);
+                    }
+                }
+                Some("wait") => {
+                    let until = std::time::Instant::now() + std::time::Duration::from_millis(n(1) as u64);
+                    while std::time::Instant::now() < until {
+                        ov.tick();
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+                Some("bsound") => {
+                    let i = n(1) as u8;
+                    let r = ov.row_layout().and_then(|l| l.items.iter().find(|(b, _)| *b == crate::ui::overlay::Btn::Sound(i)).map(|x| x.1));
+                    if let Some(r) = r {
+                        ov.mouse_move((r.l + r.r) / 2, (r.t + r.b) / 2);
+                    }
+                }
                 // (`bitem i`: the mouse on the toolbar's button `i`, whatever it is)
                 Some("bitem") => {
                     if let Some(r) = ov.layout().and_then(|bar| bar.items.get(n(1) as usize).map(|i| i.1)) {

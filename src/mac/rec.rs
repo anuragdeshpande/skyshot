@@ -538,6 +538,11 @@ pub fn start_from(x: f64, y: f64, w: f64, h: f64, _scale: f64, gif: bool, from: 
     // (sound only in a film; a GIF has none)
     let cfg_now = crate::config::get();
     let (with_system, with_mic) = (!gif && cfg_now.rec_sound, !gif && cfg_now.rec_mic);
+    // (in case it was turned on where nothing asked: macOS asks once; until it is answered, the
+    // film has the computer's sound only)
+    if with_mic {
+        super::audio::ask_microphone();
+    }
     let mut shared = Shared { writer: None, input: None, adaptor: None, gif: None, t0: None, held: Duration::ZERO, pause_at: None, last_gif: None, frames: 0, failed: false, done: false, t0_host: None, pauses: Vec::new(), pause_host: None, last_at: -1.0, sound: None };
     if gif {
         let enc = std::fs::File::create(&path).ok().and_then(|f| gif::Encoder::new(std::io::BufWriter::new(f), fw as u16, fh as u16, &[]).ok());
