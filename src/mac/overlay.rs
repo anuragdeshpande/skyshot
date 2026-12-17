@@ -882,10 +882,16 @@ fn keep(ov: &Overlay) {
 
 /// An event of the overlay's window.
 pub fn event(ev: Ev) {
+    let mic = config::get().rec_mic;
     let act = OV.with(|o| match o.try_borrow_mut() {
         Ok(mut g) => g.as_mut().map(|h| h.handle(ev)),
         Err(_) => None,
     });
+    // (the microphone turned on from its chip beside Record's seconds: macOS asks for it now,
+    // as from Settings, not in the middle of the recording)
+    if !mic && config::get().rec_mic {
+        super::audio::ask_microphone();
+    }
     if let Some(a) = act {
         perform(a);
     }
