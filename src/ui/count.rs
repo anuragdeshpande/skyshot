@@ -494,7 +494,9 @@ pub fn box_near(l: f32, t: f32, w: f32, h: f32, x: f32, y: f32) -> f32 {
 /// buttons come in at the end. (Where the window is meanwhile is the system's: it travels from
 /// the countdown's place to the control's.)
 pub fn pill_morph(buf: &mut [u8], lw: i32, lh: i32, s: f32, k: f32, from: &Handoff) {
-    use crate::ui::recpill::{PH, PW};
+    use crate::ui::recpill::{PH, PM};
+    // (as long as its window says: longer with the sounds it records)
+    let pw = lw as f32 / s - 2.0 * PM;
     let k = c01(k);
     // (the control as it will stand, for the end of the way: drawn once for a size, a scaling
     // and a theme, not anew for every frame of the way)
@@ -528,10 +530,10 @@ pub fn pill_morph(buf: &mut [u8], lw: i32, lh: i32, s: f32, k: f32, from: &Hando
     let e = eio(k);
     {
         let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) else { return };
-        let (w, h, r) = (mix(from.w, PW, e) * s, mix(from.h, PH, e) * s, mix(from.r, PH / 2.0, e) * s);
+        let (w, h, r) = (mix(from.w, pw, e) * s, mix(from.h, PH, e) * s, mix(from.r, PH / 2.0, e) * s);
         plate(&mut pm, cx, cy, w, h, r, s, 240, 1.0, 1.0);
         // The last red of the countdown travels to where the dot blinks.
-        let (dx, dy) = (mix(from.red.0, 20.0 - PW / 2.0, e) * s, mix(from.red.1, 0.0, e) * s);
+        let (dx, dy) = (mix(from.red.0, 20.0 - pw / 2.0, e) * s, mix(from.red.1, 0.0, e) * s);
         let rr = mix(from.red_r, 5.0, e) * s;
         fill_circle(&mut pm, cx + dx, cy + dy, rr + 1.5 * s, RED, (70.0 * (1.0 - k)) as u8);
         fill_circle(&mut pm, cx + dx, cy + dy, rr, RED, 255);
@@ -542,7 +544,7 @@ pub fn pill_morph(buf: &mut [u8], lw: i32, lh: i32, s: f32, k: f32, from: &Hando
     let a = c01((k - 0.55) / 0.45);
     if a > 0.0 && k < 1.0 {
         let ka = (a * 256.0) as u32;
-        let (dot_x, dot_r) = (cx + (20.0 - PW / 2.0) * s, 9.0 * s);
+        let (dot_x, dot_r) = (cx + (20.0 - pw / 2.0) * s, 9.0 * s);
         for (i, (d, e)) in buf.chunks_exact_mut(4).zip(end.chunks_exact(4)).enumerate() {
             let (x, y) = ((i as i32 % lw) as f32 + 0.5, (i as i32 / lw) as f32 + 0.5);
             if (x - dot_x).abs() <= dot_r && (y - cy).abs() <= dot_r {
@@ -562,13 +564,14 @@ pub fn pill_morph(buf: &mut [u8], lw: i32, lh: i32, s: f32, k: f32, from: &Hando
 /// own middle and fades, as the note that follows comes in. `k` 0 to 1; with less motion it
 /// only fades.
 pub fn pill_leave(buf: &mut [u8], lw: i32, lh: i32, s: f32, k: f32, reduced: bool) -> u8 {
-    use crate::ui::recpill::{PH, PW};
+    use crate::ui::recpill::{PH, PM};
+    let pw = lw as f32 / s - 2.0 * PM;
     let k = c01(k);
     if !reduced {
         buf.fill(0);
         if let Some(mut pm) = PixmapMut::from_bytes(buf, lw as u32, lh as u32) {
             let e = eio(k);
-            let (w, h) = (mix(PW, PH, e) * s, mix(PH, PH * 0.6, e) * s);
+            let (w, h) = (mix(pw, PH, e) * s, mix(PH, PH * 0.6, e) * s);
             plate(&mut pm, lw as f32 / 2.0, lh as f32 / 2.0, w, h, h / 2.0, s, 240, 1.0, 1.0);
         }
     }

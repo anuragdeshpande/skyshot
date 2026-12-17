@@ -991,6 +991,9 @@ pub fn event(kind: Kind, ev: Ev) {
     match clicked {
         Some(Button::Stop) => stop(),
         Some(Button::Pause) => toggle_pause(),
+        // (a sound muted for this recording, or back: the control shows sounds only once this
+        // host sets `recpill::SOUNDS`)
+        Some(Button::Sound(i)) => crate::ui::recpill::SOUNDS.toggle_mute(i as usize),
         None => {}
     }
 }
@@ -1086,6 +1089,6 @@ impl Rec {
         }
         self.easing = moving;
         let lit = |i: usize, b: Button| anim::lit(self.hot[i], self.press.of(b));
-        recpill::Look { swap: self.swap, lit: [lit(0, Button::Pause), lit(1, Button::Stop)] }
+        recpill::Look { swap: self.swap, lit: [lit(0, Button::Pause), lit(1, Button::Stop)], ..recpill::Look::at_rest(None) }
     }
 }

@@ -7,7 +7,7 @@
 //! a pause is cut out of the sound as it is out of the picture.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The film's sound: 48 kHz, two channels.
@@ -19,39 +19,9 @@ pub const CHANNELS: usize = 2;
 pub const SYSTEM: usize = 0;
 pub const MIC: usize = 1;
 
-/// What a recording's control shows of each source: how loud it is now, and whether it is
-/// muted for this recording (a click on its button). Reset when a recording starts.
-pub struct Live {
-    /// Which sources this recording has.
-    pub on: [AtomicBool; 2],
-    /// The loudest sample of the last packet, 0 to 1, as f32 bits.
-    level: [AtomicU32; 2],
-    pub muted: [AtomicBool; 2],
-}
-
-pub static LIVE: Live = Live {
-    on: [AtomicBool::new(false), AtomicBool::new(false)],
-    level: [AtomicU32::new(0), AtomicU32::new(0)],
-    muted: [AtomicBool::new(false), AtomicBool::new(false)],
-};
-
-impl Live {
-    pub fn level(&self, i: usize) -> f32 {
-        f32::from_bits(self.level[i].load(Ordering::Relaxed))
-    }
-
-    fn set_level(&self, i: usize, v: f32) {
-        self.level[i].store(v.to_bits(), Ordering::Relaxed);
-    }
-
-    fn reset(&self, on: [bool; 2]) {
-        for i in 0..2 {
-            self.on[i].store(on[i], Ordering::SeqCst);
-            self.muted[i].store(false, Ordering::SeqCst);
-            self.set_level(i, 0.0);
-        }
-    }
-}
+/// What a recording's control shows of each source (how loud, muted or not) is kept by the
+/// control itself, the same on every system: `ui::recpill::SOUNDS`.
+use crate::ui::recpill::SOUNDS;
 
 /// A packet of sound as it was heard: when (100 ns units of the performance counter) and its
 /// samples, two channels interleaved.
@@ -224,7 +194,7 @@ impl Capture {
     /// Starts capturing what is chosen: the computer's sound and/or the microphone (`mic_id`,
     /// empty for the default one). None when nothing is chosen.
     pub fn start(system: bool, mic: bool, mic_id: &str) -> Option<Capture> {
-        LIVE.reset([system, mic]);
+        SOUNDS.reset([system, mic]);
         if crate::test_env("SKYSHOT_REC_FAKE").is_some() {
             let stop = Arc::new(AtomicBool::new(false));
             let src = Source::new(SYSTEM);
@@ -434,7 +404,7 @@ unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str) -> windows::cor
                 qpc = now_100ns().saturating_sub(frames as u64 * 10_000_000 / RATE as u64);
             }
             let peak = samples.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-            LIVE.set_level(src.which, peak.min(1.0));
+            SOUNDS.heard(src.which, peak);
             src.packets.lock().unwrap_or_else(|e| e.into_inner()).push(Packet { at: qpc, samples });
         }
     }

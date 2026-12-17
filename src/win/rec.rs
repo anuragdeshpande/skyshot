@@ -8,7 +8,7 @@
 use crate::glass::Layer;
 use super::overlay::Again;
 use crate::ui::overlay::count::{self, Handoff};
-use crate::ui::recpill::{self, button_at_xy, Button, PH, PM, PW};
+use crate::ui::recpill::{self, button_at_xy, Button, PH, PM};
 use crate::{output, wide};
 use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
@@ -39,8 +39,11 @@ struct Rec {
     started: Instant,
     scale: f32,
     hover: Option<Button>,
-    /// How lit Pause and Stop are with the pointer on them (0 to 1, eased in 90 ms).
-    hot: [f32; 2],
+    /// How lit Pause, Stop and the two sounds' buttons are with the pointer on them (0 to 1,
+    /// eased in 90 ms).
+    hot: [f32; 4],
+    /// How high each sound's bars stand (its level, risen at once and fallen gently).
+    bars: [f32; 2],
     /// The round button held down: firmer until it is let go, then easing back.
     press: crate::ui::anim::Press<Button>,
     /// How far the Pause / Play glyph has crossed to the state's own (1: there).
@@ -177,6 +180,9 @@ pub fn start_from(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
     // the overlay that was to come back after it does not)
     BACK.with(|b| b.set(None));
     leave_now();
+    // (the sounds it records, for its control: a GIF has none)
+    let c = crate::config::get();
+    crate::ui::recpill::SOUNDS.reset([c.rec_sound && !gif, c.rec_mic && !gif]);
     let (w, h) = ((r - l) & !1, (b - t) & !1);
     if w < 32 || h < 32 {
         crate::notify("Skyshot", "That area is too small to record.");
@@ -238,7 +244,7 @@ pub fn start_from(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
         }
 
         // The stop control: under the area, or above it, or inside it at the bottom.
-        let (ww, wh) = (((PW + 2.0 * PM) * s).round() as i32, ((PH + 2.0 * PM) * s).round() as i32);
+        let (ww, wh) = (((recpill::pill_w() + 2.0 * PM) * s).round() as i32, ((PH + 2.0 * PM) * s).round() as i32);
         let rc = RECT { left: l, top: t, right: r, bottom: b };
         // (the recording's card will fly in from its area)
         super::thumb::film_area(l, t, r, b);
@@ -312,7 +318,8 @@ pub fn start_from(l: i32, t: i32, r: i32, b: i32, gif: bool, from: Option<Handof
             started: Instant::now(),
             scale: s,
             hover: None,
-            hot: [0.0; 2],
+            hot: [0.0; 4],
+            bars: [0.0; 2],
             press: crate::ui::anim::Press::new(),
             swap: 1.0,
             last: Instant::now(),
@@ -639,6 +646,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             match over {
                 Some(Button::Stop) => stop(),
                 Some(Button::Pause) => toggle_pause(),
+                // (a sound muted for this recording, or back)
+                Some(Button::Sound(i)) => {
+                    crate::ui::recpill::SOUNDS.toggle_mute(i as usize);
+                    REC.with(|c| {
+                        if let Ok(mut g) = c.try_borrow_mut() {
+                            if let Some(r) = g.as_mut() {
+                                r.render();
+                            }
+                        }
+                    });
+                }
                 None => {}
             }
             return 0;
@@ -768,11 +786,21 @@ impl Rec {
         let dt = self.last.elapsed().as_secs_f32().min(0.05);
         self.last = Instant::now();
         let mut moving = anim::approach(&mut self.swap, 1.0, dt, recpill::GLYPH_S);
-        for (i, b) in [Button::Pause, Button::Stop].into_iter().enumerate() {
+        for (i, b) in [Button::Pause, Button::Stop, Button::Sound(0), Button::Sound(1)].into_iter().enumerate() {
             let want = if self.hover == Some(b) { 1.0 } else { 0.0 };
             moving |= anim::approach(&mut self.hot[i], want, dt, if want > 0.0 { anim::HOVER_IN } else { anim::HOVER_OUT });
         }
         moving |= self.press.busy();
+        // The bars of each sound: up at once with what is heard, down gently (as a level meter's).
+        let sounds = &crate::ui::recpill::SOUNDS;
+        for i in 0..2 {
+            let heard = sounds.level(i);
+            self.bars[i] = if heard > self.bars[i] { self.bars[i] + (heard - self.bars[i]) * (dt * 30.0).min(1.0) } else { (self.bars[i] - dt * 1.8).max(heard) };
+        }
+        // (while it records sound and runs, the bars move: a frame every 15 ms; with less
+        // motion asked for, they stand still at their level, drawn with the clock)
+        let live = !sounds.shown().is_empty() && self.paused_since.is_none() && !self.stopping && !anim::reduced();
+        moving |= live;
         if !self.pill.is_null() {
             unsafe {
                 if moving {
@@ -783,14 +811,14 @@ impl Rec {
                 }
             }
         }
-        look_of(self.swap, self.hot, &self.press)
+        recpill::Look { bars: self.bars, t: self.started.elapsed().as_secs_f32(), ..look_of(self.swap, self.hot, &self.press) }
     }
 }
 
 /// The control's look from its easing values: a held button firmer than any hover.
-fn look_of(swap: f32, hot: [f32; 2], press: &crate::ui::anim::Press<Button>) -> recpill::Look {
+fn look_of(swap: f32, hot: [f32; 4], press: &crate::ui::anim::Press<Button>) -> recpill::Look {
     let lit = |i: usize, b: Button| crate::ui::anim::lit(hot[i], press.of(b));
-    recpill::Look { swap, lit: [lit(0, Button::Pause), lit(1, Button::Stop)] }
+    recpill::Look { swap, lit: [lit(0, Button::Pause), lit(1, Button::Stop)], sound_lit: [lit(2, Button::Sound(0)), lit(3, Button::Sound(1))], bars: [0.0; 2], t: 0.0 }
 }
 
 /// The GIF loop: about 12 frames a second, each with its own 256-colour palette.
@@ -968,7 +996,7 @@ mod mf {
         /// Writes the sound from where it is up to frame `upto` (silence where nothing was
         /// heard, a muted source left out).
         unsafe fn write_to(&mut self, writer: &IMFSinkWriter, stream: u32, cap: &super::super::audio::Capture, t0q: u64, held: &Duration, upto: i64) -> Result<()> {
-            use super::super::audio::{frame_of, join, place, to_i16, Piece, CHANNELS, LIVE, RATE};
+            use super::super::audio::{frame_of, join, place, to_i16, Piece, CHANNELS, RATE};
             let held = (held.as_nanos() / 100) as u64;
             for src in &cap.sources {
                 if !self.pieces.iter().any(|(w, _, _)| *w == src.which) {
@@ -987,7 +1015,7 @@ mod mf {
             let frames = (upto - self.written) as usize;
             let mut mix = vec![0.0f32; frames * CHANNELS];
             for (which, q, _) in &mut self.pieces {
-                let gain = if LIVE.muted[*which].load(Ordering::SeqCst) { 0.0 } else { 1.0 };
+                let gain = if crate::ui::recpill::SOUNDS.is_muted(*which) { 0.0 } else { 1.0 };
                 place(q, self.written, &mut mix, gain);
             }
             let pcm = to_i16(&mix);
@@ -1266,7 +1294,7 @@ mod tests {
         let s: f32 = std::env::var("SKYSHOT_STRIP_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
         let a: Vec<i32> = std::env::var("SKYSHOT_STRIP_AREA").unwrap().split_whitespace().map(|v| v.parse().unwrap()).collect();
         let (l, t, r, b) = (a[0], a[1], a[2], a[3]);
-        let (ww, wh) = (((PW + 2.0 * PM) * s).round() as i32, ((PH + 2.0 * PM) * s).round() as i32);
+        let (ww, wh) = (((recpill::PW + 2.0 * PM) * s).round() as i32, ((PH + 2.0 * PM) * s).round() as i32);
         let (px, py, _) = crate::ui::hand::place((l, t, r, b), (0, 0, screen.w as i32, screen.h as i32), ww, wh, true);
         // (a premultiplied picture laid over the screen at x, y)
         let lay = |img: &mut output::Image, buf: &[u8], x: i32, y: i32, w: i32, h: i32, alpha: u8| {
@@ -1345,11 +1373,11 @@ mod tests {
         test_clock(Some(10_000_000));
         let mut press: Press<Button> = Press::new();
         press.down(Some(Button::Pause));
-        let held = look_of(1.0, [1.0, 0.0], &press);
+        let held = look_of(1.0, [1.0, 0.0, 0.0, 0.0], &press);
         assert!(held.lit[0] > 1.0 && held.lit[1] == 0.0, "{held:?}");
         press.release();
         test_clock(Some(10_000_000 + 100_000));
-        assert_eq!(look_of(1.0, [1.0, 0.0], &press).lit, [1.0, 0.0], "back to its hover");
+        assert_eq!(look_of(1.0, [1.0, 0.0, 0.0, 0.0], &press).lit, [1.0, 0.0], "back to its hover");
         let mut swap = 0.0;
         assert!(crate::ui::anim::approach(&mut swap, 1.0, 0.045, recpill::GLYPH_S));
         assert!((swap - 0.5).abs() < 0.01);
