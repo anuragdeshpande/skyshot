@@ -39,15 +39,19 @@ pub struct Piece {
 /// Mixes into `out` (two channels interleaved, the film's frames from `from` on) what the
 /// pieces have there, `gain` times. What lies wholly before `from` came too late and is
 /// dropped; a piece reaching past the end of `out` keeps its rest for the next call.
-pub fn place(pieces: &mut VecDeque<Piece>, from: i64, out: &mut [f32], gain: f32) {
+/// Returns how many frames came too late and were dropped.
+pub fn place(pieces: &mut VecDeque<Piece>, from: i64, out: &mut [f32], gain: f32) -> i64 {
     let frames = (out.len() / CHANNELS) as i64;
     let end = from + frames;
     let mut keep = VecDeque::new();
+    let mut late = 0;
     while let Some(p) = pieces.pop_front() {
         let len = (p.samples.len() / CHANNELS) as i64;
         if p.at + len <= from {
+            late += len;
             continue; // (too late: that part of the film is written)
         }
+        late += (from - p.at).max(0);
         if p.at >= end {
             keep.push_back(p);
             continue;
@@ -68,6 +72,7 @@ pub fn place(pieces: &mut VecDeque<Piece>, from: i64, out: &mut [f32], gain: f32
         }
     }
     *pieces = keep;
+    late
 }
 
 /// How far (frames) a packet's own moment may be from the end of the one before and still be
@@ -164,17 +169,37 @@ fn fake(src: &Source, stop: &AtomicBool) {
     }
 }
 
+/// What a source's capture saw, for the note a recording leaves of its sound (`report`):
+/// numbers only, nothing of the sound itself.
+#[derive(Default, Clone, Debug)]
+pub struct Seen {
+    /// The device and the format it has of its own (before Windows converts it).
+    pub device: String,
+    pub packets: u64,
+    pub frames: u64,
+    /// Packets without their moment, silent ones, and ones after a gap the device reported.
+    pub no_moment: u64,
+    pub silent: u64,
+    pub broken: u64,
+    /// The sizes of the packets, smallest and largest (frames).
+    pub sizes: (u64, u64),
+    /// The moments of the first and the last packet (100 ns).
+    pub first: u64,
+    pub last: u64,
+}
+
 /// One source being captured: its packets wait here for the recorder.
 pub struct Source {
     pub which: usize,
     pub packets: Mutex<Vec<Packet>>,
     /// Set when the device could not be opened or stopped giving sound.
     pub failed: AtomicBool,
+    pub seen: Mutex<Seen>,
 }
 
 impl Source {
     fn new(which: usize) -> Arc<Source> {
-        Arc::new(Source { which, packets: Mutex::new(Vec::new()), failed: AtomicBool::new(false) })
+        Arc::new(Source { which, packets: Mutex::new(Vec::new()), failed: AtomicBool::new(false), seen: Mutex::new(Seen { sizes: (u64::MAX, 0), ..Default::default() }) })
     }
 
     /// The packets heard so far, taken out.
@@ -340,6 +365,7 @@ unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str) -> windows::cor
     // (the computer's sound without Skyshot's own where Windows can, see `all_but_skyshot`)
     let own_left_out = if src.which == SYSTEM { all_but_skyshot() } else { None };
     let event = own_left_out.as_ref().map(|_| windows_sys::Win32::System::Threading::CreateEventW(std::ptr::null(), 0, 0, std::ptr::null())).filter(|e| !e.is_null());
+    let mut device_name = if own_left_out.is_some() { "every app but Skyshot (process loopback)".to_string() } else { String::new() };
     let client: IAudioClient = match &own_left_out {
         Some(c) => c.clone(),
         None => {
@@ -351,9 +377,24 @@ unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str) -> windows::cor
                 // (the chosen microphone; gone, the default one)
                 en.GetDevice(&HSTRING::from(mic_id)).or_else(|_| en.GetDefaultAudioEndpoint(eCapture, eConsole))?
             };
+            {
+                use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
+                const FRIENDLY: PROPERTYKEY = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
+                device_name = device.OpenPropertyStore(windows::Win32::System::Com::STGM_READ).ok().and_then(|s| s.GetValue(&FRIENDLY).ok()).map(|v| v.to_string()).unwrap_or_default();
+            }
             device.Activate(CLSCTX_ALL, None)?
         }
     };
+    // (the device's own format, for the note: what Windows converts from)
+    if let Ok(m) = client.GetMixFormat() {
+        if !m.is_null() {
+            let f = *m;
+            let (hz, ch, bits) = (f.nSamplesPerSec, f.nChannels, f.wBitsPerSample);
+            device_name = format!("{device_name}: {hz} Hz, {ch} channels, {bits} bits");
+            windows::Win32::System::Com::CoTaskMemFree(Some(m as *const _));
+        }
+    }
+    src.seen.lock().unwrap_or_else(|e| e.into_inner()).device = device_name;
     // (Windows converts whatever the device has to this: 48 kHz stereo float)
     let fmt = WAVEFORMATEX {
         wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
@@ -399,6 +440,19 @@ unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str) -> windows::cor
                 std::slice::from_raw_parts(data as *const f32, count).to_vec()
             };
             cap.ReleaseBuffer(frames)?;
+            {
+                let mut s = src.seen.lock().unwrap_or_else(|e| e.into_inner());
+                s.packets += 1;
+                s.frames += frames as u64;
+                s.no_moment += (qpc == 0) as u64;
+                s.silent += (fl & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0) as u64;
+                s.broken += (fl & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0) as u64;
+                s.sizes = (s.sizes.0.min(frames as u64), s.sizes.1.max(frames as u64));
+                if s.first == 0 {
+                    s.first = qpc;
+                }
+                s.last = qpc;
+            }
             // (a packet without its moment, as some loopbacks give: taken as heard just now)
             if qpc == 0 {
                 qpc = now_100ns().saturating_sub(frames as u64 * 10_000_000 / RATE as u64);
@@ -528,3 +582,4 @@ mod tests {
         assert!(b >= a && a > 0);
     }
 }
+

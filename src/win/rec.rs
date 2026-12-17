@@ -979,9 +979,47 @@ mod mf {
         /// Each source's pieces, and where its last packet ended (`audio::join`).
         pieces: Vec<(usize, std::collections::VecDeque<super::super::audio::Piece>, Option<i64>)>,
         written: i64,
+        /// For the note (`report`), per source: packets joined on, packets placed by their own
+        /// moment (and how far off they were, ms, the first 40), the largest offset of a joined
+        /// one (frames), and frames that came too late.
+        notes: [(u64, u64, Vec<f32>, i64, i64); 2],
     }
 
     impl Ear {
+        /// Leaves a note of how the recording's sound went, numbers only (nothing of the sound),
+        /// in the temporary folder: `skyshot-sound-report.txt`, the last recording's. What to
+        /// look at when a recording sounds wrong.
+        fn report(&self, sources: &[std::sync::Arc<super::super::audio::Source>], film: i64) {
+            use super::super::audio::RATE;
+            let mut t = format!("Skyshot {} sound report\nfilm {:.2} s, sound written {:.2} s\n", env!("CARGO_PKG_VERSION"), film as f64 / 1e7, self.written as f64 / RATE as f64);
+            for src in sources {
+                let s = src.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let n = &self.notes[src.which];
+                let span = s.last.saturating_sub(s.first) as f64 / 1e7;
+                let rate = if span > 0.5 { s.frames as f64 / span } else { 0.0 };
+                t += &format!(
+                    "\n[{}] {}\npackets {}, frames {}, sizes {}..{}, without moment {}, silent {}, after a gap {}, failed {}\nframes per second by their moments {:.1}\njoined {}, placed by own moment {} (off by, ms: {:?}), largest offset joined {:.2} ms, late frames dropped {}\n",
+                    if src.which == 0 { "computer" } else { "microphone" },
+                    s.device,
+                    s.packets,
+                    s.frames,
+                    if s.sizes.0 == u64::MAX { 0 } else { s.sizes.0 },
+                    s.sizes.1,
+                    s.no_moment,
+                    s.silent,
+                    s.broken,
+                    src.failed.load(Ordering::SeqCst),
+                    rate,
+                    n.0,
+                    n.1,
+                    n.2,
+                    n.3 as f64 * 1000.0 / RATE as f64,
+                    n.4
+                );
+            }
+            let _ = std::fs::write(std::env::temp_dir().join("skyshot-sound-report.txt"), t);
+        }
+
         /// Paused: what the sources heard is dropped.
         fn forget(&mut self, cap: &super::super::audio::Capture) {
             for src in &cap.sources {
@@ -1003,9 +1041,25 @@ mod mf {
                     self.pieces.push((src.which, Default::default(), None));
                 }
                 let (_, pieces, next) = self.pieces.iter_mut().find(|(w, _, _)| *w == src.which).unwrap();
+                let note = &mut self.notes[src.which];
                 for p in src.take() {
                     let len = (p.samples.len() / CHANNELS) as i64;
-                    let at = join(next, frame_of(p.at, t0q, held), len);
+                    let own = frame_of(p.at, t0q, held);
+                    let was = *next;
+                    let at = join(next, own, len);
+                    match was {
+                        Some(n) if at == n => {
+                            note.0 += 1;
+                            note.3 = note.3.max((own - n).abs());
+                        }
+                        Some(n) => {
+                            note.1 += 1;
+                            if note.2.len() < 40 {
+                                note.2.push((own - n) as f32 * 1000.0 / RATE as f32);
+                            }
+                        }
+                        None => {}
+                    }
                     pieces.push_back(Piece { at, samples: p.samples });
                 }
             }
@@ -1016,7 +1070,7 @@ mod mf {
             let mut mix = vec![0.0f32; frames * CHANNELS];
             for (which, q, _) in &mut self.pieces {
                 let gain = if crate::ui::recpill::SOUNDS.is_muted(*which) { 0.0 } else { 1.0 };
-                place(q, self.written, &mut mix, gain);
+                self.notes[*which].4 += place(q, self.written, &mut mix, gain);
             }
             let pcm = to_i16(&mix);
             let bytes = (pcm.len() * 2) as u32;
@@ -1103,7 +1157,7 @@ mod mf {
                 return Err(windows::core::Error::from_win32());
             }
             let capture = sound.and_then(|_| super::super::audio::Capture::start(c.rec_sound, c.rec_mic, &c.rec_mic_id));
-            let mut ear = Ear { pieces: Vec::new(), written: 0 };
+            let mut ear = Ear { pieces: Vec::new(), written: 0, notes: Default::default() };
             let t0 = Instant::now();
             let t0q = super::super::audio::now_100ns();
             let mut held = Duration::ZERO;
@@ -1181,7 +1235,9 @@ mod mf {
                 std::thread::sleep(Duration::from_millis((SOUND_LAG * 1000 / super::super::audio::RATE as i64) as u64));
                 let end = (last_ts + 10_000_000 / FPS as i64) * super::super::audio::RATE as i64 / 10_000_000;
                 ear.write_to(&writer, s, &cap, t0q, &held, end)?;
+                let sources = cap.sources.clone();
                 cap.stop();
+                ear.report(&sources, last_ts);
             }
             writer.Finalize()
         })();
