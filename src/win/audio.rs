@@ -100,6 +100,25 @@ pub fn place(pieces: &mut VecDeque<Piece>, from: i64, out: &mut [f32], gain: f32
     *pieces = keep;
 }
 
+/// How far (frames) a packet's own moment may be from the end of the one before and still be
+/// joined straight on to it: 20 ms. The moments a device gives jitter by up to a millisecond or
+/// so; placed each by its own, the packets overlapped or left gaps of a few samples, heard as
+/// crackling. Further off (a gap in the sound, a device that drifted that far), the packet goes
+/// by its own moment again.
+pub const JOIN: i64 = RATE as i64 / 50;
+
+/// Where a packet of `len` frames goes whose own moment falls on frame `at`: straight after the
+/// one before (`next`, where that one ended) when it is within `JOIN` of it, else at `at`.
+/// `next` becomes where this one ends.
+pub fn join(next: &mut Option<i64>, at: i64, len: i64) -> i64 {
+    let at = match *next {
+        Some(n) if (at - n).abs() <= JOIN => n,
+        _ => at,
+    };
+    *next = Some(at + len);
+    at
+}
+
 /// The mixed sound as the encoder takes it: 16-bit, clipped.
 pub fn to_i16(mix: &[f32]) -> Vec<i16> {
     mix.iter().map(|v| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16).collect()
@@ -140,21 +159,37 @@ pub fn fake_flash(at: u64) -> bool {
 }
 
 /// The made-up sound: 10 ms packets, each coming 30 ms after it was "heard", as a device's do.
+/// `SKYSHOT_REC_FAKE=tone`: a steady 440 Hz tone instead, in packets of uneven length whose
+/// moments jitter by up to 1.5 ms, as a real device's do (the film must have no click in it).
 fn fake(src: &Source, stop: &AtomicBool) {
-    const PACKET: u64 = 100_000; // 10 ms
-    let mut heard = FAKE_EPOCH.load(Ordering::SeqCst);
+    let tone = crate::test_env("SKYSHOT_REC_FAKE").as_deref() == Some("tone");
+    let epoch = FAKE_EPOCH.load(Ordering::SeqCst);
+    let (mut frame, mut k) = (0u64, 0u64);
     while !stop.load(Ordering::SeqCst) {
         std::thread::sleep(std::time::Duration::from_millis(5));
-        while now_100ns() >= heard + PACKET + 300_000 {
-            let frames = (RATE as u64 * PACKET / 10_000_000) as usize;
-            let mut samples = Vec::with_capacity(frames * CHANNELS);
+        loop {
+            // (440 to 519 frames, a made-up but repeatable pattern)
+            let frames = if tone { 440 + (k * 37 % 80) } else { 480 };
+            let heard = epoch + frame * 10_000_000 / RATE as u64;
+            if now_100ns() < heard + frames * 10_000_000 / RATE as u64 + 300_000 {
+                break;
+            }
+            let mut samples = Vec::with_capacity(frames as usize * CHANNELS);
             for f in 0..frames {
-                let at = heard + f as u64 * 10_000_000 / RATE as u64;
-                let v = if fake_flash(at) { 0.5 * (std::f32::consts::TAU * 1000.0 * f as f32 / RATE as f32).sin() } else { 0.0 };
+                let n = frame + f;
+                let v = if tone {
+                    0.4 * (std::f64::consts::TAU * 440.0 * n as f64 / RATE as f64).sin() as f32
+                } else if fake_flash(epoch + n * 10_000_000 / RATE as u64) {
+                    0.5 * (std::f32::consts::TAU * 1000.0 * f as f32 / RATE as f32).sin()
+                } else {
+                    0.0
+                };
                 samples.extend([v, v]);
             }
-            src.packets.lock().unwrap_or_else(|e| e.into_inner()).push(Packet { at: heard, samples });
-            heard += PACKET;
+            let jitter = if tone { (k * 7919 % 31) as i64 * 1_000 - 15_000 } else { 0 };
+            src.packets.lock().unwrap_or_else(|e| e.into_inner()).push(Packet { at: (heard as i64 + jitter) as u64, samples });
+            frame += frames;
+            k += 1;
         }
     }
 }
@@ -386,6 +421,26 @@ mod tests {
         place(&mut muted, 0, &mut out, 0.0);
         assert!(muted.is_empty() && (out[0] - 0.5).abs() < 1e-6);
         assert_eq!(to_i16(&[2.0, -2.0, 0.5]), vec![32767, -32767, 16384]);
+    }
+
+    #[test]
+    fn packets_whose_moments_jitter_join_without_gaps_or_overlaps() {
+        // (10 ms packets of a steady tone, each stamped up to 1 ms off: the film's sound has no
+        // sample twice and none missing)
+        let mut next = None;
+        let mut q = VecDeque::new();
+        let jitter = [0i64, 37, -41, 12, -48, 29, 0, -5, 44, -30];
+        for (k, j) in jitter.iter().enumerate() {
+            let at = join(&mut next, k as i64 * 480 + j, 480);
+            assert_eq!(at, k as i64 * 480, "packet {k}");
+            q.push_back(piece(at, 480, 0.25));
+        }
+        let mut out = vec![0.0; 4800 * CHANNELS];
+        place(&mut q, 0, &mut out, 1.0);
+        assert!(out.iter().all(|v| (*v - 0.25).abs() < 1e-6), "a gap or an overlap");
+        // (a packet far from where the last ended, after a silence of loopback: its own moment)
+        assert_eq!(join(&mut next, 4800 + 9600, 480), 4800 + 9600);
+        assert_eq!(join(&mut next, 4800 + 9600 + 480 + 10, 480), 4800 + 9600 + 480);
     }
 
     #[test]
