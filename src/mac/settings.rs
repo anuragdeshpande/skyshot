@@ -500,6 +500,9 @@ pub fn event(ev: Ev) {
             Ev::Key(k) if capturing().is_some() => {
                 if k.code == 53 && !(k.cmd || k.ctrl || k.opt || k.shift) {
                     Act::CancelKey
+                } else if matches!(k.code, 51 | 117) && !(k.cmd || k.ctrl || k.opt || k.shift) {
+                    // (Backspace or Delete: the shortcut is cleared and takes no key)
+                    Act::SetKey(config::Hotkey::NONE)
                 } else {
                     Act::SetKey(config::Hotkey { mods: flyout::carbon_mods(&k), vk: k.code as u32 })
                 }
