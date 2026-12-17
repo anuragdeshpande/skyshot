@@ -179,6 +179,10 @@ pub enum Btn {
     Back(u8),
     /// The margin of the backdrop: each click takes the next of small, medium and large.
     BackPad,
+    /// After Record's seconds: the computer's sound (0) and the microphone (1) in the recording,
+    /// each turned on or off by a click (the same as the switches in Settings > Capture). They
+    /// light blue, never red: they start nothing.
+    Sound(u8),
     /// Opens the palette with more colours.
     Palette,
     /// On a screen too small for the whole toolbar: opens the list of the commands that have
@@ -268,6 +272,8 @@ impl Btn {
             Btn::Backdrop => "Backdrop: a background, rounded corners and a shadow (Ctrl+B)",
             Btn::Back(k) => backdrop::NAMES[(*k).min(backdrop::KINDS - 1) as usize],
             Btn::BackPad => "Margin: small, medium or large",
+            Btn::Sound(0) => "Computer sound in the recording: click to turn it on or off",
+            Btn::Sound(_) => "Microphone in the recording: click to turn it on or off",
             Btn::Palette => "More colours",
             Btn::More => "More commands",
             Btn::Close => "Close (Esc)",
@@ -406,7 +412,22 @@ pub fn chips(cmd: Btn) -> Vec<Btn> {
         // (every ground, then the margin)
         (0..backdrop::KINDS).map(Btn::Back).chain([Btn::BackPad]).collect()
     } else {
-        std::iter::once(Btn::Now).chain(count::SECS.iter().map(|s| Btn::Secs(*s))).collect()
+        let mut v: Vec<Btn> = std::iter::once(Btn::Now).chain(count::SECS.iter().map(|s| Btn::Secs(*s))).collect();
+        // (Record's sound after its seconds: a GIF has none, and Delay capture takes a picture)
+        if cmd == Btn::Record && crate::ui::settings::REC_SOUND {
+            v.extend([Btn::Sound(0), Btn::Sound(1)]);
+        }
+        v
+    }
+}
+
+/// Whether a sound of the recording is on (`Btn::Sound`): 0 the computer's, 1 the microphone.
+pub fn sound_on(i: u8) -> bool {
+    let c = crate::config::get();
+    if i == 0 {
+        c.rec_sound
+    } else {
+        c.rec_mic
     }
 }
 
@@ -417,7 +438,7 @@ pub const CHIP_LEAST: f32 = 0.74;
 
 /// Whether `b` is one of those choices.
 pub fn chip(b: Btn) -> bool {
-    matches!(b, Btn::Now | Btn::Secs(_) | Btn::Auto | Btn::ByHand | Btn::Back(_) | Btn::BackPad)
+    matches!(b, Btn::Now | Btn::Secs(_) | Btn::Auto | Btn::ByHand | Btn::Back(_) | Btn::BackPad | Btn::Sound(_))
 }
 
 /// How wide a choice is on the ring, in units along its arc.
@@ -426,6 +447,7 @@ pub fn chip_units(b: Btn) -> f32 {
         Btn::Auto | Btn::ByHand => 50.0,
         Btn::Back(_) => 25.0,
         Btn::BackPad => 58.0,
+        Btn::Sound(_) => 32.0,
         _ => 36.0,
     }
 }
@@ -451,6 +473,17 @@ pub fn chip_face(b: Btn, cmd: Option<Btn>) -> (Icon, String, f32) {
         Btn::ByHand => (Icon::Wheel, String::new(), 20.0),
         // (the margin in use, or the one that would be: `backdrop::Choice::last`)
         Btn::BackPad => (Icon::Margin, backdrop::PADS[backdrop::Choice::last().pad as usize].to_string(), 15.0),
+        // (on: the speaker with its waves, the microphone; off: struck through)
+        Btn::Sound(i) => (
+            match (i, sound_on(i)) {
+                (0, true) => Icon::Speaker,
+                (0, false) => Icon::SpeakerOff,
+                (_, true) => Icon::Mic,
+                _ => Icon::MicOff,
+            },
+            String::new(),
+            18.0,
+        ),
         _ => (Icon::Scroll, String::new(), 20.0),
     }
 }
@@ -3022,13 +3055,13 @@ impl Overlay {
                 // (no shorter than their words need at their least size)
                 let least = |units: f32| self.ux(k * units).max(self.px(CHIP_LEAST * units));
                 let len = match b {
-                    Btn::Now | Btn::Auto | Btn::ByHand => bs,
+                    Btn::Now | Btn::Auto | Btn::ByHand | Btn::Sound(_) => bs,
                     Btn::Back(_) => cw,
                     Btn::BackPad => least(82.0),
                     _ => least(52.0),
                 };
-                // (the margin stands apart from the grounds)
-                if b == Btn::BackPad {
+                // (the margin stands apart from the grounds, the sound from the seconds)
+                if b == Btn::BackPad || b == Btn::Sound(0) {
                     seps.push(x + sep / 2);
                     x += sep;
                 }
@@ -4238,6 +4271,8 @@ impl Overlay {
             Btn::Backdrop => self.backdrop_toggle(),
             Btn::Back(k) => self.backdrop_pick(k),
             Btn::BackPad => self.backdrop_pad_next(),
+            // The sound of the recording: on or off, and the choices stay open.
+            Btn::Sound(i) => crate::ui::settings::toggle_rec_sound(i),
             Btn::Palette => self.palette = !self.palette,
             Btn::More => self.open_more(),
             Btn::Close => return Action::Close,
@@ -5242,6 +5277,19 @@ impl Overlay {
                     stroke_rrect(pm, cx - half - 3.0 * sc, cy - half - 3.0 * sc, 2.0 * half + 6.0 * sc, 2.0 * half + 6.0 * sc, 6.5 * sc * g, (2.0 * sc).max(1.0), if lit { lit_colors(false).1 } else { ACCENT }, 255);
                 }
             }
+            Btn::Sound(i) => {
+                // A sound of the recording: on, its icon in the blue ring of what is chosen (as a
+                // backdrop's ground in use); off, struck through and quieter.
+                let on = sound_on(i);
+                let (icon, _, size) = chip_face(b, self.row_cmd);
+                let ts = (sc * g).max(CHIP_LEAST * self.scale * g.min(1.0));
+                let isz = size * ts;
+                if whole && on {
+                    let half = isz / 2.0 + 3.0 * sc;
+                    stroke_rrect(pm, cx - half, cy - half, 2.0 * half, 2.0 * half, 7.0 * sc * g, (2.0 * sc).max(1.0), if lit { lit_colors(false).1 } else { ACCENT }, 255);
+                }
+                draw_icon(pm, icon, cx, cy, isz, if lit { lit_ink(false) } else if on { fg } else { muted() });
+            }
             Btn::Now | Btn::Secs(_) | Btn::Auto | Btn::ByHand | Btn::BackPad => {
                 // A chip. "Now" is the solid red dot of the rings, named only by its
                 // tooltip; the seconds are the stopwatch and their number; all in red as
@@ -5820,8 +5868,10 @@ impl Overlay {
                             let size = row.items.iter().find(|(_, r)| if row.vertical { (r.t + r.b) as f32 / 2.0 == at } else { (r.l + r.r) as f32 / 2.0 == at }).map(|(_, r)| if row.vertical { r.h() } else { r.w() } as f32).unwrap_or(self.cell() as f32);
                             let across = self.cell() as f32;
                             let (x, y, tw_, th_) = if row.vertical { (rr.l as f32 + 5.0 * sc + 1.0, at - size / 2.0 + 1.0, across - 2.0, size - 2.0) } else { (at - size / 2.0 + 1.0, rr.t as f32 + 5.0 * sc + 1.0, size - 2.0, across - 2.0) };
-                            // (red under the seconds of the three in red; not under Whole page's two ways)
-                            hover_tile(pm, x, y, tw_, th_, 8.0 * sc, hon, matches!(row.items.first(), Some((Btn::Now, _))), true, sc);
+                            // (red under the seconds of the three in red; not under Whole page's two ways,
+                            // nor under Record's sound, which starts nothing)
+                            let on = row.items.iter().find(|(_, r)| if row.vertical { (r.t + r.b) as f32 / 2.0 == at } else { (r.l + r.r) as f32 / 2.0 == at }).map(|(b, _)| *b);
+                            hover_tile(pm, x, y, tw_, th_, 8.0 * sc, hon, matches!(row.items.first(), Some((Btn::Now, _))) && !matches!(on, Some(Btn::Sound(_))), true, sc);
                         }
                         let n = row.items.len().max(1) as f32;
                         let (mx, my) = self.mouse;

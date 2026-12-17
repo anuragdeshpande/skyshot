@@ -1373,6 +1373,14 @@ pub enum Icon {
     Backdrop,
     /// A picture between four corners that stand off from it: the backdrop's margin.
     Margin,
+    /// A loudspeaker with two waves: the computer's sound in a recording.
+    Speaker,
+    /// The same, struck through: that sound is left out.
+    SpeakerOff,
+    /// A microphone on its stand: the microphone in a recording.
+    Mic,
+    /// The same, struck through.
+    MicOff,
 }
 
 fn arc(pb: &mut PathBuilder, cx: f32, cy: f32, r: f32, a0: f32, a1: f32) {
@@ -1933,6 +1941,41 @@ pub fn draw_icon_turned(pm: &mut PixmapMut, icon: Icon, cx: f32, cy: f32, size: 
                 pb.line_to(x, y + 1.5 * dy);
                 pb.cubic_to(x, y + 0.7 * dy, x + 0.7 * dx, y, x + 1.5 * dx, y);
                 pb.line_to(x + 2.6 * dx, y);
+            }
+        }
+        Icon::Speaker | Icon::SpeakerOff => {
+            // The box and its cone, closed; the waves, or the stroke through it all.
+            pb.move_to(3.5, 8.0);
+            pb.line_to(6.5, 8.0);
+            pb.line_to(10.5, 4.5);
+            pb.line_to(10.5, 15.5);
+            pb.line_to(6.5, 12.0);
+            pb.line_to(3.5, 12.0);
+            pb.close();
+            if icon == Icon::Speaker {
+                let q = std::f32::consts::FRAC_PI_4;
+                arc(&mut pb, 10.5, 10.0, 3.4, -q, q);
+                arc(&mut pb, 10.5, 10.0, 6.0, -q, q);
+            } else {
+                pb.move_to(13.0, 7.5);
+                pb.line_to(17.5, 12.5);
+                pb.move_to(17.5, 7.5);
+                pb.line_to(13.0, 12.5);
+            }
+        }
+        Icon::Mic | Icon::MicOff => {
+            // The head, the cradle round its foot, the stem and the base.
+            if let Some(p) = rrect(7.5, 2.8, 5.0, 9.2, 2.5) {
+                pb.push_path(&p);
+            }
+            arc(&mut pb, 10.0, 9.6, 5.0, 0.0, std::f32::consts::PI);
+            pb.move_to(10.0, 14.6);
+            pb.line_to(10.0, 17.0);
+            pb.move_to(7.2, 17.0);
+            pb.line_to(12.8, 17.0);
+            if icon == Icon::MicOff {
+                pb.move_to(3.5, 3.5);
+                pb.line_to(16.5, 16.5);
             }
         }
         Icon::Wheel => {

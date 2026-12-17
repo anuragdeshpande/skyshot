@@ -6052,7 +6052,9 @@ fn the_seconds_open_with_now_first_and_delay_capture_never_captures_by_itself() 
     if !DELAYS {
         return;
     }
-    let chips = [Btn::Now, Btn::Secs(3), Btn::Secs(5), Btn::Secs(10)];
+    // (and, where this system records sound, the computer's and the microphone after them)
+    let chips = crate::ui::overlay::chips(Btn::Record);
+    assert_eq!(chips[..4], [Btn::Now, Btn::Secs(3), Btn::Secs(5), Btn::Secs(10)]);
     for kind in [radial::Kind::One, radial::Kind::Two] {
         // a plain click on Record starts at once, as it always did
         let mut o = ring_ov(kind);
@@ -6120,7 +6122,8 @@ fn the_seconds_open_with_now_first_and_delay_capture_never_captures_by_itself() 
     o.mouse_move(p.0 + 1, p.1);
     assert_eq!(o.row_cmd, Some(Btn::Gif));
     let row = o.row_layout().expect("the row of seconds");
-    assert_eq!(row.items.iter().map(|(b, _)| *b).collect::<Vec<_>>(), chips);
+    // (a GIF has no sound: the seconds alone)
+    assert_eq!(row.items.iter().map(|(b, _)| *b).collect::<Vec<_>>(), chips[..4]);
     let now = row.items[0].1;
     assert!(((now.l + now.r) / 2 - p.0).abs() <= 2, "now stands under GIF");
     let q = spot(&o, Btn::Now);
@@ -9200,4 +9203,41 @@ fn a_frame_after_rest() {
     let again = whole(&o, &mut frame);
     select(&mut o, R { l: 600, t: 400, r: 2000, b: 1300 });
     eprintln!("the whole 4K frame: warm {:.1} ms, the first after 31 s of rest {after:.1} ms, the next {again:.1} ms", warm[4]);
+}
+
+
+/// Record's sound after its seconds: a click on the speaker or the microphone turns that sound
+/// on or off (the same setting as Settings > Capture), starts nothing and leaves the choices
+/// open; GIF and Delay capture have no such chips.
+#[test]
+fn the_sound_chips_turn_the_sound_on_and_off_and_stay_open() {
+    if !crate::ui::settings::REC_SOUND {
+        return;
+    }
+    let before = (crate::config::get().rec_sound, crate::config::get().rec_mic);
+    assert!(!chips(Btn::Gif).iter().chain(&chips(Btn::Delay)).any(|b| matches!(b, Btn::Sound(_))));
+    let mut o = overlay_at(1.0);
+    select(&mut o, SEL);
+    (o.row_cmd, o.cmd_sticky, o.cmd_dwell) = (Some(Btn::Record), true, None);
+    o.row_open = crate::ui::anim::Glide::at(1.0);
+    for _ in 0..40 {
+        o.tick();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    for i in 0..2u8 {
+        let was = sound_on(i);
+        let r = o.row_layout().unwrap().items.iter().find(|(b, _)| *b == Btn::Sound(i)).unwrap().1;
+        let (x, y) = ((r.l + r.r) / 2, (r.t + r.b) / 2);
+        o.mouse_move(x, y);
+        assert_eq!(click(&mut o, x, y), Action::None, "the sound starts nothing");
+        assert_eq!(sound_on(i), !was, "sound {i} turned");
+        assert_eq!(o.row_cmd, Some(Btn::Record), "the choices stay open");
+        assert!(chip_face(Btn::Sound(i), None).0 == match (i, !was) {
+            (0, true) => Icon::Speaker,
+            (0, false) => Icon::SpeakerOff,
+            (_, true) => Icon::Mic,
+            _ => Icon::MicOff,
+        }, "its icon says whether it is on");
+    }
+    crate::config::update(|c| (c.rec_sound, c.rec_mic) = before);
 }
