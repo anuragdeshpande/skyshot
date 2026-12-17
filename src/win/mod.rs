@@ -1202,6 +1202,9 @@ pub fn run() {
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(w, &mut pid);
                 AllowSetForegroundWindow(pid);
+                // (the Jump list fades out after the click, as a menu does: taken at once, the
+                // screen had it still on, frozen in the picture over the area to choose)
+                wait_for_menu_gone();
                 PostMessageW(w, WM_HOTKEY, id + 1, 0);
                 return;
             }
@@ -1309,7 +1312,9 @@ End skyshot.exe in Task Manager, then start Skyshot again.").as_ptr(), wide("Sky
             if config::fresh() {
                 welcome::open(0);
             } else if let Some(id) = jumped {
-                // (started from the Jump list with no Skyshot running: now the task)
+                // (started from the Jump list with no Skyshot running: now the task, once the
+                // list has faded off the screen)
+                wait_for_menu_gone();
                 PostMessageW(hwnd, WM_HOTKEY, id + 1, 0);
             }
             if !test_mode() {
