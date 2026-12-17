@@ -580,8 +580,12 @@ fn devices(path: &str, s: f32) {
     if std::env::var_os("SKYSHOT_DEVICES_REMOVE").is_some() {
         view.removing = Some((Some("a1".into()), "HOME-PC".into()));
     }
-    if std::env::var_os("SKYSHOT_DEVICES_HOVER").is_some() {
-        view.hover = Some(crate::ui::devices::Item::Name(1));
+    match std::env::var("SKYSHOT_DEVICES_HOVER").as_deref() {
+        // (`clip` or `pictures`: the pointer on a sharing switch)
+        Ok("clip") => view.hover = Some(crate::ui::devices::Item::ShareClip),
+        Ok("pictures") => view.hover = Some(crate::ui::devices::Item::SharePictures),
+        Ok(_) => view.hover = Some(crate::ui::devices::Item::Name(1)),
+        Err(_) => {}
     }
     let (ww, wh) = (((W + 2.0 * M) * s).round() as i32, ((H + 2.0 * M) * s).round() as i32);
     let (pw, ph, m) = ((W * s) as i32, (H * s) as i32, (M * s).round() as i32);
@@ -607,6 +611,8 @@ fn settings(path: &str, s: f32) {
         Some("close") => Some(crate::ui::settings::Item::Close),
         Some("guides") => Some(crate::ui::settings::Item::Guides),
         Some("devices") => Some(crate::ui::settings::Item::OpenDevices),
+        Some("sounds") => Some(crate::ui::settings::Item::Sounds),
+        Some("shareclip") => Some(crate::ui::settings::Item::ShareClip),
         Some("link") => Some(crate::ui::settings::Item::Link(hn)),
         _ => None,
     };
@@ -730,6 +736,8 @@ fn welcome(path: &str, s: f32) {
         Ok("back") => Some(crate::ui::welcome::Item::Back),
         Ok("close") => Some(crate::ui::welcome::Item::Close),
         Ok("try") => Some(crate::ui::welcome::Item::Try),
+        // (the "Start with the system" row)
+        Ok("login") => Some(crate::ui::welcome::Item::P(crate::ui::panel::Item::Toggle(5))),
         _ => view.hover,
     };
     view.hover_a = 1.0;
