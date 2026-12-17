@@ -310,21 +310,80 @@ unsafe fn list() -> windows::core::Result<Vec<Device>> {
     Ok(out)
 }
 
+/// Tells the thread that asked for the computer's sound without Skyshot's own that Windows has
+/// it ready (`ActivateAudioInterfaceAsync` answers on a thread of its own).
+#[windows::core::implement(windows::Win32::Media::Audio::IActivateAudioInterfaceCompletionHandler, windows::Win32::System::Com::IAgileObject)]
+struct Ready(std::sync::mpsc::Sender<()>);
+
+// (agile: Windows may call it from any thread; it only sends on a channel)
+impl windows::Win32::System::Com::IAgileObject_Impl for Ready_Impl {}
+
+impl windows::Win32::Media::Audio::IActivateAudioInterfaceCompletionHandler_Impl for Ready_Impl {
+    fn ActivateCompleted(&self, _op: Option<&windows::Win32::Media::Audio::IActivateAudioInterfaceAsyncOperation>) -> windows::core::Result<()> {
+        let _ = self.0.send(());
+        Ok(())
+    }
+}
+
+/// What the computer plays, without what Skyshot itself plays (its start chime, the countdown's
+/// ticks, the shutter): Windows' process loopback, every process but this one (Windows 10 build
+/// 20348 and Windows 11). None where it is not there: then all of it, Skyshot's own sounds too.
+unsafe fn all_but_skyshot() -> Option<windows::Win32::Media::Audio::IAudioClient> {
+    use windows::core::Interface;
+    use windows::Win32::Media::Audio::*;
+    let params = AUDIOCLIENT_ACTIVATION_PARAMS {
+        ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS { TargetProcessId: std::process::id(), ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE },
+        },
+    };
+    // (a PROPVARIANT that holds a blob, VT_BLOB, pointing at the parameters)
+    #[repr(C)]
+    struct Blob {
+        vt: u16,
+        reserved: [u16; 3],
+        size: u32,
+        data: *const u8,
+    }
+    let blob = Blob { vt: 65, reserved: [0; 3], size: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32, data: &params as *const _ as *const u8 };
+    // (COM on this thread, as the activation asks)
+    let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handler: IActivateAudioInterfaceCompletionHandler = Ready(tx).into();
+    let op = match ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IAudioClient::IID, Some(&blob as *const Blob as *const windows::core::PROPVARIANT), &handler) {
+        Ok(op) => op,
+        Err(_) => return None,
+    };
+    rx.recv_timeout(std::time::Duration::from_secs(3)).ok()?;
+    let (mut hr, mut unk) = (windows::core::HRESULT(0), None);
+    op.GetActivateResult(&mut hr, &mut unk).ok()?;
+    hr.ok().ok()?;
+    unk?.cast().ok()
+}
+
 /// Captures one source until `stop`: packets with their moment into `src`.
 unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str) -> windows::core::Result<()> {
     use windows::core::HSTRING;
     use windows::Win32::Media::Audio::*;
     use windows::Win32::System::Com::CLSCTX_ALL;
     let en = enumerator()?;
-    let device = if src.which == SYSTEM {
-        en.GetDefaultAudioEndpoint(eRender, eConsole)?
-    } else if mic_id.is_empty() {
-        en.GetDefaultAudioEndpoint(eCapture, eConsole)?
-    } else {
-        // (the chosen microphone; gone, the default one)
-        en.GetDevice(&HSTRING::from(mic_id)).or_else(|_| en.GetDefaultAudioEndpoint(eCapture, eConsole))?
+    // (the computer's sound without Skyshot's own where Windows can, see `all_but_skyshot`)
+    let own_left_out = if src.which == SYSTEM { all_but_skyshot() } else { None };
+    let event = own_left_out.as_ref().map(|_| windows_sys::Win32::System::Threading::CreateEventW(std::ptr::null(), 0, 0, std::ptr::null())).filter(|e| !e.is_null());
+    let client: IAudioClient = match &own_left_out {
+        Some(c) => c.clone(),
+        None => {
+            let device = if src.which == SYSTEM {
+                en.GetDefaultAudioEndpoint(eRender, eConsole)?
+            } else if mic_id.is_empty() {
+                en.GetDefaultAudioEndpoint(eCapture, eConsole)?
+            } else {
+                // (the chosen microphone; gone, the default one)
+                en.GetDevice(&HSTRING::from(mic_id)).or_else(|_| en.GetDefaultAudioEndpoint(eCapture, eConsole))?
+            };
+            device.Activate(CLSCTX_ALL, None)?
+        }
     };
-    let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
     // (Windows converts whatever the device has to this: 48 kHz stereo float)
     let fmt = WAVEFORMATEX {
         wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
@@ -339,11 +398,23 @@ unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str) -> windows::cor
     if src.which == SYSTEM {
         flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
     }
+    // (the process loopback hands its packets over by an event)
+    if event.is_some() {
+        flags |= AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+    }
     client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &fmt, None)?;
+    if let Some(e) = event {
+        client.SetEventHandle(windows::Win32::Foundation::HANDLE(e))?;
+    }
     let cap: IAudioCaptureClient = client.GetService()?;
     client.Start()?;
     while !stop.load(Ordering::SeqCst) {
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        match event {
+            Some(e) => {
+                windows_sys::Win32::System::Threading::WaitForSingleObject(e, 50);
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
         loop {
             let n = cap.GetNextPacketSize()?;
             if n == 0 {
@@ -358,12 +429,19 @@ unsafe fn capture(src: &Source, stop: &AtomicBool, mic_id: &str) -> windows::cor
                 std::slice::from_raw_parts(data as *const f32, count).to_vec()
             };
             cap.ReleaseBuffer(frames)?;
+            // (a packet without its moment, as some loopbacks give: taken as heard just now)
+            if qpc == 0 {
+                qpc = now_100ns().saturating_sub(frames as u64 * 10_000_000 / RATE as u64);
+            }
             let peak = samples.iter().fold(0.0f32, |m, v| m.max(v.abs()));
             LIVE.set_level(src.which, peak.min(1.0));
             src.packets.lock().unwrap_or_else(|e| e.into_inner()).push(Packet { at: qpc, samples });
         }
     }
     let _ = client.Stop();
+    if let Some(e) = event {
+        windows_sys::Win32::Foundation::CloseHandle(e);
+    }
     Ok(())
 }
 
@@ -441,6 +519,31 @@ mod tests {
         // (a packet far from where the last ended, after a silence of loopback: its own moment)
         assert_eq!(join(&mut next, 4800 + 9600, 480), 4800 + 9600);
         assert_eq!(join(&mut next, 4800 + 9600 + 480 + 10, 480), 4800 + 9600 + 480);
+    }
+
+    /// The computer's sound without Skyshot's own opens on this Windows, and its packets come
+    /// with their moments, on the counter's clock, at the rate asked for. (Only counted: nothing
+    /// of the sound is kept. Run by hand: `cargo test --release -- --ignored all_but_skyshot`.)
+    #[test]
+    #[ignore]
+    fn all_but_skyshot_opens_and_its_packets_have_their_moments() {
+        assert!(unsafe { all_but_skyshot() }.is_some(), "process loopback did not open");
+        let src = Source::new(SYSTEM);
+        let stop = AtomicBool::new(false);
+        let begun = now_100ns();
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(1000));
+                stop.store(true, Ordering::SeqCst);
+            });
+            unsafe { capture(&src, &stop, "") }.expect("captured");
+        });
+        let got = src.take();
+        let frames: usize = got.iter().map(|p| p.samples.len() / CHANNELS).sum();
+        let late = got.iter().filter(|p| p.at < begun.saturating_sub(5_000_000) || p.at > now_100ns()).count();
+        eprintln!("{} packets, {frames} frames in about a second, {late} with a moment out of place", got.len());
+        // (a second of 48 kHz, give or take what was still on its way)
+        assert!(got.len() > 10 && (30_000..60_000).contains(&frames) && late == 0);
     }
 
     #[test]
