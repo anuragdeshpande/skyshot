@@ -93,7 +93,17 @@ pub const HISTORY_KEEP: usize = 9;
 pub const SHARE_PINS: usize = 10;
 /// The four switches of the menu on the Appearance tab (`MENU_SWITCHES`), after the rest.
 pub const MENU_SW: usize = 11;
-pub const SWITCHES: usize = 21;
+pub const SWITCHES: usize = 23;
+/// "Computer sound" and "Microphone" for recordings, on the Capture tab.
+pub const REC_SOUND_SW: usize = 21;
+pub const REC_MIC_SW: usize = 22;
+/// Whether this system records sound (the Mac's comes with its own host).
+pub const REC_SOUND: bool = cfg!(windows);
+/// The two rows of sound in recordings: what they say.
+pub const REC_SOUND_TEXT: [(&str, &str); 2] = [
+    ("Computer sound in recordings", "What this computer plays: videos, calls, music. GIFs have no sound"),
+    ("Microphone in recordings", "Your voice, from the default microphone"),
+];
 /// "Keep a clipboard history", on the General tab.
 pub const HISTORY_ON: usize = 20;
 /// "Shadow on clicked windows", on the Capture tab.
@@ -187,10 +197,23 @@ pub enum Item {
     DesktopMenu,
     /// "Shadow on clicked windows" on the Capture tab (`config.window_shadow`).
     WinShadow,
+    /// Sound in recordings: 0 the computer's, 1 the microphone.
+    RecSound(u8),
     /// "Sounds" on the General tab (`config.sounds`).
     Sounds,
     /// "Sharper text recognition" on the Capture tab (`config.sharper_ocr`).
     Sharper,
+}
+
+/// A switch of sound in recordings is clicked (0 the computer's, 1 the microphone).
+pub fn toggle_rec_sound(i: u8) {
+    crate::config::update(|c| {
+        if i == 0 {
+            c.rec_sound = !c.rec_sound;
+        } else {
+            c.rec_mic = !c.rec_mic;
+        }
+    });
 }
 
 /// The switch of the window's shadow is clicked.
@@ -899,7 +922,7 @@ pub fn switches() -> [bool; SWITCHES] {
     let desk = crate::desktop_menu_on();
     #[cfg(not(windows))]
     let desk = c.desktop_menu;
-    [t[0], t[1], t[2], t[3], t[4], t[5], c.guides, c.share_clip, c.share_pictures, c.history_keep, c.share_pins, c.menu_labels, c.menu_keys, c.menu_fav, c.menu_order, desk, c.menu_grad, c.window_shadow, c.sounds, c.sharper_ocr, c.history_on]
+    [t[0], t[1], t[2], t[3], t[4], t[5], c.guides, c.share_clip, c.share_pictures, c.history_keep, c.share_pins, c.menu_labels, c.menu_keys, c.menu_fav, c.menu_order, desk, c.menu_grad, c.window_shadow, c.sounds, c.sharper_ocr, c.history_on, c.rec_sound, c.rec_mic]
 }
 
 /// A switch of the Menu tab is clicked.
@@ -1049,7 +1072,15 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             if offers_desktop_menu() {
                 it.push((Item::DesktopMenu, [cx, TOP + CAPTURE_ROWS * ROW, cw, desk]));
             }
-            let y = TOP + CAPTURE_ROWS * ROW + desk + GAP;
+            let mut y = TOP + CAPTURE_ROWS * ROW + desk + GAP;
+            // Sound in recordings: the computer's and the microphone's.
+            if REC_SOUND {
+                cards.push([y, 2.0 * ROW]);
+                for i in 0..2u8 {
+                    it.push((Item::RecSound(i), [cx, y + i as f32 * ROW, cw, ROW]));
+                }
+                y += 2.0 * ROW + GAP;
+            }
             cards.push([y, 2.0 * FOLD]);
             for i in 0..2 {
                 it.push((Item::P(PItem::Change(i)), [cx + cw - 12.0 - 72.0, y + i as f32 * FOLD + 12.0, 72.0, 26.0]));
@@ -2112,6 +2143,14 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                     row_light(&mut pm);
                     labels.push(("Guide lines and a magnifier while selecting".into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
                     switch(&mut pm, x, y, w, h, v.knobs[GUIDES]);
+                }
+                Item::RecSound(i) => {
+                    line(&mut pm, y);
+                    row_light(&mut pm);
+                    let (title, sub) = REC_SOUND_TEXT[*i as usize];
+                    labels.push((title.into(), x + 12.0, y + TITLE_Y, Font::Body, soft()));
+                    labels.push((sub.into(), x + 12.0, y + SUB_Y, Font::Small, muted()));
+                    switch(&mut pm, x, y, w, h, v.knobs[if *i == 0 { REC_SOUND_SW } else { REC_MIC_SW }]);
                 }
                 Item::WinShadow => {
                     line(&mut pm, y);

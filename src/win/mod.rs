@@ -1,6 +1,7 @@
 //! Skyshot on Windows: the tray icon, the global hotkeys, and what they start.
 
 pub mod capture;
+pub mod audio;
 pub mod clip;
 pub mod count;
 pub mod devices;

@@ -53,6 +53,17 @@ unsafe fn reader(path: &Path, decode: bool) -> Result<IMFSourceReader> {
     Ok(r)
 }
 
+const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+
+/// A reader of the film's sound track as it is in the file; None when it has no sound.
+unsafe fn sound_reader(path: &Path) -> Option<IMFSourceReader> {
+    let r = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None::<&IMFAttributes>).ok()?;
+    r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).ok()?;
+    r.SetStreamSelection(AUDIO, true).ok()?;
+    r.GetNativeMediaType(AUDIO, 0).ok()?;
+    Some(r)
+}
+
 /// The next sample of the picture track and its time; None at the end.
 unsafe fn next(r: &IMFSourceReader) -> Result<Option<(i64, IMFSample)>> {
     loop {
@@ -235,6 +246,13 @@ pub fn cut(from: &Path, to: &Path, start_ms: u64, end_ms: u64) -> bool {
         let stream = writer.AddStream(&native)?;
         // (the same kind going in as coming out: the writer passes the frames on untouched)
         writer.SetInputMediaType(stream, &native, None)?;
+        // The sound, when the film has it: passed on untouched as well, for the same part.
+        let sound = sound_reader(from).and_then(|a| {
+            let kind = a.GetNativeMediaType(AUDIO, 0).ok()?;
+            let s = writer.AddStream(&kind).ok()?;
+            writer.SetInputMediaType(s, &kind, None).ok()?;
+            Some((a, s))
+        });
         writer.BeginWriting()?;
         seek(&r, base + start_ms as i64 * MS)?;
         let (mut first, mut kept) = (None, 0u32);
@@ -258,6 +276,28 @@ pub fn cut(from: &Path, to: &Path, start_ms: u64, end_ms: u64) -> bool {
         if kept == 0 {
             return Err(windows::core::Error::from_win32());
         }
+        if let (Some((a, s)), Some(first)) = (sound, first) {
+            let end = base + end_ms as i64 * MS;
+            seek(&a, first)?;
+            loop {
+                let (mut flags, mut ts, mut sample) = (0u32, 0i64, None);
+                a.ReadSample(AUDIO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))?;
+                let Some(smp) = sample else {
+                    if flags & END != 0 {
+                        break;
+                    }
+                    continue;
+                };
+                if ts >= end {
+                    break;
+                }
+                if ts < first {
+                    continue;
+                }
+                smp.SetSampleTime(ts - first)?;
+                writer.WriteSample(s, &smp)?;
+            }
+        }
         writer.Finalize()
     })
     .is_some();
@@ -267,4 +307,75 @@ pub fn cut(from: &Path, to: &Path, start_ms: u64, end_ms: u64) -> bool {
         let _ = std::fs::remove_file(to);
     }
     good
+}
+
+/// Tests: when the picture turns white (ms from the film's start, the centre pixel's change)
+/// and when the sound begins after a silence (ms, louder than 0.1 after 50 ms below it), for
+/// checking that a recording's sound stays with its picture (see audio::fake_flash).
+#[cfg(test)]
+pub fn flashes_and_beeps(path: &Path) -> Option<(Vec<i64>, Vec<i64>)> {
+    with_mf(|| unsafe {
+        // The picture.
+        let r = reader(path, true)?;
+        let want = MFCreateMediaType()?;
+        want.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        want.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+        r.SetCurrentMediaType(VIDEO, None, &want)?;
+        let got = r.GetCurrentMediaType(VIDEO)?;
+        let size = got.GetUINT64(&MF_MT_FRAME_SIZE)?;
+        let (w, h) = ((size >> 32) as usize, (size & 0xffff_ffff) as usize);
+        let stride = got.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|v| v as i32).unwrap_or((w * 4) as i32);
+        let (mut flashes, mut was) = (Vec::new(), false);
+        while let Some((ts, sample)) = next(&r)? {
+            let img = image_of(&sample, w, h, stride)?;
+            let c = img.px[(h / 2 * w + w / 2) * 4] > 128;
+            if c && !was {
+                flashes.push(ts / MS);
+            }
+            was = c;
+        }
+        // The sound, decoded to 16-bit PCM.
+        let url = HSTRING::from(path.as_os_str());
+        let a = MFCreateSourceReaderFromURL(&url, None::<&IMFAttributes>)?;
+        a.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+        a.SetStreamSelection(AUDIO, true)?;
+        let pcm = MFCreateMediaType()?;
+        pcm.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+        pcm.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+        pcm.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+        a.SetCurrentMediaType(AUDIO, None, &pcm)?;
+        let got = a.GetCurrentMediaType(AUDIO)?;
+        let (rate, ch) = (got.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)? as i64, got.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)? as usize);
+        let (mut beeps, mut quiet) = (Vec::new(), i64::MAX);
+        loop {
+            let (mut flags, mut ts, mut sample) = (0u32, 0i64, None);
+            a.ReadSample(AUDIO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))?;
+            let Some(s) = sample else {
+                if flags & END != 0 {
+                    break;
+                }
+                continue;
+            };
+            let buf = s.ConvertToContiguousBuffer()?;
+            let (mut p, mut n) = (std::ptr::null_mut(), 0u32);
+            buf.Lock(&mut p, None, Some(&mut n))?;
+            let v = std::slice::from_raw_parts(p as *const i16, n as usize / 2);
+            for (i, f) in v.chunks(ch).enumerate() {
+                let loud = (f[0] as f32 / 32767.0).abs() > 0.1;
+                let at_ms = ts / MS + i as i64 * 1000 / rate;
+                if loud {
+                    if quiet != i64::MAX && at_ms - quiet >= 50 {
+                        beeps.push(at_ms);
+                    } else if quiet == i64::MAX && beeps.is_empty() {
+                        beeps.push(at_ms);
+                    }
+                    quiet = i64::MIN;
+                } else if quiet == i64::MIN || quiet == i64::MAX {
+                    quiet = at_ms;
+                }
+            }
+            buf.Unlock()?;
+        }
+        Ok((flashes, beeps))
+    })
 }

@@ -918,6 +918,95 @@ mod mf {
         }
     }
 
+    /// How far behind now the sound is written (frames of 48 kHz): a packet comes some
+    /// milliseconds after it was heard, and it should find its place still open.
+    const SOUND_LAG: i64 = 48_000 * 150 / 1000;
+
+    /// The sound's stream: AAC out, 16-bit PCM in, 48 kHz stereo.
+    unsafe fn sound_stream(writer: &IMFSinkWriter) -> Result<u32> {
+        use super::super::audio::{CHANNELS, RATE};
+        let kind = |sub: &windows::core::GUID| -> Result<IMFMediaType> {
+            let t = MFCreateMediaType()?;
+            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            t.SetGUID(&MF_MT_SUBTYPE, sub)?;
+            t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE)?;
+            t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, CHANNELS as u32)?;
+            Ok(t)
+        };
+        let out = kind(&MFAudioFormat_AAC)?;
+        // (192 kbit/s: clear speech and music)
+        out.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000)?;
+        let s = writer.AddStream(&out)?;
+        let inp = kind(&MFAudioFormat_PCM)?;
+        inp.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, (2 * CHANNELS) as u32)?;
+        inp.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, RATE * 2 * CHANNELS as u32)?;
+        writer.SetInputMediaType(s, &inp, None)?;
+        Ok(s)
+    }
+
+    /// The sound of a recording on its way into the film: each source's packets placed on the
+    /// film's timeline, and how many frames are written.
+    struct Ear {
+        pieces: Vec<(usize, std::collections::VecDeque<super::super::audio::Piece>)>,
+        written: i64,
+    }
+
+    impl Ear {
+        /// Paused: what the sources heard is dropped.
+        fn forget(&mut self, cap: &super::super::audio::Capture) {
+            for src in &cap.sources {
+                src.take();
+            }
+            for (_, q) in &mut self.pieces {
+                q.clear();
+            }
+        }
+
+        /// Writes the sound from where it is up to frame `upto` (silence where nothing was
+        /// heard, a muted source left out).
+        unsafe fn write_to(&mut self, writer: &IMFSinkWriter, stream: u32, cap: &super::super::audio::Capture, t0q: u64, held: &Duration, upto: i64) -> Result<()> {
+            use super::super::audio::{frame_of, place, to_i16, Piece, CHANNELS, LIVE, RATE};
+            let held = (held.as_nanos() / 100) as u64;
+            for src in &cap.sources {
+                let pieces = match self.pieces.iter_mut().find(|(w, _)| *w == src.which) {
+                    Some((_, q)) => q,
+                    None => {
+                        self.pieces.push((src.which, Default::default()));
+                        &mut self.pieces.last_mut().unwrap().1
+                    }
+                };
+                for p in src.take() {
+                    pieces.push_back(Piece { at: frame_of(p.at, t0q, held), samples: p.samples });
+                }
+            }
+            if upto <= self.written {
+                return Ok(());
+            }
+            let frames = (upto - self.written) as usize;
+            let mut mix = vec![0.0f32; frames * CHANNELS];
+            for (which, q) in &mut self.pieces {
+                let gain = if LIVE.muted[*which].load(Ordering::SeqCst) { 0.0 } else { 1.0 };
+                place(q, self.written, &mut mix, gain);
+            }
+            let pcm = to_i16(&mix);
+            let bytes = (pcm.len() * 2) as u32;
+            let buf = MFCreateMemoryBuffer(bytes)?;
+            let mut p: *mut u8 = null_mut();
+            buf.Lock(&mut p, None, None)?;
+            std::ptr::copy_nonoverlapping(pcm.as_ptr() as *const u8, p, bytes as usize);
+            buf.Unlock()?;
+            buf.SetCurrentLength(bytes)?;
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&buf)?;
+            sample.SetSampleTime(self.written * 10_000_000 / RATE as i64)?;
+            sample.SetSampleDuration(frames as i64 * 10_000_000 / RATE as i64)?;
+            writer.WriteSample(stream, &sample)?;
+            self.written = upto;
+            Ok(())
+        }
+    }
+
     unsafe fn video_type(format: &windows::core::GUID, w: i32, h: i32) -> Result<IMFMediaType> {
         let t = MFCreateMediaType()?;
         t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -955,6 +1044,15 @@ mod mf {
         enc.SetUINT32(&CODECAPI_AVEncMPVGOPSize, gop)?;
         enc.SetUINT32(&CODECAPI_AVEncMPVDefaultBPictureCount, 0)?;
         writer.SetInputMediaType(stream, &inp, &enc)?;
+        // The sound, when it is chosen: its own stream beside the picture's. (No AAC encoder,
+        // as on Windows "N" without its media pack: the film is made without sound.)
+        let c = crate::config::get();
+        // (tests: a made-up screen and sound, see audio::fake_flash)
+        let fake = crate::test_env("SKYSHOT_REC_FAKE").is_some();
+        if fake {
+            super::super::audio::FAKE_EPOCH.store(super::super::audio::now_100ns(), Ordering::SeqCst);
+        }
+        let sound = if fake || c.rec_sound || c.rec_mic { sound_stream(&writer).ok() } else { None };
         writer.BeginWriting()?;
 
         // A bottom-up bitmap: the row order Media Foundation expects for RGB32.
@@ -975,8 +1073,12 @@ mod mf {
             if dib.is_null() || bits.is_null() {
                 return Err(windows::core::Error::from_win32());
             }
+            let capture = sound.and_then(|_| super::super::audio::Capture::start(c.rec_sound, c.rec_mic, &c.rec_mic_id));
+            let mut ear = Ear { pieces: Vec::new(), written: 0 };
             let t0 = Instant::now();
+            let t0q = super::super::audio::now_100ns();
             let mut held = Duration::ZERO;
+            let mut last_ts = 0i64;
             let frame = Duration::from_nanos(1_000_000_000 / FPS as u64);
             let mut n: u32 = 0;
             loop {
@@ -985,6 +1087,10 @@ mod mf {
                     let p = Instant::now();
                     std::thread::sleep(Duration::from_millis(30));
                     held += p.elapsed();
+                    // (and what was heard meanwhile is cut out too)
+                    if let Some(cap) = &capture {
+                        ear.forget(cap);
+                    }
                     continue;
                 }
                 let last = stop.load(Ordering::SeqCst);
@@ -993,15 +1099,20 @@ mod mf {
                     // recorded. The film ends with the frames it has.
                     break;
                 }
+                if fake {
+                    let v = if super::super::audio::fake_flash(super::super::audio::now_100ns()) { 0xff } else { 0 };
+                    std::ptr::write_bytes(bits as *mut u8, v, len as usize);
                 // (a frame Windows did not give is left out, not written again as the last one)
-                if gdi::BitBlt(mem, 0, 0, w, h, screen, x, y, gdi::SRCCOPY | gdi::CAPTUREBLT) == 0 {
+                } else if gdi::BitBlt(mem, 0, 0, w, h, screen, x, y, gdi::SRCCOPY | gdi::CAPTUREBLT) == 0 {
                     if last {
                         break;
                     }
                     std::thread::sleep(frame);
                     continue;
                 }
-                crate::capture::draw_cursor(mem, x, y);
+                if !fake {
+                    crate::capture::draw_cursor(mem, x, y);
+                }
                 gdi::GdiFlush();
                 first.store(true, Ordering::SeqCst);
                 let ts = (t0.elapsed().saturating_sub(held).as_nanos() / 100) as i64;
@@ -1017,6 +1128,12 @@ mod mf {
                 sample.SetSampleTime(ts)?;
                 sample.SetSampleDuration(10_000_000 / FPS as i64)?;
                 writer.WriteSample(stream, &sample)?;
+                last_ts = ts;
+                // (the sound up to a little before now: what was heard until then has come)
+                if let (Some(s), Some(cap)) = (sound, &capture) {
+                    let now = super::super::audio::frame_of(super::super::audio::now_100ns(), t0q, (held.as_nanos() / 100) as u64);
+                    ear.write_to(&writer, s, cap, t0q, &held, now - SOUND_LAG)?;
+                }
                 if last {
                     break;
                 }
@@ -1028,6 +1145,14 @@ mod mf {
                 if next > now {
                     std::thread::sleep(next - now);
                 }
+            }
+            // The sound to the end of the last frame: what was heard last is waited for, then
+            // the sources stop.
+            if let (Some(s), Some(cap)) = (sound, capture) {
+                std::thread::sleep(Duration::from_millis((SOUND_LAG * 1000 / super::super::audio::RATE as i64) as u64));
+                let end = (last_ts + 10_000_000 / FPS as i64) * super::super::audio::RATE as i64 / 10_000_000;
+                ear.write_to(&writer, s, &cap, t0q, &held, end)?;
+                cap.stop();
             }
             writer.Finalize()
         })();
@@ -1045,6 +1170,54 @@ mod mf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A recording with sound, of a made-up screen and sound that flash together once a second
+    /// (`SKYSHOT_REC_FAKE`), paused for 0.8 s in the middle: in the film each flash of the
+    /// picture has its beep within a frame, before and after the pause. (A real recording of
+    /// about five seconds: run by hand, `cargo test --release -- --ignored sound_stays`.)
+    #[test]
+    #[ignore]
+    fn sound_stays_with_the_picture() {
+        std::env::set_var("SKYSHOT_TESTS", "1");
+        std::env::set_var("SKYSHOT_REC_FAKE", "1");
+        let path = std::env::temp_dir().join(format!("skyshot-sound-{}.mp4", std::process::id()));
+        let (stop, paused, first) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), AtomicBool::new(false));
+        let (s2, p2) = (stop.clone(), paused.clone());
+        let t = std::thread::spawn(move || {
+            let ms = |n| std::thread::sleep(std::time::Duration::from_millis(n));
+            ms(1600);
+            p2.store(true, Ordering::SeqCst);
+            ms(800);
+            p2.store(false, Ordering::SeqCst);
+            ms(2600);
+            s2.store(true, Ordering::SeqCst);
+        });
+        mf::record(0, 0, 320, 240, &path, &stop, &paused, &first).expect("recorded");
+        t.join().unwrap();
+        let (flashes, beeps) = super::super::film::flashes_and_beeps(&path).expect("read back");
+        eprintln!("flashes {flashes:?}\nbeeps   {beeps:?}");
+        // (about four seconds of film with a flash at each 0.3 s of the clock, one cut out by
+        // the pause)
+        assert!(flashes.len() >= 3, "{flashes:?}");
+        assert_eq!(flashes.len(), beeps.len(), "flashes {flashes:?} beeps {beeps:?}");
+        for (f, b) in flashes.iter().zip(&beeps) {
+            assert!((f - b).abs() <= 40, "a flash at {f} ms, its beep at {b} ms");
+        }
+        // Trimmed (from just before the second flash to the end), the sound goes along and
+        // stays with the picture.
+        let cut = path.with_extension("cut.mp4");
+        assert!(super::super::film::cut(&path, &cut, (flashes[1] - 200) as u64, 60_000), "trimmed");
+        let (f2, b2) = super::super::film::flashes_and_beeps(&cut).expect("read back");
+        let _ = std::fs::remove_file(&cut);
+        let _ = std::fs::remove_file(&path);
+        eprintln!("trimmed: flashes {f2:?}\n         beeps   {b2:?}");
+        // (a trimmed film begins at a key frame, one a second: at or after the cut's start)
+        assert!(!f2.is_empty() && f2.len() < flashes.len(), "{f2:?}");
+        assert_eq!(f2.len(), b2.len(), "flashes {f2:?} beeps {b2:?}");
+        for (f, b) in f2.iter().zip(&b2) {
+            assert!((f - b).abs() <= 40, "trimmed: a flash at {f} ms, its beep at {b} ms");
+        }
+    }
 
     /// Not a test: pictures of a recording's stop for a look at the way back to the menu
     /// (`cargo test --release -- --ignored pictures_of_the_stop`), over a made-up screen

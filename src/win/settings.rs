@@ -650,6 +650,7 @@ fn perform(act: Act) {
                 Item::P(p) => flyout::click(p),
                 Item::Guides => config::update(|c| c.guides = !c.guides),
                 Item::WinShadow => crate::ui::settings::toggle_win_shadow(),
+                Item::RecSound(i) => crate::ui::settings::toggle_rec_sound(i),
                 Item::Sharper => crate::ui::settings::toggle_sharper(),
                 Item::Sounds => crate::ui::settings::toggle_sounds(),
                 Item::DesktopMenu => crate::toggle_desktop_menu(),

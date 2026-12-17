@@ -78,6 +78,12 @@ pub struct Config {
     /// The clipboard history is kept at all (on by default). Off: nothing new enters it, from
     /// this computer or the others, and its pictures are not read.
     pub history_on: bool,
+    /// Recordings (MP4) take what the computer plays (off by default).
+    pub rec_sound: bool,
+    /// Recordings (MP4) take the microphone (off by default).
+    pub rec_mic: bool,
+    /// Which microphone: its device id, empty for the default one.
+    pub rec_mic_id: String,
     /// The clipboard history is still there after Skyshot was closed and opened again
     /// (pinned entries always are).
     pub history_keep: bool,
@@ -427,6 +433,9 @@ impl Default for Config {
             update_check_ok: false,
             update_available: String::new(),
             history_on: true,
+            rec_sound: false,
+            rec_mic: false,
+            rec_mic_id: String::new(),
             history_keep: true,
             history_max: crate::history::MAX_ITEMS,
             hotkeys: DEFAULT_HOTKEYS,
