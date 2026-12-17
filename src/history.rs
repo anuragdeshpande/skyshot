@@ -45,6 +45,21 @@ fn policy() -> &'static (std::sync::atomic::AtomicBool, std::sync::atomic::Atomi
     })
 }
 
+/// Whether the history is kept at all (`Config::history_on`), held for the whole program as
+/// the choices above are.
+static ON: OnceLock<std::sync::atomic::AtomicBool> = OnceLock::new();
+
+/// Whether the history takes anything in: off, nothing new enters it and its pictures are not
+/// read; what it holds stays until it is cleared.
+pub fn on() -> bool {
+    ON.get_or_init(|| std::sync::atomic::AtomicBool::new(crate::config::get().history_on)).load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn set_on(v: bool) {
+    on();
+    ON.get().unwrap().store(v, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Sets the two choices for the whole program (`settings_changed` does it from the settings).
 fn set_policy(keep: bool, max: usize) {
     policy().0.store(keep, std::sync::atomic::Ordering::SeqCst);
@@ -525,7 +540,7 @@ pub fn pinned_lacking(theirs: &[Held]) -> Vec<Entry> {
 /// A pinned text from another computer (pinned there at `pin_at`): into this history, pinned,
 /// whatever its age and whenever this history was cleared. Not when it was unpinned here later.
 pub fn merge_pinned_text(text: &str, at: u64, pin_at: u64, from: &str) -> bool {
-    if text.trim().is_empty() || text.len() > MAX_BYTES {
+    if !on() || text.trim().is_empty() || text.len() > MAX_BYTES {
         return false;
     }
     let id = text_id(text);
@@ -552,7 +567,7 @@ pub fn merge_pinned_text(text: &str, at: u64, pin_at: u64, from: &str) -> bool {
 /// is its checksum): unpacking takes a while and the memory of the whole picture, and a
 /// catch-up brings many a picture that is here already.
 pub fn merge_pinned_image(png: &[u8], at: u64, pin_at: u64, from: &str, unpack: impl FnOnce() -> Option<crate::output::Image>) -> bool {
-    if png.len() > MAX_IMAGE_BYTES {
+    if !on() || png.len() > MAX_IMAGE_BYTES {
         return false;
     }
     let name = id_of(png);
@@ -637,7 +652,7 @@ fn has_place(l: &[Entry], at: u64) -> bool {
 /// or is older than everything kept.
 pub fn merge_text(text: &str, at: u64, from: &str) -> bool {
     // (copied before this computer's history was last cleared: it stays cleared)
-    if text.trim().is_empty() || text.len() > MAX_BYTES || at <= cleared_at() {
+    if !on() || text.trim().is_empty() || text.len() > MAX_BYTES || at <= cleared_at() {
         return false;
     }
     let mut l = list();
@@ -664,7 +679,7 @@ pub fn merge_text(text: &str, at: u64, from: &str) -> bool {
 /// already (its name is its checksum), was cleared since it was copied, or is full of newer
 /// entries. Unpacking takes a while and the memory of the whole picture.
 pub fn merge_image(png: &[u8], at: u64, from: &str, unpack: impl FnOnce() -> Option<crate::output::Image>) -> bool {
-    if png.len() > MAX_IMAGE_BYTES {
+    if !on() || png.len() > MAX_IMAGE_BYTES {
         return false;
     }
     let name = id_of(png);
@@ -905,7 +920,7 @@ pub fn flush() -> bool {
 /// A screenshot Skyshot copied: to the top of the list, with a thumbnail. `png` is the same
 /// picture packed (it is what is kept). The same picture again goes to the top, once.
 pub fn add_image(img: &crate::output::Image, png: &[u8], from: Option<&str>) {
-    if png.len() > MAX_IMAGE_BYTES || img.w == 0 || img.h == 0 {
+    if !on() || png.len() > MAX_IMAGE_BYTES || img.w == 0 || img.h == 0 {
         return;
     }
     let name = id_of(png);
@@ -985,7 +1000,7 @@ fn lf_bytes(s: &str) -> impl Iterator<Item = u8> + '_ {
 /// Text was copied on this computer (`from` None) or came from another one (its name). It goes
 /// to the top; the same text further down is taken out, so that it is there once.
 pub fn add(text: &str, from: Option<&str>) {
-    if text.trim().is_empty() || text.len() > MAX_BYTES {
+    if !on() || text.trim().is_empty() || text.len() > MAX_BYTES {
         return;
     }
     let mut l = list();
@@ -1066,6 +1081,7 @@ pub fn settings_changed() {
     // the choices to its last, so none of them places a picture by one choice and tidies by
     // the other)
     set_policy(c.history_keep, c.history_max);
+    set_on(c.history_on);
     order(&mut l);
     commit(&l);
     // (keeping was switched off: the pictures are in memory only now, and what is over its
@@ -1076,6 +1092,11 @@ pub fn settings_changed() {
         commit(&l);
     }
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    drop(l);
+    // (on again: the pictures not yet read are read now)
+    if c.history_on {
+        wake_reader();
+    }
 }
 
 /// Called once when Skyshot starts: the history is read now, so that a history that is not
@@ -1195,6 +1216,10 @@ fn wake_reader() {
 
 /// The newest picture whose words were not read yet.
 fn next_unread() -> Option<Entry> {
+    // (off: nothing is read until it is on again)
+    if !on() {
+        return None;
+    }
     let l = list();
     let t = tried();
     l.iter().find(|e| e.is_image() && e.words.is_none() && !t.as_ref().is_some_and(|t| t.contains(&e.image))).cloned()

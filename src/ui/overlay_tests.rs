@@ -739,6 +739,22 @@ fn opened_to_record_the_recording_starts_when_the_area_is_chosen() {
     assert!(o.key_down(Key::Enter, false, false) == Action::Record);
 }
 
+#[test]
+fn a_jump_list_task_does_its_one_thing_when_the_area_is_chosen() {
+    use crate::ui::overlay::{AFTER_GIF, AFTER_PAGE};
+    // (set on the overlay itself: AFTER_NEXT is shared by tests that run side by side)
+    for (video, after, want) in [(true, AFTER_GIF, Action::Gif), (false, AFTER_PAGE, Action::Scroll)] {
+        let mut o = Overlay::new(shot(), 1.0, video, None, Vec::new(), vec![SCREEN], COLORS[0], 5.0);
+        o.after = after;
+        assert!(drag(&mut o, (300, 300), (900, 700)) == want);
+        assert!(o.key_down(Key::Enter, false, false) == want);
+    }
+    // (an ordinary capture still copies on Enter)
+    let mut o = Overlay::new(shot(), 1.0, false, None, Vec::new(), vec![SCREEN], COLORS[0], 5.0);
+    assert!(drag(&mut o, (300, 300), (900, 700)) != Action::Scroll);
+    assert!(o.key_down(Key::Enter, false, false) == Action::Copy);
+}
+
 // ---------------------------------------------------------------- the keys
 
 #[test]

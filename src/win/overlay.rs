@@ -1017,6 +1017,14 @@ pub fn open_text() {
     crate::ui::overlay::TEXT_NEXT.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Opens the overlay for a task of the Jump list that does one thing once the area is chosen
+/// (`AFTER_GIF`: a GIF, opened as for video; `AFTER_PAGE`: a whole page).
+pub fn open_after(after: u8) {
+    crate::ui::overlay::AFTER_NEXT.store(after, std::sync::atomic::Ordering::SeqCst);
+    open(after == crate::ui::overlay::AFTER_GIF);
+    crate::ui::overlay::AFTER_NEXT.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
 pub fn open(video: bool) {
     let _ = open_with(video, false, None, None);
 }

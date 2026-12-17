@@ -87,7 +87,9 @@ pub const HISTORY_KEEP: usize = 9;
 pub const SHARE_PINS: usize = 10;
 /// The four switches of the menu on the Appearance tab (`MENU_SWITCHES`), after the rest.
 pub const MENU_SW: usize = 11;
-pub const SWITCHES: usize = 20;
+pub const SWITCHES: usize = 21;
+/// "Keep a clipboard history", on the General tab.
+pub const HISTORY_ON: usize = 20;
 /// "Shadow on clicked windows", on the Capture tab.
 pub const WIN_SHADOW_SW: usize = 17;
 /// What that switch says.
@@ -147,6 +149,7 @@ pub enum Item {
     /// "Show pictures pinned from my other computers" on the Devices tab.
     SharePins,
     /// "Keep the clipboard history after a restart".
+    HistoryOn,
     HistoryKeep,
     /// The slider for how many entries the clipboard history keeps (its track).
     HistoryMax,
@@ -791,6 +794,17 @@ pub fn end_slide() {
 }
 
 /// The switch "Keep the clipboard history after a restart" is clicked.
+/// "Keep a clipboard history" is clicked. Turned off, nothing new enters the history; what it
+/// holds stays until it is cleared, and a note says so.
+pub fn toggle_history_on() {
+    crate::config::update(|c| c.history_on = !c.history_on);
+    crate::history::settings_changed();
+    #[cfg(not(test))]
+    if !crate::config::get().history_on {
+        crate::notify("Clipboard history is off", "Nothing new is kept. What it holds stays until you clear it in the history.");
+    }
+}
+
 pub fn toggle_history_keep() {
     crate::config::update(|c| c.history_keep = !c.history_keep);
     crate::history::settings_changed();
@@ -875,7 +889,7 @@ pub fn switches() -> [bool; SWITCHES] {
     let desk = crate::desktop_menu_on();
     #[cfg(not(windows))]
     let desk = c.desktop_menu;
-    [t[0], t[1], t[2], t[3], t[4], t[5], c.guides, c.share_clip, c.share_pictures, c.history_keep, c.share_pins, c.menu_labels, c.menu_keys, c.menu_fav, c.menu_order, desk, c.menu_grad, c.window_shadow, c.sounds, c.sharper_ocr]
+    [t[0], t[1], t[2], t[3], t[4], t[5], c.guides, c.share_clip, c.share_pictures, c.history_keep, c.share_pins, c.menu_labels, c.menu_keys, c.menu_fav, c.menu_order, desk, c.menu_grad, c.window_shadow, c.sounds, c.sharper_ocr, c.history_on]
 }
 
 /// A switch of the Menu tab is clicked.
@@ -1000,11 +1014,12 @@ fn build(v: &View, s: f32) -> (Vec<[f32; 2]>, Vec<(Item, [f32; 4])>) {
             it.push((Item::P(PItem::Toggle(5)), [cx, TOP, cw, ROW]));
             it.push((Item::P(PItem::Toggle(1)), [cx, TOP + ROW, cw, ROW]));
             it.push((Item::Sounds, [cx, TOP + 2.0 * ROW, cw, ROW]));
-            // The clipboard history: kept or not, and how many entries.
+            // The clipboard history: kept at all, kept after a restart, and how many entries.
             let y = TOP + 3.0 * ROW + GAP;
-            cards.push([y, 2.0 * ROW]);
-            it.push((Item::HistoryKeep, [cx, y, cw, ROW]));
-            it.push((Item::HistoryMax, [cx + cw - 12.0 - 190.0, y + ROW, 190.0, ROW]));
+            cards.push([y, 3.0 * ROW]);
+            it.push((Item::HistoryOn, [cx, y, cw, ROW]));
+            it.push((Item::HistoryKeep, [cx, y + ROW, cw, ROW]));
+            it.push((Item::HistoryMax, [cx + cw - 12.0 - 190.0, y + 2.0 * ROW, 190.0, ROW]));
         }
         1 => {
             // (with the desktop's right-click entry on offer, one row more)
@@ -1914,7 +1929,7 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                 labels.push(((*sub).into(), cx + dx + 50.0, y + 21.0, Font::Small, muted()));
             }
             let y = TOP + panel::shortcut_acts().count() as f32 * KEY_ROW + GAP;
-            labels.push(("Click a shortcut, then press the new keys".into(), cx + dx + 2.0, y + (28.0 - th(Font::Small)) / 2.0, Font::Small, faint()));
+            labels.push(("Click a shortcut, then press the new keys (Backspace clears it)".into(), cx + dx + 2.0, y + (28.0 - th(Font::Small)) / 2.0, Font::Small, faint()));
             // The keys of an open capture: what each does, then its keys, three across.
             let [fy, _] = fixed_keys();
             labels.push(("In a capture".into(), cx + dx + 2.0, fy - 20.0, Font::Small, faint()));
@@ -2036,7 +2051,13 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                     fill_rect(&mut pm, u(mid) - 0.5 * s, u(cy + 6.0), 1.0 * s, 4.0 * s, layer(), la(70));
                     fill_circle(&mut pm, u(at), u(cy), (7.0 + 1.5 * hot) * s, 0xffffff, 255);
                 }
+                Item::HistoryOn => {
+                    row_light(&mut pm);
+                    labels.push(("Keep a clipboard history".into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
+                    switch(&mut pm, x, y, w, h, v.knobs[HISTORY_ON]);
+                }
                 Item::HistoryKeep => {
+                    line(&mut pm, y);
                     row_light(&mut pm);
                     labels.push(("Keep the clipboard history after a restart".into(), x + 12.0, y + (h - th(Font::Body)) / 2.0, Font::Body, soft()));
                     switch(&mut pm, x, y, w, h, v.knobs[HISTORY_KEEP]);
@@ -2233,7 +2254,9 @@ fn record(lw: i32, lh: i32, s: f32, v: &View, cards: &[[f32; 2]], its: &[(Item, 
                     fill_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, if waiting { ACCENT_FILL } else { layer() }, if waiting { 255 } else { la(18) + ((la(40) - la(18)) as f32 * hot) as u8 });
                     stroke_rrect(&mut pm, u(x), u(y), w * s, h * s, 6.0 * s, 1.0, layer(), la(24));
                     let k = keys[*i].as_str();
-                    labels.push((k.into(), x + (w - tw(k, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if waiting { 0xffffff } else { ink() }));
+                    // (a cleared one says "None", quieter)
+                    let none = !waiting && k == panel::NO_KEY;
+                    labels.push((k.into(), x + (w - tw(k, Font::Small)) / 2.0, y + (h - th(Font::Small)) / 2.0, Font::Small, if waiting { 0xffffff } else if none { muted() } else { ink() }));
                 }
                 Item::Link(i) if *i == FEEDBACK => {
                     // (a row as the switches' rows: what it is, where it leads, and the mark

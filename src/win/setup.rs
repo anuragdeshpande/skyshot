@@ -255,13 +255,9 @@ pub fn install_elevated(asker: u32) -> i32 {
     shortcut(&common_shortcut(), &dst);
     unsafe {
         // The entry under "Installed apps", with its Uninstall button.
-        reg_str("DisplayName", "Skyshot");
-        reg_str("DisplayVersion", env!("CARGO_PKG_VERSION"));
-        reg_str("Publisher", "Skyshot (open source)");
-        reg_str("DisplayIcon", &dst.to_string_lossy());
-        reg_str("InstallLocation", &dir.to_string_lossy());
-        reg_str("UninstallString", &format!("\"{}\" --uninstall", dst.display()));
-        reg_str("URLInfoAbout", "https://github.com/zoranmod/skyshot");
+        for (name, value) in uninstall_entry(&dir, &dst) {
+            reg_str(name, &value);
+        }
         reg_num("NoModify", 1);
         reg_num("NoRepair", 1);
         reg_num("EstimatedSize", std::fs::metadata(&dst).map(|m| (m.len() / 1024) as u32).unwrap_or(1024));
@@ -290,10 +286,7 @@ fn install_with(fresh: bool, now: bool) -> bool {
     let super::setupwin::Outcome::Installed { autostart } = super::setupwin::run(super::setupwin::Mode::Install, offer, now) else { return false };
     let dst = program_dir().join("skyshot.exe");
     // What an earlier per-user install left behind.
-    let _ = std::fs::remove_file(user_shortcut());
-    if old_dir().is_dir() {
-        remove_dir_later(&old_dir());
-    }
+    forget_user_install();
     if autostart {
         crate::write_autostart(&dst);
     } else {
@@ -314,6 +307,12 @@ fn install_with(fresh: bool, now: bool) -> bool {
 /// could not be started (consent declined), 3 when a recording could not be finished in time.
 pub fn install_silent() -> i32 {
     let had = program_dir().join("skyshot.exe").exists();
+    // (no administrator and no machine-wide copy to update: installed for this user alone,
+    // with no consent prompt. winget's own checks run so, and a prompt no one answers failed
+    // them three times)
+    if !had && !running_as_admin() {
+        return install_for_user();
+    }
     let autostart = if had { crate::autostart_on() } else { true };
     // (already run as administrator, as winget runs a machine-wide installer: the work is done
     // here, with no second process and no consent prompt that no one could answer)
@@ -333,6 +332,77 @@ pub fn install_silent() -> i32 {
     install_silent_rest(had, autostart)
 }
 
+/// A silent install without administrator rights: into this user's own programs folder
+/// (`old_dir`), with a Start menu entry and an entry under "Installed apps" for this user
+/// only. Starting with Windows is on for a new install and stays as it was for an update; an
+/// update starts the new copy again. The exit codes are `install_silent`'s.
+fn install_for_user() -> i32 {
+    let Ok(exe) = std::env::current_exe() else { return 1 };
+    let dir = old_dir();
+    let dst = dir.join("skyshot.exe");
+    let had = dst.exists();
+    let autostart = if had { crate::autostart_on() } else { true };
+    if !stop_others(std::process::id()) {
+        return 3;
+    }
+    if std::fs::create_dir_all(&dir).is_err() {
+        return 1;
+    }
+    if !same(&exe, &dst) {
+        // (copied whole beside it first, then put in its place, as for Program Files)
+        let new = dst.with_extension("new");
+        if std::fs::copy(&exe, &new).is_err() || std::fs::rename(&new, &dst).is_err() {
+            let _ = std::fs::remove_file(&new);
+            return 1;
+        }
+    }
+    shortcut(&user_shortcut(), &dst);
+    unsafe {
+        for (name, value) in uninstall_entry(&dir, &dst) {
+            let v = wide(&value);
+            RegSetKeyValueW(HKEY_CURRENT_USER, wide(UNINSTALL_KEY).as_ptr(), wide(name).as_ptr(), REG_SZ, v.as_ptr() as *const _, (v.len() * 2) as u32);
+        }
+        for (name, value) in [("NoModify", 1u32), ("NoRepair", 1), ("EstimatedSize", std::fs::metadata(&dst).map(|m| (m.len() / 1024) as u32).unwrap_or(1024))] {
+            RegSetKeyValueW(HKEY_CURRENT_USER, wide(UNINSTALL_KEY).as_ptr(), wide(name).as_ptr(), REG_DWORD, &value as *const u32 as *const _, 4);
+        }
+    }
+    if autostart {
+        crate::write_autostart(&dst);
+    } else {
+        crate::remove_run_entry();
+    }
+    if had {
+        let _ = std::process::Command::new(&dst).spawn();
+    }
+    0
+}
+
+/// The words of the entry under "Installed apps" (its numbers apart).
+fn uninstall_entry(dir: &Path, dst: &Path) -> [(&'static str, String); 7] {
+    [
+        ("DisplayName", "Skyshot".into()),
+        ("DisplayVersion", env!("CARGO_PKG_VERSION").into()),
+        ("Publisher", "Skyshot (open source)".into()),
+        ("DisplayIcon", dst.to_string_lossy().into_owned()),
+        ("InstallLocation", dir.to_string_lossy().into_owned()),
+        ("UninstallString", format!("\"{}\" --uninstall", dst.display())),
+        ("URLInfoAbout", "https://github.com/zoranmod/skyshot".into()),
+    ]
+}
+
+/// What a copy installed for one user leaves (`install_for_user`), taken away once Skyshot
+/// is installed for everyone or removed: its Start menu entry, its entry under "Installed
+/// apps" and its folder.
+fn forget_user_install() {
+    let _ = std::fs::remove_file(user_shortcut());
+    unsafe {
+        RegDeleteTreeW(HKEY_CURRENT_USER, wide(UNINSTALL_KEY).as_ptr());
+    }
+    if old_dir().is_dir() {
+        remove_dir_later(&old_dir());
+    }
+}
+
 /// This process runs as administrator (an elevated token).
 fn running_as_admin() -> bool {
     #[link(name = "shell32")]
@@ -346,10 +416,7 @@ fn running_as_admin() -> bool {
 /// install, starting with Windows, and Skyshot started again after an update.
 fn install_silent_rest(had: bool, autostart: bool) -> i32 {
     let dst = program_dir().join("skyshot.exe");
-    let _ = std::fs::remove_file(user_shortcut());
-    if old_dir().is_dir() {
-        remove_dir_later(&old_dir());
-    }
+    forget_user_install();
     if autostart {
         crate::write_autostart(&dst);
     } else {
@@ -378,8 +445,25 @@ pub fn run_setup() {
 /// (`Skyshot-Setup.exe --update`): the work starts at once, and starting with Windows stays
 /// as it was. The download's folder in Temp is cleared afterwards.
 pub fn run_update() {
-    install_with(false, true);
+    // (a copy installed for this user alone, as winget installs it without administrator
+    // rights, is updated where it is, with no consent prompt)
+    if user_install_only() {
+        if install_for_user() != 0 {
+            unsafe {
+                MessageBoxW(std::ptr::null_mut(), wide("Skyshot could not be updated: its program file could not be replaced.\n\nNothing was changed. Start Skyshot again and try once more.").as_ptr(), wide("Skyshot").as_ptr(), MB_OK | MB_ICONWARNING);
+            }
+            // (the copy that was asked to leave is started again, as it was)
+            let _ = std::process::Command::new(old_dir().join("skyshot.exe")).spawn();
+        }
+    } else {
+        install_with(false, true);
+    }
     clear_download();
+}
+
+/// Skyshot is installed for this user alone (`install_for_user`), not for everyone.
+fn user_install_only() -> bool {
+    !program_dir().join("skyshot.exe").exists() && old_dir().join("skyshot.exe").exists()
 }
 
 /// Clears the folder an update was downloaded into, once this installer has quit.
@@ -477,7 +561,12 @@ pub fn uninstall() {
     }
     crate::remove_run_entry();
     crate::desktop_menu(false);
+    super::jump::clear();
     let _ = std::fs::remove_file(user_shortcut());
+    unsafe {
+        // (a copy installed for this user alone has its entry here)
+        RegDeleteTreeW(HKEY_CURRENT_USER, wide(UNINSTALL_KEY).as_ptr());
+    }
     // (the settings folder itself: `config::dir` could be a portable copy's, which is the
     // user's own folder and is never removed; an installed copy is never portable)
     let _ = std::fs::remove_dir_all(env_dir("APPDATA").join("Skyshot"));
@@ -503,6 +592,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn the_installed_apps_entry_names_the_copy_it_removes() {
+        let (dir, dst) = (PathBuf::from("C:\\Users\\u\\AppData\\Local\\Programs\\Skyshot"), PathBuf::from("C:\\Users\\u\\AppData\\Local\\Programs\\Skyshot\\skyshot.exe"));
+        let e: std::collections::HashMap<_, _> = uninstall_entry(&dir, &dst).into_iter().collect();
+        assert_eq!(e["DisplayName"], "Skyshot");
+        assert_eq!(e["DisplayVersion"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(e["InstallLocation"], dir.to_string_lossy());
+        assert_eq!(e["UninstallString"], format!("\"{}\" --uninstall", dst.display()));
+        // (one entry per user is in the user's own folder, as winget's per-user install puts it)
+        assert!(old_dir().ends_with("Programs\\Skyshot"));
     }
 
     #[test]

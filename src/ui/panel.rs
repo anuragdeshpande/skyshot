@@ -115,6 +115,9 @@ pub fn capturing() -> Option<usize> {
     CAPTURING.with(|c| c.get())
 }
 
+/// What the chip of a cleared shortcut says.
+pub const NO_KEY: &str = "None";
+
 /// What the shortcut chips say.
 pub fn key_labels() -> Vec<String> {
     let cap = capturing();

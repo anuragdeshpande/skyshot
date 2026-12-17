@@ -369,6 +369,7 @@ fn perform(act: Act) {
                     crate::sync::take_pins(config::get().share_pins);
                 }
                 Item::OpenDevices => super::devices::open(),
+                Item::HistoryOn => crate::ui::settings::toggle_history_on(),
                 Item::HistoryKeep => crate::ui::settings::toggle_history_keep(),
                 Item::Menu(_) | Item::Look(_) | Item::Focus(_) | Item::Far(_) | Item::Count(_) | Item::Grad | Item::Preset(_) => crate::ui::settings::pick_menu(item),
                 Item::MenuSw(i) => crate::ui::settings::toggle_menu_switch(i),

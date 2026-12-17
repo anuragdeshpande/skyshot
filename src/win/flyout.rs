@@ -435,6 +435,9 @@ impl Flyout {
                         Some(Act::None)
                     } else if vk == VK_ESCAPE as u32 {
                         Some(Act::CancelKey)
+                    } else if vk == VK_BACK as u32 || vk == VK_DELETE as u32 {
+                        // (Backspace or Delete: the shortcut is cleared and takes no key)
+                        Some(Act::SetKey(config::Hotkey::NONE))
                     } else {
                         let down = |k: u16| GetKeyState(k as i32) < 0;
                         let mut mods = 0;

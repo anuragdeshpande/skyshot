@@ -715,6 +715,15 @@ pub static TEXT_NEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// shortcut): every new area is drawn around what is wanted, as with Alt (Option) held.
 pub static FREE_NEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// What the next overlay does once its area is chosen, for the tasks of the Windows Jump list
+/// ("Record GIF", "Whole page"): `AFTER_GIF` or `AFTER_PAGE`, 0 for nothing. The system sets
+/// this, opens its overlay as for a capture, and clears it again.
+pub static AFTER_NEXT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// `AFTER_NEXT`: a GIF is recorded of the area (the overlay is opened as for video).
+pub const AFTER_GIF: u8 = 1;
+/// `AFTER_NEXT`: the area is taken as a whole page, by scrolling.
+pub const AFTER_PAGE: u8 = 2;
+
 /// Points of a freeform outline closer than this (in pixels) to the one before are left out.
 const LASSO_STEP: f32 = 1.5;
 /// How near (in units) the pointer has to be to the line of a freeform area to pull it.
@@ -912,6 +921,8 @@ pub struct Overlay {
     pub shape: Option<Vec<(f32, f32)>>,
     /// Opened for a freeform area (`FREE_NEXT`): every new area is drawn by hand.
     pub free: bool,
+    /// What happens once the area is chosen (`AFTER_NEXT`): 0, `AFTER_GIF` or `AFTER_PAGE`.
+    pub after: u8,
     /// Alt is held (Option on a Mac): a new area is drawn by hand. Each system's window sets
     /// this before it passes a press of the left button on.
     pub alt: bool,
@@ -1263,7 +1274,7 @@ impl Overlay {
     pub fn preview(shot: Shot, scale: f32, sel: R, at: (i32, i32), menu: u8, look: radial::Look, animate: bool) -> Overlay {
         use std::sync::atomic::Ordering::SeqCst;
         // ("Copy text" or "Freeform area" may be waiting for the capture that opens next)
-        let (text, free) = (TEXT_NEXT.load(SeqCst), FREE_NEXT.load(SeqCst));
+        let (text, free, after) = (TEXT_NEXT.load(SeqCst), FREE_NEXT.load(SeqCst), AFTER_NEXT.load(SeqCst));
         // (a ring is moved in from the edges of its screen with room for what may open on it;
         // the small picture is a piece of a screen, not a whole one, so the ring stays where it
         // is put. The toolbar keeps to the picture, as it keeps to a screen.)
@@ -1272,7 +1283,8 @@ impl Overlay {
         let mut o = Overlay::bare(shot, scale, false, Some(sel), Vec::new(), vec![screen], COLORS[0], 5.0);
         TEXT_NEXT.store(text, SeqCst);
         FREE_NEXT.store(free, SeqCst);
-        (o.text, o.free) = (false, false);
+        AFTER_NEXT.store(after, SeqCst);
+        (o.text, o.free, o.after) = (false, false, 0);
         o.bar_side = None;
         o.ring_kind = match menu {
             1 => Some(radial::Kind::One),
@@ -1313,6 +1325,17 @@ impl Overlay {
         self.layout_target().and_then(|bar| bar.items.iter().find(|(x, _)| *x == b).map(|(_, r)| ((r.l + r.r) / 2, (r.t + r.b) / 2)))
     }
 
+    /// What an overlay opened for one thing does at once when its area is chosen (or on Enter):
+    /// record (opened for video), a GIF or a whole page (`after`). None for a plain capture.
+    fn chosen_action(&self) -> Option<Action> {
+        match self.after {
+            AFTER_GIF => Some(Action::Gif),
+            AFTER_PAGE => Some(Action::Scroll),
+            _ if self.video => Some(Action::Record),
+            _ => None,
+        }
+    }
+
     fn bare(shot: Shot, scale: f32, video: bool, sel: Option<R>, wins: Vec<R>, monitors: Vec<R>, color: u32, width: f32) -> Overlay {
         Overlay {
             shot,
@@ -1327,6 +1350,7 @@ impl Overlay {
             sel,
             shape: None,
             free: !video && FREE_NEXT.swap(false, std::sync::atomic::Ordering::SeqCst),
+            after: AFTER_NEXT.swap(0, std::sync::atomic::Ordering::SeqCst),
             alt: false,
             lasso: Vec::new(),
             lasso_corners: Vec::new(),
@@ -1987,8 +2011,8 @@ impl Overlay {
         self.refresh();
         // Opened to record: the recording starts as soon as the area is chosen.
         let mut a = std::mem::replace(&mut self.pending, Action::None);
-        if a == Action::None && self.video && picked && self.sel.is_some() {
-            a = Action::Record;
+        if a == Action::None && picked && self.sel.is_some() {
+            a = self.chosen_action().unwrap_or(Action::None);
         }
         // Opened to copy text: the text is read as soon as the area is chosen or changed.
         if a == Action::None && self.text && framed && self.sel.is_some() {
@@ -2193,8 +2217,8 @@ impl Overlay {
             self.refresh();
             Action::None
         } else if k == Key::Enter {
-            if self.video {
-                Action::Record
+            if let Some(a) = self.chosen_action() {
+                a
             } else if self.text {
                 Action::Ocr
             } else {

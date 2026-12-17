@@ -8,6 +8,7 @@ pub mod fade;
 pub mod film;
 pub mod files;
 pub mod history;
+pub mod jump;
 pub mod flyout;
 pub mod layer;
 pub mod menucap;
@@ -112,7 +113,8 @@ pub fn register_hotkeys() -> bool {
             UnregisterHotKey(hwnd, id);
         }
         let mut ok = true;
-        for (i, h) in config::hotkeys().iter().enumerate() {
+        // (a cleared shortcut takes no key, and is no failure)
+        for (i, h) in config::hotkeys().iter().enumerate().filter(|(_, h)| !h.is_none()) {
             ok &= RegisterHotKey(hwnd, i as i32 + 1, h.mods | MOD_NOREPEAT, h.vk) != 0;
         }
         ok
@@ -129,6 +131,9 @@ pub fn unregister_hotkeys() {
 
 /// "Ctrl+Shift+PrtSc"
 pub fn hotkey_name(h: config::Hotkey) -> String {
+    if h.is_none() {
+        return crate::ui::panel::NO_KEY.to_string();
+    }
     let mut s = String::new();
     for (bit, name) in [(2, "Ctrl+"), (4, "Shift+"), (1, "Alt+"), (8, "Win+")] {
         if h.mods & bit != 0 {
@@ -547,6 +552,11 @@ pub fn check_updates(manual: bool) {
 /// TODO (Windows): the window is not written yet. See src/mac/history.rs, the shared list in
 /// src/history.rs (fill it with history::add from clip.rs) and the picture in src/ui/history.rs.
 pub fn open_history() {
+    // (off and empty: there is nothing to show, and the note says how to turn it on)
+    if !crate::history::on() && crate::history::summary().is_empty() && !history::is_open() {
+        notify("Clipboard history is off", "Turn it on in Settings > General.");
+        return;
+    }
     history::toggle();
 }
 
@@ -719,6 +729,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 ACT_AREA => overlay::open(false),
                 ACT_VIDEO => overlay::open(true),
                 ACT_FULL if !overlay::is_open() => full_save(),
+                jump::DO_GIF => overlay::open_after(crate::ui::overlay::AFTER_GIF),
+                jump::DO_PAGE => overlay::open_after(crate::ui::overlay::AFTER_PAGE),
                 _ => {}
             }
             0
@@ -1178,6 +1190,22 @@ pub fn run() {
                 return;
             }
         }
+        // `skyshot --do <task>` (the Jump list, jump.rs): the Skyshot that runs is handed the
+        // task, as if its shortcut were pressed; with none running, this one starts as usual
+        // and then does it.
+        let jumped = if args.len() == 3 && args[1] == "--do" { jump::task(&args[2]) } else { None };
+        if let Some(id) = jumped {
+            let w = FindWindowW(wide("SkyshotTray").as_ptr(), std::ptr::null());
+            if !w.is_null() {
+                // (the shell started this process, so it may bring a window to the front:
+                // that right is passed on to the Skyshot that opens the overlay)
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(w, &mut pid);
+                AllowSetForegroundWindow(pid);
+                PostMessageW(w, WM_HOTKEY, id + 1, 0);
+                return;
+            }
+        }
         let oneshot = checking || text_shot || capture || (args.len() == 2 && args[1] == "--shot");
         ONESHOT.with(|o| o.set(oneshot));
 
@@ -1280,6 +1308,12 @@ End skyshot.exe in Task Manager, then start Skyshot again.").as_ptr(), wide("Sky
             // The first start after a fresh install: the welcome.
             if config::fresh() {
                 welcome::open(0);
+            } else if let Some(id) = jumped {
+                // (started from the Jump list with no Skyshot running: now the task)
+                PostMessageW(hwnd, WM_HOTKEY, id + 1, 0);
+            }
+            if !test_mode() {
+                jump::set_aside();
             }
         }
 
@@ -1296,6 +1330,18 @@ End skyshot.exe in Task Manager, then start Skyshot again.").as_ptr(), wide("Sky
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cleared_shortcut_says_none_and_reads_back_cleared() {
+        assert_eq!(hotkey_name(config::Hotkey::NONE), "None");
+        assert!(config::Hotkey::NONE.is_none() && !config::Hotkey { mods: 2, vk: 0x2C }.is_none() && !config::Hotkey { mods: 8, vk: 0 }.is_none());
+        assert_eq!(hotkey_name(config::Hotkey { mods: 2 | 4, vk: 0x2C }), "Ctrl+Shift+PrtSc");
+        // (saved and read again: still cleared; an older file's shortcuts read as before)
+        let mut c = config::Config::default();
+        c.hotkeys[1] = config::Hotkey::NONE;
+        let back: config::Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert!(back.hotkeys[1].is_none() && !back.hotkeys[0].is_none());
+    }
 
     /// The tray icon is drawn at the size of the small icons at the taskbar's scale, and again
     /// only when that size changes.

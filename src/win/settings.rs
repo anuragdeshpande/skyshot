@@ -653,6 +653,7 @@ fn perform(act: Act) {
                 Item::Sharper => crate::ui::settings::toggle_sharper(),
                 Item::Sounds => crate::ui::settings::toggle_sounds(),
                 Item::DesktopMenu => crate::toggle_desktop_menu(),
+                Item::HistoryOn => crate::ui::settings::toggle_history_on(),
                 Item::HistoryKeep => crate::ui::settings::toggle_history_keep(),
                 Item::Menu(_) | Item::Look(_) | Item::Focus(_) | Item::Far(_) | Item::Count(_) | Item::Grad | Item::Preset(_) => crate::ui::settings::pick_menu(item),
                 Item::MenuSw(i) => crate::ui::settings::toggle_menu_switch(i),
@@ -785,6 +786,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     Some(Act::None)
                 } else if vk == VK_ESCAPE as u32 {
                     Some(Act::CancelKey)
+                } else if vk == VK_BACK as u32 || vk == VK_DELETE as u32 {
+                    // (Backspace or Delete: the shortcut is cleared and takes no key)
+                    Some(Act::SetKey(config::Hotkey::NONE))
                 } else {
                     let down = |k: u16| GetKeyState(k as i32) < 0;
                     let mut mods = 0;

@@ -18,6 +18,16 @@ pub struct Hotkey {
     pub vk: u32,
 }
 
+impl Hotkey {
+    /// A cleared shortcut: it takes no key (Backspace or Delete while one is being set).
+    pub const NONE: Hotkey = Hotkey { mods: 0, vk: 0 };
+
+    /// (no modifier and key 0: on a Mac key 0 is A, and a shortcut there always has a modifier)
+    pub fn is_none(self) -> bool {
+        self.mods == 0 && self.vk == 0
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Config {
@@ -65,6 +75,9 @@ pub struct Config {
     /// The newer version the last look found ("" when none): kept here so that it is still
     /// known after Skyshot was closed and opened again.
     pub update_available: String,
+    /// The clipboard history is kept at all (on by default). Off: nothing new enters it, from
+    /// this computer or the others, and its pictures are not read.
+    pub history_on: bool,
     /// The clipboard history is still there after Skyshot was closed and opened again
     /// (pinned entries always are).
     pub history_keep: bool,
@@ -413,6 +426,7 @@ impl Default for Config {
             update_checked_at: 0,
             update_check_ok: false,
             update_available: String::new(),
+            history_on: true,
             history_keep: true,
             history_max: crate::history::MAX_ITEMS,
             hotkeys: DEFAULT_HOTKEYS,
